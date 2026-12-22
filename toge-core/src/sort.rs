@@ -1,6 +1,6 @@
 //! Sorting utilities and fast-sort indexes.
 
-use crate::index::{Index, entry_id};
+use crate::index::{EntryRef, Index, cmp_parts, entry_id};
 use std::cmp::Ordering;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -17,21 +17,22 @@ pub enum SortKey {
 pub fn sort_ids(index: &Index, ids: &mut [u32], key: SortKey, ascending: bool) {
     match key {
         SortKey::Name => {
-            let mut cached: Vec<(u32, &str)> = ids
-                .iter()
-                .map(|&id| (id, index.entries[id as usize].name()))
-                .collect();
+            let mut cached: Vec<(u32, &str)> =
+                ids.iter().map(|&id| (id, index.entry(id).name())).collect();
             cached.sort_by(|a, b| cmp_str(a.1, b.1, ascending));
             for (i, &(id, _)) in cached.iter().enumerate() {
                 ids[i] = id;
             }
         }
         SortKey::Path => {
-            let mut cached: Vec<(u32, &str)> = ids
+            let mut cached: Vec<(u32, [&str; 3])> = ids
                 .iter()
-                .map(|&id| (id, index.entries[id as usize].path.as_str()))
+                .map(|&id| (id, index.entry(id).path_parts()))
                 .collect();
-            cached.sort_by(|a, b| cmp_str(a.1, b.1, ascending));
+            cached.sort_by(|a, b| {
+                let order = cmp_parts(&a.1, &b.1);
+                if ascending { order } else { order.reverse() }
+            });
             for (i, &(id, _)) in cached.iter().enumerate() {
                 ids[i] = id;
             }
@@ -39,7 +40,7 @@ pub fn sort_ids(index: &Index, ids: &mut [u32], key: SortKey, ascending: bool) {
         SortKey::Extension => {
             let mut cached: Vec<(u32, &str)> = ids
                 .iter()
-                .map(|&id| (id, index.entries[id as usize].extension()))
+                .map(|&id| (id, index.entry(id).extension()))
                 .collect();
             cached.sort_by(|a, b| cmp_str(a.1, b.1, ascending));
             for (i, &(id, _)) in cached.iter().enumerate() {
@@ -47,10 +48,8 @@ pub fn sort_ids(index: &Index, ids: &mut [u32], key: SortKey, ascending: bool) {
             }
         }
         SortKey::Size => {
-            let mut cached: Vec<(u32, u64)> = ids
-                .iter()
-                .map(|&id| (id, index.entries[id as usize].size))
-                .collect();
+            let mut cached: Vec<(u32, u64)> =
+                ids.iter().map(|&id| (id, index.entry(id).size)).collect();
             cached.sort_by(|a, b| cmp_u64(a.1, b.1, ascending));
             for (i, &(id, _)) in cached.iter().enumerate() {
                 ids[i] = id;
@@ -59,7 +58,7 @@ pub fn sort_ids(index: &Index, ids: &mut [u32], key: SortKey, ascending: bool) {
         SortKey::Modified => {
             let mut cached: Vec<(u32, i64)> = ids
                 .iter()
-                .map(|&id| (id, index.entries[id as usize].modified))
+                .map(|&id| (id, index.entry(id).modified))
                 .collect();
             cached.sort_by(|a, b| cmp_i64(a.1, b.1, ascending));
             for (i, &(id, _)) in cached.iter().enumerate() {
@@ -69,7 +68,7 @@ pub fn sort_ids(index: &Index, ids: &mut [u32], key: SortKey, ascending: bool) {
         SortKey::Created => {
             let mut cached: Vec<(u32, i64)> = ids
                 .iter()
-                .map(|&id| (id, index.entries[id as usize].created))
+                .map(|&id| (id, index.entry(id).created))
                 .collect();
             cached.sort_by(|a, b| cmp_i64(a.1, b.1, ascending));
             for (i, &(id, _)) in cached.iter().enumerate() {
@@ -79,7 +78,7 @@ pub fn sort_ids(index: &Index, ids: &mut [u32], key: SortKey, ascending: bool) {
         SortKey::Accessed => {
             let mut cached: Vec<(u32, i64)> = ids
                 .iter()
-                .map(|&id| (id, index.entries[id as usize].accessed))
+                .map(|&id| (id, index.entry(id).accessed))
                 .collect();
             cached.sort_by(|a, b| cmp_i64(a.1, b.1, ascending));
             for (i, &(id, _)) in cached.iter().enumerate() {
@@ -153,23 +152,37 @@ impl Ranked {
     }
 }
 
-type KeyFn = fn(&crate::index::Entry) -> &str;
+/// A sort key as text split into parts, compared as their concatenation
+/// (a path is `[parent, "/", name]`), so no path is built to compare it.
+type Key<'a> = [&'a str; 3];
+type KeyFn = for<'a> fn(EntryRef<'a>) -> Key<'a>;
+
+fn cmp_keys(a: &Key<'_>, b: &Key<'_>) -> Ordering {
+    cmp_parts(a, b)
+}
 
 impl CachedOrder {
     fn build(index: &Index, key: KeyFn) -> Self {
-        let mut keyed: Vec<(u64, u32, &str)> = index
-            .entries
+        let mut keyed: Vec<(u64, u32, Key<'_>)> = index
             .iter()
             .enumerate()
             .map(|(id, entry)| {
                 let text = key(entry);
                 let mut prefix = [0u8; 8];
-                let len = text.len().min(8);
-                prefix[..len].copy_from_slice(&text.as_bytes()[..len]);
+                let mut len = 0;
+                for part in text {
+                    let take = part.len().min(8 - len);
+                    prefix[len..len + take].copy_from_slice(&part.as_bytes()[..take]);
+                    len += take;
+                }
                 (u64::from_be_bytes(prefix), entry_id(id), text)
             })
             .collect();
-        keyed.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(b.2)).then(a.1.cmp(&b.1)));
+        keyed.sort_unstable_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| cmp_keys(&a.2, &b.2))
+                .then(a.1.cmp(&b.1))
+        });
         Self {
             epoch: index.epoch(),
             revision: index.revision(),
@@ -188,8 +201,8 @@ impl CachedOrder {
 
     /// Merge `added` IDs into `old`, an order of every other current entry.
     fn merge(&mut self, index: &Index, key: KeyFn, old: &[u32], added: &mut [u32]) {
-        let key_of = |id: u32| key(&index.entries[id as usize]);
-        added.sort_by(|&a, &b| key_of(a).cmp(key_of(b)).then(a.cmp(&b)));
+        let key_of = |id: u32| key(index.entry(id));
+        added.sort_by(|&a, &b| cmp_keys(&key_of(a), &key_of(b)).then(a.cmp(&b)));
         let mut order = Vec::with_capacity(index.count());
         let mut copied = 0;
         for &id in added.iter() {
@@ -197,8 +210,11 @@ impl CachedOrder {
             // Equal keys stay in ascending ID order.
             let at = copied
                 + old[copied..].partition_point(|&existing| {
-                    let existing_text = key_of(existing);
-                    existing_text < text || (existing_text == text && existing < id)
+                    match cmp_keys(&key_of(existing), &text) {
+                        Ordering::Less => true,
+                        Ordering::Equal => existing < id,
+                        Ordering::Greater => false,
+                    }
                 });
             order.extend_from_slice(&old[copied..at]);
             order.push(id);
@@ -215,7 +231,7 @@ impl CachedOrder {
     /// drop removed IDs and renumber moved ones. Keys never change, so only
     /// ties involving a renumbered ID need reordering, instead of a full sort.
     fn renumber(&mut self, index: &Index, key: KeyFn, removals: &[(u32, u32)]) {
-        let key_of = |id: u32| key(&index.entries[id as usize]);
+        let key_of = |id: u32| key(index.entry(id));
         // Cached ID -> its current ID, or None once removed.
         let remap = Index::renumbering(removals, entry_id(self.ascending.order.len()));
         let mut order: Vec<u32> = self
@@ -238,11 +254,11 @@ impl CachedOrder {
             }
             let text = key_of(order[position]);
             let mut start = position;
-            while start > 0 && key_of(order[start - 1]) == text {
+            while start > 0 && cmp_keys(&key_of(order[start - 1]), &text).is_eq() {
                 start -= 1;
             }
             let mut end = position + 1;
-            while end < order.len() && key_of(order[end]) == text {
+            while end < order.len() && cmp_keys(&key_of(order[end]), &text).is_eq() {
                 end += 1;
             }
             order[start..end].sort_unstable();
@@ -267,9 +283,9 @@ impl CachedOrder {
             let mut order: Vec<u32> = self.ascending.order.iter().rev().copied().collect();
             let mut start = 0;
             while start < order.len() {
-                let text = key(&index.entries[order[start] as usize]);
+                let text = key(index.entry(order[start]));
                 let mut end = start + 1;
-                while end < order.len() && key(&index.entries[order[end] as usize]) == text {
+                while end < order.len() && cmp_keys(&key(index.entry(order[end])), &text).is_eq() {
                     end += 1;
                 }
                 order[start..end].reverse();
@@ -285,8 +301,8 @@ impl OrderCache {
     /// [`sort_ids`], using a cached whole-index order for name and path keys.
     pub fn sort(&mut self, index: &Index, ids: &mut [u32], key: SortKey, ascending: bool) {
         let (slot, key_fn): (_, KeyFn) = match key {
-            SortKey::Name => (&mut self.name, |entry| entry.name()),
-            SortKey::Path => (&mut self.path, |entry| entry.path.as_str()),
+            SortKey::Name => (&mut self.name, |entry| [entry.name(), "", ""]),
+            SortKey::Path => (&mut self.path, |entry| entry.path_parts()),
             _ => return sort_ids(index, ids, key, ascending),
         };
         // Bringing a stale order up to date costs time proportional to the

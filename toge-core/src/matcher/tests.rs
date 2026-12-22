@@ -67,7 +67,7 @@ fn sample_index() -> Index {
     idx.insert("/home/alice/docs/dir1", true);
     idx.insert("/home/bob/music/song.mp3", false);
     idx.insert("/home/bob/music/README", false);
-    idx.entries[0].size = 1024; // placeholder metadata for size filter test
+    idx.records[0].size = 1024; // placeholder metadata for size filter test
     idx
 }
 
@@ -369,7 +369,7 @@ fn candidate_seeds_match_a_full_index_order_scan() {
             Some(ids) => {
                 assert!(ids.windows(2).all(|w| w[0] < w[1]), "{raw}: unsorted seed");
                 ids.into_iter()
-                    .filter(|&id| matcher.matches(&idx.entries[id as usize]))
+                    .filter(|&id| matcher.matches(idx.entry(id)))
                     .collect()
             }
             None => iter_query(&idx, &query).collect(),
@@ -536,7 +536,7 @@ fn parent_filter_compares_path_components_not_spellings() {
     let names = |raw: &str| -> Vec<String> {
         match_query(&index, &Query::parse(raw).unwrap())
             .into_iter()
-            .map(|id| index.entries[id as usize].name().to_string())
+            .map(|id| index.entry(id).name().to_string())
             .collect()
     };
     // `//`, `/./` and a trailing `/` in the stored path don't change its parent.

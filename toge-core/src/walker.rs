@@ -176,10 +176,9 @@ pub fn reconcile_live(
     let mut unseen: Vec<String> = Vec::new();
     if !with_index(&mut |index| {
         unseen = index
-            .entries
             .iter()
-            .filter(|entry| !seen.contains(&fnv1a_64(entry.path.as_bytes())))
-            .map(|entry| entry.path.clone())
+            .filter(|entry| !seen.contains(&entry.path_hash()))
+            .map(|entry| entry.path())
             .collect();
     }) {
         return count;

@@ -15,7 +15,7 @@ fn test_sort_by_name_ascending() {
     let idx = sample_index();
     let mut ids: Vec<u32> = (0..entry_id(idx.count())).collect();
     sort_ids(&idx, &mut ids, SortKey::Name, true);
-    let names: Vec<&str> = ids.iter().map(|id| idx.get_path(*id).unwrap()).collect();
+    let names: Vec<String> = ids.iter().map(|id| idx.get_path(*id).unwrap()).collect();
     assert_eq!(
         names,
         vec![
@@ -32,7 +32,7 @@ fn test_sort_by_path_ascending() {
     let idx = sample_index();
     let mut ids: Vec<u32> = (0..entry_id(idx.count())).collect();
     sort_ids(&idx, &mut ids, SortKey::Path, true);
-    let names: Vec<&str> = ids.iter().map(|id| idx.get_path(*id).unwrap()).collect();
+    let names: Vec<String> = ids.iter().map(|id| idx.get_path(*id).unwrap()).collect();
     assert_eq!(
         names,
         vec![
@@ -87,7 +87,7 @@ fn cached_orders_match_sort_ids_for_every_shape_and_track_index_changes() {
     sort_ids(&idx, &mut expected, SortKey::Name, true);
     cache.sort(&idx, &mut ids, SortKey::Name, true);
     assert_eq!(ids, expected);
-    assert_eq!(idx.get_path(ids[0]), Some("/d2/0-first"));
+    assert_eq!(idx.get_path(ids[0]).as_deref(), Some("/d2/0-first"));
 }
 
 #[test]
@@ -140,7 +140,7 @@ fn cached_orders_replay_removals_and_renumbered_ties() {
     for step in 0..60 {
         seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
         let id = (seed >> 8) % entry_id(idx.count());
-        let path = idx.get_path(id).unwrap().to_string();
+        let path = idx.get_path(id).unwrap();
         idx.remove(&path);
         if step % 3 == 0 {
             idx.insert(&format!("/new{step}/{}", names[step % names.len()]), false);
