@@ -22,6 +22,8 @@ pub trait FsWatcher: Send {
 
 #[cfg(target_os = "linux")]
 pub mod fanotify;
+#[cfg(target_os = "linux")]
+mod handle_cache;
 
 #[cfg(target_os = "linux")]
 pub use fanotify::FanotifyWatcher;

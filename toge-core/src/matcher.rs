@@ -1,9 +1,10 @@
 //! Evaluate a parsed Query against Index entries.
 
-use crate::index::{Entry, Index, contains_ignore_case, entry_id};
+use crate::index::{EntryRef, Index, contains_ignore_case, entry_id};
 use crate::query::{Query, RangeFilter, TextTerm};
 use memchr::{memchr2, memmem};
 use regex::{Regex, RegexBuilder};
+use std::cell::RefCell;
 use std::path::{Component, Path, PathBuf};
 
 struct CompiledTerms {
@@ -12,6 +13,24 @@ struct CompiledTerms {
     parent: Option<ParentFilter>,
     /// `path:` substring, prepared once for the whole scan.
     path_filter: Option<PathFilter>,
+    /// Parent, depth and `path:` results per parent directory: entries of
+    /// one directory share them, so each directory is checked once.
+    dir_memo: RefCell<DirMemo>,
+    /// Reused buffer for building entry paths.
+    scratch: RefCell<String>,
+}
+
+/// [`DirMemo`] flags: the directory was checked; its entries pass the parent
+/// and depth filters; its path already contains the `path:` text.
+const MEMO_KNOWN: u8 = 1;
+const MEMO_DIR_OK: u8 = 2;
+const MEMO_PATH_IN_PARENT: u8 = 4;
+
+#[derive(Default)]
+struct DirMemo {
+    /// The [`Index::dirs_version`] the flags belong to.
+    version: u64,
+    flags: Vec<u8>,
 }
 
 struct ParentFilter {
@@ -105,6 +124,45 @@ impl PathFilter {
             Self::Folded(needle) => contains_ignore_case(path, needle),
         }
     }
+
+    fn needle_len(&self) -> usize {
+        match self {
+            Self::Exact(finder) => finder.needle().len(),
+            Self::Folded(needle) => needle.len(),
+        }
+    }
+
+    /// Whether the filter text occurs in `entry`'s path somewhere other
+    /// than wholly inside its parent directory: in the name, or across the
+    /// separator. `scratch` receives the end of the path that can hold
+    /// such a match: the name, the separator and as many characters of the
+    /// parent as the filter is long, less one (every character folds to at
+    /// least one byte).
+    fn is_in_tail(&self, entry: EntryRef<'_>, scratch: &mut String) -> bool {
+        let [parent, separator, name] = entry.path_parts();
+        let keep = self.needle_len().saturating_sub(1);
+        let tail_start = if keep == 0 {
+            parent.len()
+        } else {
+            parent
+                .char_indices()
+                .rev()
+                .nth(keep - 1)
+                .map_or(0, |(at, _)| at)
+        };
+        scratch.clear();
+        scratch.push_str(&parent[tail_start..]);
+        scratch.push_str(separator);
+        scratch.push_str(name);
+        self.is_in(scratch)
+    }
+}
+
+/// Whether an entry's parent and depth checks depend only on its parent
+/// directory's text: true unless its name makes `Path` treat the last
+/// component specially.
+fn parent_determines_dir_checks(name: &str) -> bool {
+    !matches!(name, "" | "." | "..")
 }
 
 enum CompiledTerm {
@@ -148,6 +206,8 @@ fn compile_terms(terms: &[TextTerm], match_case: bool) -> Vec<CompiledTerm> {
 
 fn compile(query: &Query) -> CompiledTerms {
     CompiledTerms {
+        dir_memo: RefCell::default(),
+        scratch: RefCell::default(),
         items: compile_terms(&query.terms, query.match_case),
         parent: query.parent_filter.as_ref().map(|parent| {
             ParentFilter::new(if query.match_case {
@@ -176,7 +236,7 @@ impl QueryMatcher {
         Self { query, compiled }
     }
 
-    pub fn matches(&self, entry: &Entry) -> bool {
+    pub fn matches(&self, entry: EntryRef<'_>) -> bool {
         entry_matches(entry, &self.query, &self.compiled)
     }
 }
@@ -187,10 +247,9 @@ impl QueryMatcher {
 pub fn iter_query<'a>(index: &'a Index, query: &Query) -> impl Iterator<Item = u32> + 'a {
     let matcher = QueryMatcher::new(query.clone());
     index
-        .entries
         .iter()
         .enumerate()
-        .filter(move |(_, entry)| matcher.matches(entry))
+        .filter(move |(_, entry)| matcher.matches(*entry))
         .map(|(id, _)| entry_id(id))
 }
 
@@ -246,10 +305,7 @@ pub fn match_query(index: &Index, query: &Query) -> Vec<u32> {
         candidate_ids(index, query).unwrap_or_else(|| (0..entry_id(index.count())).collect());
     let compiled = compile(query);
 
-    ids.retain(|&id| {
-        let entry = &index.entries[id as usize];
-        entry_matches(entry, query, &compiled)
-    });
+    ids.retain(|&id| entry_matches(index.entry(id), query, &compiled));
     ids
 }
 
@@ -272,7 +328,7 @@ fn intersect_sorted_ids(left: &[u32], right: &[u32]) -> Vec<u32> {
     result
 }
 
-fn entry_matches(entry: &Entry, query: &Query, compiled: &CompiledTerms) -> bool {
+fn entry_matches(entry: EntryRef<'_>, query: &Query, compiled: &CompiledTerms) -> bool {
     if let Some(exts) = &query.ext
         && (entry.is_dir
             || !exts.iter().any(|ext| {
@@ -285,24 +341,10 @@ fn entry_matches(entry: &Entry, query: &Query, compiled: &CompiledTerms) -> bool
     {
         return false;
     }
-    if let Some(parent) = &compiled.parent {
-        let actual = Path::new(&entry.path)
-            .parent()
-            .unwrap_or_else(|| Path::new(""));
-        if !parent.matches(actual, !query.match_case) {
-            return false;
-        }
-    }
-    if let Some(depth) = &query.depth {
-        let count = Path::new(&entry.path).parent().map_or(0, |parent| {
-            parent
-                .components()
-                .filter(|part| matches!(part, Component::Normal(_)))
-                .count()
-        });
-        if !in_range(u64::try_from(count).unwrap_or(u64::MAX), depth) {
-            return false;
-        }
+    if (compiled.parent.is_some() || query.depth.is_some())
+        && !dir_checks_pass(entry, query, compiled)
+    {
+        return false;
     }
     if query.require_file && entry.is_dir {
         return false;
@@ -311,10 +353,13 @@ fn entry_matches(entry: &Entry, query: &Query, compiled: &CompiledTerms) -> bool
         return false;
     }
 
-    if let Some(path_filter) = &compiled.path_filter
-        && !path_filter.is_in(&entry.path)
-    {
-        return false;
+    if let Some(path_filter) = &compiled.path_filter {
+        let in_parent = entry
+            .parent_id()
+            .is_some_and(|dir| dir_flags(entry, dir, query, compiled) & MEMO_PATH_IN_PARENT != 0);
+        if !in_parent && !path_filter.is_in_tail(entry, &mut compiled.scratch.borrow_mut()) {
+            return false;
+        }
     }
 
     if let Some(size_filter) = &query.size
@@ -359,24 +404,109 @@ fn entry_matches(entry: &Entry, query: &Query, compiled: &CompiledTerms) -> bool
         return true;
     }
 
-    compiled
-        .items
-        .iter()
-        .all(|term| compiled_term_matches(entry, term, query))
+    if query.match_path {
+        let mut path = compiled.scratch.borrow_mut();
+        entry.write_path(&mut path);
+        compiled
+            .items
+            .iter()
+            .all(|term| compiled_term_matches(&path, term, query))
+    } else {
+        let name = entry.name();
+        compiled
+            .items
+            .iter()
+            .all(|term| compiled_term_matches(name, term, query))
+    }
 }
 
-fn compiled_term_matches(entry: &Entry, term: &CompiledTerm, query: &Query) -> bool {
+/// The parent and depth filters of the original path-based check, applied
+/// to the full path `path`.
+fn dir_checks_on_path(path: &str, query: &Query, compiled: &CompiledTerms) -> bool {
+    if let Some(parent) = &compiled.parent {
+        let actual = Path::new(path).parent().unwrap_or_else(|| Path::new(""));
+        if !parent.matches(actual, !query.match_case) {
+            return false;
+        }
+    }
+    if let Some(depth) = &query.depth {
+        let count = Path::new(path).parent().map_or(0, |parent| {
+            parent
+                .components()
+                .filter(|part| matches!(part, Component::Normal(_)))
+                .count()
+        });
+        if !in_range(u64::try_from(count).unwrap_or(u64::MAX), depth) {
+            return false;
+        }
+    }
+    true
+}
+
+fn dir_checks_pass(entry: EntryRef<'_>, query: &Query, compiled: &CompiledTerms) -> bool {
+    match entry.parent_id() {
+        Some(dir) if parent_determines_dir_checks(entry.name()) => {
+            dir_flags(entry, dir, query, compiled) & MEMO_DIR_OK != 0
+        }
+        _ => {
+            let mut path = compiled.scratch.borrow_mut();
+            entry.write_path(&mut path);
+            dir_checks_on_path(&path, query, compiled)
+        }
+    }
+}
+
+/// The memoized flags of parent directory `dir`, computing them from
+/// `entry` (an entry of that directory) the first time.
+fn dir_flags(entry: EntryRef<'_>, dir: u32, query: &Query, compiled: &CompiledTerms) -> u8 {
+    let mut memo = compiled.dir_memo.borrow_mut();
+    let index = entry.index();
+    if memo.version != index.dirs_version() {
+        memo.version = index.dirs_version();
+        memo.flags.clear();
+    }
+    if memo.flags.len() < index.dir_slots() {
+        memo.flags.resize(index.dir_slots(), 0);
+    }
+    let flags = memo.flags[dir as usize];
+    if flags & MEMO_KNOWN != 0 {
+        return flags;
+    }
+    let parent = entry.parent().unwrap_or_default();
+    let mut flags = MEMO_KNOWN;
+    if compiled
+        .path_filter
+        .as_ref()
+        .is_some_and(|filter| filter.is_in(parent))
+    {
+        flags |= MEMO_PATH_IN_PARENT;
+    }
+    if compiled.parent.is_some() || query.depth.is_some() {
+        // Any entry of the directory with a plain name gives the same answer,
+        // so a stand-in name is used for entries that have none.
+        let mut path = compiled.scratch.borrow_mut();
+        path.clear();
+        path.push_str(parent);
+        path.push_str("/x");
+        if dir_checks_on_path(&path, query, compiled) {
+            flags |= MEMO_DIR_OK;
+        }
+    } else {
+        flags |= MEMO_DIR_OK;
+    }
+    memo.flags[dir as usize] = flags;
+    flags
+}
+
+/// Whether `term` matches `text`: the entry's name, or its path when the
+/// query matches paths.
+fn compiled_term_matches(text: &str, term: &CompiledTerm, query: &Query) -> bool {
     match term {
         CompiledTerm::Substring(s) => {
             let needle = s.as_bytes();
             if needle.is_empty() {
                 return true;
             }
-            let text = if query.match_path {
-                entry.path.as_str()
-            } else {
-                entry.name()
-            };
             if query.match_whole_word {
                 if query.match_case {
                     contains_whole_word_bytes(text.as_bytes(), needle)
@@ -390,11 +520,6 @@ fn compiled_term_matches(entry: &Entry, term: &CompiledTerm, query: &Query) -> b
             }
         }
         CompiledTerm::Wildcard(pattern) => {
-            let text = if query.match_path {
-                &entry.path
-            } else {
-                entry.name()
-            };
             // The pattern is already lowercased. ASCII text is folded while
             // matching instead of copying every entry's name to lowercase it.
             let lowered;
@@ -415,21 +540,16 @@ fn compiled_term_matches(entry: &Entry, term: &CompiledTerm, query: &Query) -> b
             }
         }
         CompiledTerm::Regex(re) => {
-            let text = if query.match_path {
-                &entry.path
-            } else {
-                entry.name()
-            };
             if query.match_case {
                 regex_matches(re, text, query.match_whole_word)
             } else {
                 regex_matches(re, &text.to_lowercase(), query.match_whole_word)
             }
         }
-        CompiledTerm::Not(inner) => !compiled_term_matches(entry, inner, query),
+        CompiledTerm::Not(inner) => !compiled_term_matches(text, inner, query),
         CompiledTerm::Or(items) => items
             .iter()
-            .any(|item| compiled_term_matches(entry, item, query)),
+            .any(|item| compiled_term_matches(text, item, query)),
     }
 }
 

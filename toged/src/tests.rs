@@ -1,14 +1,13 @@
 use crate::{
-    DaemonState, IndexChange, WatchScope, WatcherStatus, apply_highlight_ranges,
-    canonical_starts_with, discover_roots, ensure_private_dir, hand_off_to_watcher, handle_query,
-    handle_request, highlight_path, index_created_path, is_ignored_path, is_own_path,
-    is_within_roots, mark_watcher_unavailable, read_request, remove_deleted_path, resolve_events,
-    status_response, stream_results, term_needles, write_stream_event,
+    Daemon, IndexChange, IndexLock, WatchScope, apply_highlight_ranges, canonical_starts_with,
+    discover_roots, ensure_private_dir, hand_off_to_watcher, handle_query, handle_request,
+    highlight_path, index_created_path, is_ignored_path, is_own_path, is_within_roots,
+    mark_watcher_unavailable, read_request, remove_deleted_path, resolve_events, status_response,
+    stream_results, term_needles, write_stream_event,
 };
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::process::Command;
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use std::{fs, io, thread};
 
@@ -33,26 +32,16 @@ fn moved_in_directory_is_indexed_recursively() {
     fs::create_dir_all(&season).unwrap();
     fs::write(&episode, b"complete").unwrap();
 
-    let mut state = DaemonState {
-        index: Index::new(),
-        status: DaemonStatus::Ready,
-        status_message: String::new(),
-        build_duration_ms: 0,
-        last_updated_unix: 0,
-        watcher: WatcherStatus::default(),
-        watcher_log: Vec::new(),
-        orders: toge_core::sort::OrderCache::default(),
-        index_generation: 0,
-    };
+    let mut index = Index::new();
     index_created_path(
-        &mut state,
+        &mut index,
         torrent.to_str().unwrap(),
         true,
         &Config::default_config(),
     );
 
-    assert!(state.index.id_by_path(episode.to_str().unwrap()).is_some());
-    assert!(state.index.id_by_path(season.to_str().unwrap()).is_some());
+    assert!(index.id_by_path(episode.to_str().unwrap()).is_some());
+    assert!(index.id_by_path(season.to_str().unwrap()).is_some());
 }
 
 #[test]
@@ -76,21 +65,15 @@ fn deleting_directory_removes_indexed_descendants() {
 
 #[test]
 fn watcher_runtime_failure_marks_daemon_ready_but_degraded() {
-    let state = Arc::new(Mutex::new(DaemonState {
-        index: Index::new(),
-        status: DaemonStatus::StartingWatcher,
-        status_message: "Setting up file watcher".to_string(),
-        build_duration_ms: 0,
-        last_updated_unix: 0,
-        watcher: WatcherStatus::default(),
-        watcher_log: Vec::new(),
-        orders: toge_core::sort::OrderCache::default(),
-        index_generation: 0,
-    }));
+    let daemon = Daemon::new(
+        Index::new(),
+        DaemonStatus::StartingWatcher,
+        "Setting up file watcher",
+    );
 
-    mark_watcher_unavailable(&state, "permission denied");
+    mark_watcher_unavailable(&daemon, "permission denied");
 
-    let state = state.lock().unwrap();
+    let state = daemon.status();
     assert_eq!(state.status, DaemonStatus::Ready);
     assert!(!state.watcher.is_healthy);
     assert_eq!(state.watcher.watch_failure_count, 1);
@@ -106,17 +89,8 @@ fn watcher_runtime_failure_marks_daemon_ready_but_degraded() {
 
 #[test]
 fn watcher_spawn_failure_still_lets_indexing_reach_ready() {
-    let mut state = DaemonState {
-        index: Index::new(),
-        status: DaemonStatus::LoadingIndex,
-        status_message: String::new(),
-        build_duration_ms: 0,
-        last_updated_unix: 0,
-        watcher: WatcherStatus::default(),
-        watcher_log: Vec::new(),
-        orders: toge_core::sort::OrderCache::default(),
-        index_generation: 0,
-    };
+    let daemon = Daemon::new(Index::new(), DaemonStatus::LoadingIndex, "");
+    let mut state = daemon.status();
 
     hand_off_to_watcher(&mut state, Some("thread spawn error: busy"));
     assert_eq!(state.status, DaemonStatus::Ready);
@@ -158,17 +132,7 @@ fn needled_version_prints_version() {
 #[test]
 fn query_before_ready_returns_not_ready_error() {
     let temp = std::env::temp_dir().join(format!("toged-unit-{}", std::process::id()));
-    let state = Arc::new(Mutex::new(DaemonState {
-        index: Index::new(),
-        status: DaemonStatus::Starting,
-        status_message: String::new(),
-        build_duration_ms: 0,
-        last_updated_unix: 0,
-        watcher: WatcherStatus::default(),
-        watcher_log: Vec::new(),
-        orders: toge_core::sort::OrderCache::default(),
-        index_generation: 0,
-    }));
+    let state = Daemon::new(Index::new(), DaemonStatus::Starting, "");
 
     let resp = handle_request(
         Request::Query(QueryRequest {
@@ -201,8 +165,7 @@ fn modified_sort_refreshes_timestamps_when_metadata_indexing_is_disabled() {
     index.insert_with_metadata(newer.to_str().unwrap(), false, 0, 0, 0, 0);
 
     let response = handle_query(
-        &mut index,
-        &mut toge_core::sort::OrderCache::default(),
+        &IndexLock::new(index),
         &QueryRequest {
             id: 1,
             raw: "sort:modified-desc".into(),
@@ -223,20 +186,12 @@ fn modified_sort_refreshes_timestamps_when_metadata_indexing_is_disabled() {
 
 #[test]
 fn status_response_uses_the_last_real_index_update_time() {
-    let state = DaemonState {
-        index: Index::new(),
-        status: DaemonStatus::Ready,
-        status_message: String::new(),
-        build_duration_ms: 0,
-        last_updated_unix: 1_700_000_000,
-        watcher: WatcherStatus::default(),
-        watcher_log: Vec::new(),
-        orders: toge_core::sort::OrderCache::default(),
-        index_generation: 0,
-    };
+    let daemon = Daemon::new(Index::new(), DaemonStatus::Ready, "");
+    daemon.status().last_updated_unix = 1_700_000_000;
 
-    assert_eq!(status_response(&state).last_updated_unix, 1_700_000_000);
-    assert_eq!(status_response(&state).last_updated_unix, 1_700_000_000);
+    let state = daemon.status();
+    assert_eq!(status_response(&state, 0).last_updated_unix, 1_700_000_000);
+    assert_eq!(status_response(&state, 0).last_updated_unix, 1_700_000_000);
 }
 
 #[test]
@@ -472,10 +427,10 @@ fn unlimited_query_returns_every_match_and_handles_nonzero_offsets() {
     for i in 0..10_003 {
         index.insert(&format!("/unlimited/file-{i:05}.txt"), false);
     }
+    let index = IndexLock::new(index);
     for offset in [0, 3, usize::MAX] {
         let Response::Results(results) = handle_query(
-            &mut index,
-            &mut toge_core::sort::OrderCache::default(),
+            &index,
             &QueryRequest {
                 id: 7,
                 raw: String::new(),
@@ -511,7 +466,7 @@ fn stream_sends_bounded_batches_and_final_totals_in_both_orders() {
         for i in (0..300).rev() {
             index.insert_with_metadata(&format!("/tmp/file-{i:04}.txt"), false, i, 0, 0, 0);
         }
-        let expected_total_size = index.entries.iter().map(|entry| entry.size).sum::<u64>();
+        let expected_total_size = index.iter().map(|entry| entry.size).sum::<u64>();
         let request = StreamQueryRequest {
             query: QueryRequest {
                 id: 7,
@@ -530,14 +485,8 @@ fn stream_sends_bounded_batches_and_final_totals_in_both_orders() {
                 read_request(&mut server).unwrap(),
                 Some(Request::StreamQuery(producer_request.clone()))
             );
-            let state = Mutex::new((index, toge_core::sort::OrderCache::default()));
-            stream_results(
-                &mut server,
-                &producer_request,
-                &state,
-                |(index, orders)| (index, orders),
-                false,
-            )
+            let state = IndexLock::new(index);
+            stream_results(&mut server, &producer_request, &state, false)
         });
         let mut paths = Vec::new();
         let mut batch_sizes = Vec::new();
@@ -576,16 +525,7 @@ fn disconnected_stream_and_expired_write_stop_promptly() {
     };
     let (mut server, client) = UnixStream::pair().unwrap();
     drop(client);
-    assert!(
-        stream_results(
-            &mut server,
-            &request,
-            &Mutex::new((index, toge_core::sort::OrderCache::default())),
-            |(index, orders)| (index, orders),
-            false
-        )
-        .is_err()
-    );
+    assert!(stream_results(&mut server, &request, &IndexLock::new(index), false).is_err());
     let (mut server, _client) = UnixStream::pair().unwrap();
     let event = toge_core::ipc::StreamEvent::Done(toge_core::ipc::StreamSummary {
         id: 1,
@@ -638,26 +578,18 @@ fn stalled_stream_reader_does_not_hold_the_index_lock() {
         },
         order: toge_core::ipc::StreamOrder::Index,
     };
-    let state = Mutex::new((index, toge_core::sort::OrderCache::default()));
+    let state = IndexLock::new(index);
     let (mut server, client) = UnixStream::pair().unwrap();
     shrink_send_buffer(&server);
     thread::scope(|scope| {
-        let producer = scope.spawn(|| {
-            stream_results(
-                &mut server,
-                &request,
-                &state,
-                |(index, orders)| (index, orders),
-                false,
-            )
-        });
+        let producer = scope.spawn(|| stream_results(&mut server, &request, &state, false));
         // Nothing is read, so the producer soon blocks writing a batch that
         // does not fit the tiny send buffer.
         thread::sleep(Duration::from_millis(100));
         let deadline = Instant::now() + Duration::from_secs(1);
         let mut unlocked = false;
         while Instant::now() < deadline {
-            if state.try_lock().is_ok() {
+            if state.try_write().is_some() {
                 unlocked = true;
                 break;
             }
@@ -694,7 +626,7 @@ fn stream_follows_entries_renumbered_between_batches() {
             },
             order,
         };
-        let state = Mutex::new((index, toge_core::sort::OrderCache::default()));
+        let state = IndexLock::new(index);
         let (mut server, mut client) = UnixStream::pair().unwrap();
         shrink_send_buffer(&server);
         // A producer that fails before Done must fail the test, not hang it.
@@ -706,22 +638,14 @@ fn stream_follows_entries_renumbered_between_batches() {
         let removed: HashSet<String> = paths.iter().step_by(7).take(40).cloned().collect();
         let mut streamed = Vec::new();
         thread::scope(|scope| {
-            let producer = scope.spawn(|| {
-                stream_results(
-                    &mut server,
-                    &request,
-                    &state,
-                    |(index, orders)| (index, orders),
-                    false,
-                )
-            });
+            let producer = scope.spawn(|| stream_results(&mut server, &request, &state, false));
             let mut first = true;
             toge_core::ipc::stream_query(&mut client, &request, |rows| {
                 streamed.extend(rows.iter().map(|row| row.path.clone()));
                 if std::mem::take(&mut first) {
-                    let mut guard = state.lock().unwrap();
+                    let mut guard = state.write();
                     for path in &removed {
-                        assert!(guard.0.remove(path));
+                        assert!(guard.index.remove(path));
                     }
                 }
                 Ok(())
@@ -823,4 +747,81 @@ fn deleting_an_unindexed_root_removes_only_its_descendants() {
     );
     assert_eq!(index.count(), 1);
     assert!(index.id_by_path("/downloads/torrent-2/keep.mkv").is_some());
+}
+
+#[test]
+fn status_polls_and_queries_do_not_wait_for_each_other() {
+    let mut index = Index::new();
+    for i in 0..100 {
+        index.insert(&format!("/r/file-{i:03}.txt"), false);
+    }
+    let daemon = Daemon::new(index, DaemonStatus::Ready, "");
+    let temp = std::env::temp_dir();
+    let config = Config::default_config();
+    let query = || {
+        Request::Query(QueryRequest {
+            id: 1,
+            raw: "file".into(),
+            max_results: 5,
+            offset: 0,
+            format: OutputFormat::Default,
+            highlight: false,
+        })
+    };
+    // A slow reader (a long query or an order-cache build) holds the shared
+    // index lock: other queries and status polls still answer.
+    let slow_reader = daemon.index.read();
+    thread::scope(|scope| {
+        let other = scope.spawn(|| {
+            let Response::Results(results) = handle_request(query(), &temp, &config, &daemon)
+            else {
+                panic!("expected results");
+            };
+            results.total_count
+        });
+        assert_eq!(other.join().unwrap(), 100);
+    });
+    let Response::Status(status) = handle_request(Request::Status, &temp, &config, &daemon) else {
+        panic!("expected status");
+    };
+    assert_eq!(status.indexed_count, 100);
+    drop(slow_reader);
+
+    // Even an index write in progress does not hold up a status poll, which
+    // reports the count published by the last completed write.
+    let mut writer = daemon.index.write();
+    writer.index.insert("/r/new.txt", false);
+    thread::scope(|scope| {
+        let poll = scope.spawn(|| handle_request(Request::Status, &temp, &config, &daemon));
+        let Response::Status(status) = poll.join().unwrap() else {
+            panic!("expected status");
+        };
+        assert_eq!(status.indexed_count, 100);
+    });
+    drop(writer);
+    assert_eq!(daemon.index.count(), 101);
+}
+
+#[test]
+fn apply_metadata_skips_entries_updated_by_a_newer_modify() {
+    let mut index = Index::new();
+    let id = index
+        .insert_with_metadata("/r/doc.txt", false, 0, 100, 0, 0)
+        .unwrap();
+    let original = index.entry(id).metadata();
+    let epoch = index.epoch();
+    let lock = IndexLock::new(index);
+
+    // Simulate a watcher Modify landing after a reader collected a stale stat.
+    {
+        let mut writer = lock.write();
+        writer
+            .index
+            .insert_with_metadata("/r/doc.txt", false, 999, 500, 0, 0);
+    }
+
+    crate::apply_metadata(&lock, epoch, &[(id, original, (123, 200, 0, 0))]);
+    let state = lock.read();
+    assert_eq!(state.index.entry(id).size, 999);
+    assert_eq!(state.index.entry(id).modified, 500);
 }

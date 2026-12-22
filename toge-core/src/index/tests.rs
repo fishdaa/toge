@@ -42,9 +42,9 @@ fn test_count() {
 #[test]
 fn test_get_path() {
     let idx = sample_index();
-    assert_eq!(idx.get_path(0), Some("/home/alice/docs/foo.txt"));
-    assert_eq!(idx.get_path(4), Some("/home/bob/music/README"));
-    assert_eq!(idx.get_path(99), None);
+    assert_eq!(idx.get_path(0).as_deref(), Some("/home/alice/docs/foo.txt"));
+    assert_eq!(idx.get_path(4).as_deref(), Some("/home/bob/music/README"));
+    assert_eq!(idx.get_path(99).as_deref(), None);
 }
 
 #[test]
@@ -138,7 +138,7 @@ fn test_remove_swapped_entry_remains_searchable() {
 
     let ids = idx.search_substring("charlie");
     assert_eq!(ids.len(), 1);
-    assert_eq!(idx.get_path(ids[0]), Some("/tmp/charlie.log"));
+    assert_eq!(idx.get_path(ids[0]).as_deref(), Some("/tmp/charlie.log"));
 }
 
 #[test]
@@ -156,7 +156,8 @@ fn test_remove_swapped_entry_can_be_removed_after_prior_delete() {
     let list = idx
         .trigrams
         .get(&trigram)
-        .expect("cobra trigram bucket exists");
+        .expect("cobra trigram bucket exists")
+        .to_vec();
     assert!(
         list.windows(2).all(|w| w[0] < w[1]),
         "trigram posting list must remain sorted after swap_remove, got {list:?}"
@@ -185,11 +186,14 @@ fn test_metadata_size_is_non_zero_with_entries() {
 fn test_entry_name_and_extension_offsets() {
     let mut idx = Index::new();
     idx.insert("/home/user/archive.tar.gz", false);
-    let entry = &idx.entries[0];
-    assert_eq!(entry.path, "/home/user/archive.tar.gz");
-    assert_eq!(entry.name_off, 11);
+    let entry = idx.entry(0);
+    assert_eq!(entry.path(), "/home/user/archive.tar.gz");
+    assert_eq!(entry.name_offset(), 11);
+    assert_eq!(entry.name(), "archive.tar.gz");
+    assert_eq!(entry.parent(), Some("/home/user"));
     // Extension offset points at "gz" (last dot + 1) -> byte 23.
-    assert_eq!(entry.ext_off, 23);
+    assert_eq!(entry.ext_offset(), 23);
+    assert_eq!(entry.extension(), "gz");
     assert!(!entry.is_dir);
 }
 
@@ -197,7 +201,7 @@ fn test_entry_name_and_extension_offsets() {
 fn test_insert_directory_sets_is_dir() {
     let mut idx = Index::new();
     idx.insert("/home/user/projects", true);
-    assert!(idx.entries[0].is_dir);
+    assert!(idx.entry(0).is_dir);
 }
 
 #[test]
@@ -213,7 +217,7 @@ fn test_duplicate_insert_updates_existing_entry_in_place() {
 
     assert_eq!(first, second);
     assert_eq!(idx.count(), 1);
-    let entry = &idx.entries[first as usize];
+    let entry = idx.entry(first);
     assert_eq!(entry.size, 20);
     assert_eq!(entry.modified, 200);
     assert_eq!(entry.created, 300);
@@ -243,24 +247,31 @@ fn compaction_releases_capacity_and_preserves_mutable_search_indexes() {
     for i in 0..200 {
         assert!(idx.remove(&format!("/tmp/document-{i:04}.txt")));
     }
-    let entries = idx.entries.clone();
+    let entries: Vec<String> = idx.iter().map(|entry| entry.path()).collect();
+    let snapshot = |idx: &Index| -> Vec<(String, Metadata, bool)> {
+        idx.iter()
+            .map(|entry| (entry.path(), entry.metadata(), entry.is_dir))
+            .collect()
+    };
+    let before_paths = snapshot(&idx);
     let substring = idx.search_substring("document");
     let prefix = idx.search_prefix("document");
     let extensions = idx.by_extension("txt").unwrap().to_vec();
     let before = idx.metadata_size();
     idx.compact();
     assert!(idx.metadata_size() < before);
-    assert_eq!(idx.entries, entries);
+    assert_eq!(snapshot(&idx), before_paths);
+    assert_eq!(entries.len(), idx.count());
     assert_eq!(idx.search_substring("document"), substring);
     assert_eq!(idx.search_prefix("document"), prefix);
     assert_eq!(idx.by_extension("txt").unwrap(), extensions);
-    for (id, entry) in idx.entries.iter().enumerate() {
-        assert_eq!(idx.id_by_path(&entry.path), Some(entry_id(id)));
+    for (id, entry) in idx.iter().enumerate() {
+        assert_eq!(idx.id_by_path(&entry.path()), Some(entry_id(id)));
     }
-    let entry_capacity = idx.entries.capacity();
+    let entry_capacity = idx.records.capacity();
     let posting_capacity = idx.by_ext["txt"].capacity();
     idx.insert("/tmp/document-new.txt", false);
-    assert!(idx.entries.capacity() <= entry_capacity + entry_capacity / 4);
+    assert!(idx.records.capacity() <= entry_capacity + entry_capacity / 4);
     assert!(idx.by_ext["txt"].capacity() <= posting_capacity + posting_capacity / 4);
     assert_eq!(idx.search_substring("document-new").len(), 1);
     assert!(idx.remove("/tmp/document-0250.txt"));
@@ -277,8 +288,8 @@ fn metadata_refresh_by_id_preserves_paths_and_handles_missing_ids() {
     let mut idx = Index::new();
     let id = idx.insert(path.to_str().unwrap(), false).unwrap();
     assert!(idx.update_metadata_by_id(id));
-    assert_eq!(idx.entries[id as usize].size, 15);
-    assert_eq!(idx.get_path(id), path.to_str());
+    assert_eq!(idx.entry(id).size, 15);
+    assert_eq!(idx.get_path(id).as_deref(), path.to_str());
     assert!(!idx.update_metadata_by_id(u32::MAX));
 }
 
@@ -293,8 +304,8 @@ fn test_insert_rejects_names_starting_past_u16_offsets() {
     // Only the offsets need to fit, not the whole path.
     let long_name = format!("/{}", "n".repeat(usize::from(u16::MAX) + 1));
     let id = idx.insert(&long_name, false).unwrap();
-    assert_eq!(idx.entries[id as usize].name(), &long_name[1..]);
-    assert_eq!(idx.entries[id as usize].extension(), "");
+    assert_eq!(idx.entry(id).name(), &long_name[1..]);
+    assert_eq!(idx.entry(id).extension(), "");
 }
 
 /// Deterministic pseudo-random numbers, so these tests need no dependency.
@@ -360,10 +371,22 @@ fn trigram_intersection_matches_a_naive_intersection_for_skewed_lists() {
         let lists: Vec<&Vec<u32>> = keys.iter().map(|key| &map[key]).collect();
         let mut by_len = lists.clone();
         by_len.sort_by_key(|list| list.len());
-        let got = intersect_trigram_lists(&map, &keys);
+        let got = intersect_trigram_lists(&postings(&map), &keys);
         assert_eq!(got, naive_intersection(&by_len), "round {round}");
         assert!(got.is_sorted());
     }
+}
+
+fn postings(map: &HashMap<u32, Vec<u32>>) -> FxHashMap<u32, Posting> {
+    map.iter()
+        .map(|(&key, ids)| {
+            let mut posting = Posting::default();
+            for &id in ids {
+                posting.push(id);
+            }
+            (key, posting)
+        })
+        .collect()
 }
 
 #[test]
@@ -374,6 +397,7 @@ fn trigram_intersection_handles_empty_missing_and_identical_lists() {
     map.insert(3, vec![1, 2, 3]);
     map.insert(4, vec![u32::MAX - 1]);
     map.insert(5, vec![u32::MAX - 1]);
+    let map = postings(&map);
     assert!(intersect_trigram_lists(&map, &[]).is_empty());
     assert!(intersect_trigram_lists(&map, &[1, 9]).is_empty());
     assert!(intersect_trigram_lists(&map, &[1, 2]).is_empty());
@@ -493,4 +517,79 @@ fn extension_buckets_are_shared_across_cases_and_survive_long_extensions() {
     assert_eq!(idx.by_extension("äö"), Some(&[3][..]));
     assert_eq!(idx.by_extension(&"x".repeat(40)), Some(&[4][..]));
     assert_eq!(idx.by_ext.len(), 3);
+}
+
+#[test]
+fn compact_storage_matches_a_model_through_churn() {
+    use std::collections::BTreeMap;
+    let mut state = 0x5eed_u64;
+    let mut idx = Index::new();
+    let mut model: BTreeMap<String, bool> = BTreeMap::new();
+    let path_for = |n: u64| {
+        let dir = n % 37;
+        // Long names make removed names pile up past the compaction threshold.
+        format!(
+            "/root/d{dir}/sub{}/file-{n:05}-{}.dat",
+            dir % 5,
+            "x".repeat(40)
+        )
+    };
+    for round in 0..12_000 {
+        let n = lcg(&mut state) % 4_000;
+        let path = path_for(n);
+        if lcg(&mut state).is_multiple_of(3) {
+            assert_eq!(idx.remove(&path), model.remove(&path).is_some(), "{path}");
+        } else {
+            let is_dir = n.is_multiple_of(11);
+            assert!(idx.insert(&path, is_dir).is_some());
+            model.insert(path, is_dir);
+        }
+        if round % 3_000 == 0 {
+            idx.compact();
+        }
+    }
+    assert_eq!(idx.count(), model.len());
+    assert_eq!(idx.path_table_len(), model.len());
+    for (id, entry) in idx.iter().enumerate() {
+        let path = entry.path();
+        assert_eq!(model.get(&path), Some(&entry.is_dir), "{path}");
+        assert_eq!(idx.id_by_path(&path), Some(entry_id(id)));
+        assert!(entry.path_eq(&path));
+        assert_eq!(entry.path_hash(), fnv1a_64(path.as_bytes()));
+        assert_eq!(entry.name(), &path[path.rfind('/').unwrap() + 1..]);
+    }
+    for needle in ["file-01", "-0099", "xxx", "d3/", "zzz"] {
+        let expected: Vec<u32> = idx
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| entry.name().contains(needle))
+            .map(|(id, _)| entry_id(id))
+            .collect();
+        assert_eq!(idx.search_substring(needle), expected, "{needle}");
+    }
+    let names_before = idx.metadata_size();
+    idx.compact();
+    assert!(idx.metadata_size() <= names_before);
+    // Sorting by path agrees with comparing the built paths.
+    let mut by_path: Vec<u32> = (0..entry_id(idx.count())).collect();
+    by_path.sort_by(|&a, &b| idx.entry(a).path_cmp(&idx.entry(b)));
+    let built: Vec<String> = by_path.iter().map(|&id| idx.entry(id).path()).collect();
+    assert!(built.windows(2).all(|pair| pair[0] < pair[1]));
+}
+
+#[test]
+fn paths_without_a_parent_or_with_an_empty_name_round_trip() {
+    let mut idx = Index::new();
+    for path in ["relative.txt", "/rooted", "/", "/a/", "a/b"] {
+        let id = idx.insert(path, false).unwrap();
+        let entry = idx.entry(id);
+        assert_eq!(entry.path(), path);
+        assert_eq!(idx.id_by_path(path), Some(id));
+        assert!(entry.path_starts_with(&path[..path.len() / 2]));
+    }
+    assert_eq!(idx.entry(0).parent(), None);
+    assert_eq!(idx.entry(1).parent(), Some(""));
+    assert_eq!(idx.entry(3).name(), "");
+    assert!(cmp_parts(&["/a", "/", "b"], &["/a/", "", "b"]).is_eq());
+    assert!(cmp_parts(&["/a", "/", "b"], &["/a.", "", ""]).is_gt());
 }

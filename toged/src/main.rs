@@ -3,16 +3,18 @@
 use std::env;
 use std::fs;
 use std::io::{self, Read, Write};
+use std::ops::{Deref, DerefMut};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 use toge_core::config::Config;
-use toge_core::index::{Index, entry_id};
+use toge_core::index::{Entry, EntryRef, Index, Metadata, entry_id};
 use toge_core::ipc::{
     DaemonStatus, MAX_IPC_MESSAGE_SIZE, MAX_STREAM_FRAME_SIZE, QueryRequest, Request, Response,
     ResultRow, ResultsResponse, STREAM_BATCH_SIZE, StatusResponse, StreamEvent, StreamOrder,
@@ -30,19 +32,132 @@ use toge_core::walker::{
 
 mod session;
 
-struct DaemonState {
-    index: Index,
+/// Daemon state shared by every connection and background thread.
+///
+/// The index sits behind a read/write lock ([`IndexLock`]): queries, streams,
+/// sessions and saves read it concurrently, and only changes to it (watcher
+/// events, reconciliation, metadata refreshes) take it exclusively. Status
+/// fields have their own mutex, so a status poll never waits for a slow query
+/// or an index write. Lock order: index, then the order cache, then status.
+struct Daemon {
+    index: IndexLock,
+    status: Mutex<StatusState>,
+}
+
+/// What `toge status` reports, apart from the entry count.
+struct StatusState {
     status: DaemonStatus,
     status_message: String,
     build_duration_ms: u64,
     last_updated_unix: i64,
     watcher: WatcherStatus,
     watcher_log: Vec<String>,
-    /// Whole-index name/path orders shared by all queries.
-    orders: OrderCache,
+}
+
+impl Daemon {
+    fn new(index: Index, status: DaemonStatus, status_message: impl Into<String>) -> Self {
+        Self {
+            index: IndexLock::new(index),
+            status: Mutex::new(StatusState {
+                status,
+                status_message: status_message.into(),
+                build_duration_ms: 0,
+                last_updated_unix: 0,
+                watcher: WatcherStatus::default(),
+                watcher_log: Vec::new(),
+            }),
+        }
+    }
+
+    fn status(&self) -> MutexGuard<'_, StatusState> {
+        self.status.lock().unwrap()
+    }
+
+    fn is_ready(&self) -> bool {
+        self.status().status == DaemonStatus::Ready
+    }
+}
+
+/// The served index with the caches tied to it.
+struct IndexState {
+    index: Index,
+    /// Whole-index name/path orders shared by all queries. Its own mutex lets
+    /// readers that share the index lock bring it up to date.
+    orders: Mutex<OrderCache>,
     /// Bumped by [`replace_index`], so a background reconcile can tell that the
     /// index it was updating is gone.
-    index_generation: u64,
+    generation: u64,
+}
+
+/// [`IndexState`] behind a read/write lock, with its entry count mirrored
+/// in an atomic so status polls need no index lock at all.
+struct IndexLock {
+    state: RwLock<IndexState>,
+    count: AtomicUsize,
+}
+
+/// Exclusive access to the index; publishes the entry count when dropped.
+struct IndexWrite<'a> {
+    guard: RwLockWriteGuard<'a, IndexState>,
+    count: &'a AtomicUsize,
+}
+
+impl Deref for IndexWrite<'_> {
+    type Target = IndexState;
+
+    fn deref(&self) -> &IndexState {
+        &self.guard
+    }
+}
+
+impl DerefMut for IndexWrite<'_> {
+    fn deref_mut(&mut self) -> &mut IndexState {
+        &mut self.guard
+    }
+}
+
+impl Drop for IndexWrite<'_> {
+    fn drop(&mut self) {
+        self.count
+            .store(self.guard.index.count(), AtomicOrdering::Relaxed);
+    }
+}
+
+impl IndexLock {
+    fn new(index: Index) -> Self {
+        Self {
+            count: AtomicUsize::new(index.count()),
+            state: RwLock::new(IndexState {
+                index,
+                orders: Mutex::new(OrderCache::default()),
+                generation: 0,
+            }),
+        }
+    }
+
+    fn read(&self) -> RwLockReadGuard<'_, IndexState> {
+        self.state.read().unwrap()
+    }
+
+    fn write(&self) -> IndexWrite<'_> {
+        IndexWrite {
+            guard: self.state.write().unwrap(),
+            count: &self.count,
+        }
+    }
+
+    #[cfg(test)]
+    fn try_write(&self) -> Option<IndexWrite<'_>> {
+        self.state.try_write().ok().map(|guard| IndexWrite {
+            guard,
+            count: &self.count,
+        })
+    }
+
+    /// Entries in the index as of the last write.
+    fn count(&self) -> usize {
+        self.count.load(AtomicOrdering::Relaxed)
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -56,7 +171,7 @@ struct WatcherStatus {
 const WATCHER_LOG_LIMIT: usize = 50;
 const WATCHER_REMEDIATION: &str = "Live updates unavailable: fanotify setup failed. Run `sudo setcap cap_sys_admin,cap_dac_read_search+ep <path-to-toged>` (the `toged` beside your Toge binaries, or `$(command -v toged)`), then restart Toge.";
 
-fn append_watcher_log(st: &mut DaemonState, message: impl Into<String>) {
+fn append_watcher_log(st: &mut StatusState, message: impl Into<String>) {
     let timestamp = current_unix_time();
     st.last_updated_unix = timestamp;
     st.watcher_log
@@ -192,7 +307,7 @@ fn fetches_metadata(config: &Config) -> bool {
 }
 
 /// Walk the configured roots into a fresh index.
-fn build_index(config: &Config, state: &Arc<Mutex<DaemonState>>) -> (Index, u64) {
+fn build_index(config: &Config, daemon: &Daemon) -> (Index, u64) {
     let start = Instant::now();
     let excludes = index_excludes(config);
     let fetch_metadata = fetches_metadata(config);
@@ -202,7 +317,7 @@ fn build_index(config: &Config, state: &Arc<Mutex<DaemonState>>) -> (Index, u64)
     let total_roots = roots.len();
     for (i, root) in roots.iter().enumerate() {
         {
-            let mut st = state.lock().unwrap();
+            let mut st = daemon.status();
             st.status = DaemonStatus::Indexing;
             st.status_message = format!("Indexing {}/{}: {}", i + 1, total_roots, root.display());
         }
@@ -215,10 +330,17 @@ fn build_index(config: &Config, state: &Arc<Mutex<DaemonState>>) -> (Index, u64)
 }
 
 /// Swap in a newly built index, invalidating IDs handed out by the old one.
-fn replace_index(st: &mut DaemonState, mut index: Index) {
-    index.succeed(&st.index);
-    st.index = index;
-    st.index_generation += 1;
+/// Returns the new index generation.
+fn replace_index(daemon: &Daemon, mut index: Index) -> u64 {
+    let mut state = daemon.index.write();
+    index.succeed(&state.index);
+    let old = std::mem::replace(&mut state.index, index);
+    state.generation += 1;
+    let generation = state.generation;
+    drop(state);
+    // Free the old index without holding the lock.
+    drop(old);
+    generation
 }
 
 /// Load the startup index and hand over to the watcher.
@@ -226,41 +348,36 @@ fn replace_index(st: &mut DaemonState, mut index: Index) {
 /// A cached index is served immediately and then reconciled with the disk in the
 /// background, since changes made while the daemon was stopped can only be found
 /// by walking. Without a usable cache, a fresh index is built first.
-fn start_index(
-    state_dir: &Path,
-    config: &Config,
-    state: &Arc<Mutex<DaemonState>>,
-    watcher_failure: Option<&str>,
-) {
+fn start_index(state_dir: &Path, config: &Config, daemon: &Daemon, watcher_failure: Option<&str>) {
     let start = Instant::now();
     let Ok(cached) = Index::load(&state_dir.join("index.bin")) else {
-        let (index, duration) = build_index(config, state);
+        let (index, duration) = build_index(config, daemon);
         let _ = save_index(&index, state_dir);
-        let mut st = state.lock().unwrap();
-        replace_index(&mut st, index);
+        replace_index(daemon, index);
+        let mut st = daemon.status();
         st.build_duration_ms = duration;
         st.last_updated_unix = current_unix_time();
         hand_off_to_watcher(&mut st, watcher_failure);
         return;
     };
 
-    let generation = {
-        let mut st = state.lock().unwrap();
-        replace_index(&mut st, cached);
+    let generation = replace_index(daemon, cached);
+    {
+        let mut st = daemon.status();
         st.build_duration_ms = elapsed_ms(start);
         st.last_updated_unix = current_unix_time();
         hand_off_to_watcher(&mut st, watcher_failure);
-        st.index_generation
-    };
+    }
 
     // Walk only once the watcher is installed: every change after that point is
     // seen by the watcher, and every change before it by the walk.
     loop {
         {
-            let mut st = state.lock().unwrap();
+            let mut st = daemon.status();
             if st.status != DaemonStatus::StartingWatcher {
                 if st.watcher.is_healthy {
-                    st.status_message = format!("Reconciling {} cached entries", st.index.count());
+                    st.status_message =
+                        format!("Reconciling {} cached entries", daemon.index.count());
                 }
                 break;
             }
@@ -268,17 +385,21 @@ fn start_index(
         thread::sleep(Duration::from_millis(50));
     }
 
-    if !reconcile_served_index(config, state, generation) {
+    if !reconcile_served_index(config, daemon, generation) {
         return;
     }
-    let mut st = state.lock().unwrap();
-    let _ = save_index(&st.index, state_dir);
+    {
+        // Saving only reads the index, so queries keep running meanwhile.
+        let state = daemon.index.read();
+        let _ = save_index(&state.index, state_dir);
+    }
+    let mut st = daemon.status();
     st.build_duration_ms = elapsed_ms(start);
     st.last_updated_unix = current_unix_time();
     if st.status == DaemonStatus::Ready && st.watcher.is_healthy {
         st.status_message = format!(
             "Indexed {} entries in {}ms",
-            st.index.count(),
+            daemon.index.count(),
             st.build_duration_ms
         );
     }
@@ -286,7 +407,7 @@ fn start_index(
 
 /// Let the watcher thread take over once the index is served. Without a
 /// watcher thread nothing would leave `StartingWatcher`, so go straight to Ready.
-fn hand_off_to_watcher(st: &mut DaemonState, watcher_failure: Option<&str>) {
+fn hand_off_to_watcher(st: &mut StatusState, watcher_failure: Option<&str>) {
     if let Some(detail) = watcher_failure {
         mark_watcher_unavailable_locked(st, detail);
     } else {
@@ -298,29 +419,25 @@ fn hand_off_to_watcher(st: &mut DaemonState, watcher_failure: Option<&str>) {
 /// Reconcile the served index with the disk while it stays searchable.
 /// Returns false, leaving the rest to the new owner, if the index was
 /// replaced (generation `generation` ended) in the meantime.
-fn reconcile_served_index(
-    config: &Config,
-    state: &Arc<Mutex<DaemonState>>,
-    generation: u64,
-) -> bool {
+fn reconcile_served_index(config: &Config, daemon: &Daemon, generation: u64) -> bool {
     reconcile_live(
         &discover_roots(config),
         &index_excludes(config),
         fetches_metadata(config),
         |step| {
-            let mut st = state.lock().unwrap();
-            if st.index_generation != generation {
+            let mut state = daemon.index.write();
+            if state.generation != generation {
                 return false;
             }
-            step(&mut st.index);
+            step(&mut state.index);
             true
         },
     );
-    let mut st = state.lock().unwrap();
-    if st.index_generation != generation {
+    let mut state = daemon.index.write();
+    if state.generation != generation {
         return false;
     }
-    st.index.compact();
+    state.index.compact();
     true
 }
 
@@ -391,22 +508,21 @@ fn metadata_snapshot(path: &str) -> (u64, i64, i64, i64) {
     )
 }
 
-fn index_created_path(st: &mut DaemonState, path: &str, is_dir: bool, config: &Config) {
-    index_created_path_with(st, path, is_dir, metadata_snapshot(path), config);
+fn index_created_path(index: &mut Index, path: &str, is_dir: bool, config: &Config) {
+    index_created_path_with(index, path, is_dir, metadata_snapshot(path), config);
 }
 
 /// [`index_created_path`] with metadata the caller already read, so the
 /// `stat` can happen before the index lock is taken.
 fn index_created_path_with(
-    st: &mut DaemonState,
+    index: &mut Index,
     path: &str,
     is_dir: bool,
     metadata: (u64, i64, i64, i64),
     config: &Config,
 ) {
     let (size, modified, created, accessed) = metadata;
-    st.index
-        .insert_with_metadata(path, is_dir, size, modified, created, accessed);
+    index.insert_with_metadata(path, is_dir, size, modified, created, accessed);
 
     if is_dir {
         let excludes = Excludes {
@@ -419,7 +535,7 @@ fn index_created_path_with(
         };
         walk(
             Path::new(path),
-            &mut st.index,
+            index,
             &excludes,
             config.index_size
                 || config.index_date_modified
@@ -433,14 +549,14 @@ fn remove_deleted_path(index: &mut Index, path: &str, roots: &[PathBuf]) {
     // Files have no descendants. Configured roots are omitted by the initial
     // walk, but deleting a root must still remove its indexed subtree.
     match index.id_by_path(path) {
-        Some(id) if index.entries[id as usize].path == path => {
-            if !index.entries[id as usize].is_dir {
+        Some(id) => {
+            if !index.entry(id).is_dir {
                 index.remove(path);
                 return;
             }
         }
         None if roots.iter().any(|root| root == Path::new(path)) => {}
-        _ => return,
+        None => return,
     }
     let deleted = Path::new(path);
     // Indexed paths are normalized, so every descendant starts with the
@@ -449,23 +565,21 @@ fn remove_deleted_path(index: &mut Index, path: &str, roots: &[PathBuf]) {
     let prefix: PathBuf = deleted.components().collect();
     let prefix = prefix.to_string_lossy();
     let paths: Vec<String> = index
-        .entries
         .iter()
-        .filter(|entry| {
-            entry.path.starts_with(prefix.as_ref()) && Path::new(&entry.path).starts_with(deleted)
-        })
-        .map(|entry| entry.path.clone())
+        .filter(|entry| entry.path_starts_with(prefix.as_ref()))
+        .map(|entry| entry.path())
+        .filter(|path| Path::new(path).starts_with(deleted))
         .collect();
     for path in paths {
         index.remove(&path);
     }
 }
 
-fn mark_watcher_unavailable(state: &Arc<Mutex<DaemonState>>, detail: &str) {
-    mark_watcher_unavailable_locked(&mut state.lock().unwrap(), detail);
+fn mark_watcher_unavailable(daemon: &Daemon, detail: &str) {
+    mark_watcher_unavailable_locked(&mut daemon.status(), detail);
 }
 
-fn mark_watcher_unavailable_locked(st: &mut DaemonState, detail: &str) {
+fn mark_watcher_unavailable_locked(st: &mut StatusState, detail: &str) {
     st.watcher.is_healthy = false;
     st.watcher.watch_failure_count = st.watcher.watch_failure_count.max(1);
     st.status = DaemonStatus::Ready;
@@ -476,9 +590,9 @@ fn mark_watcher_unavailable_locked(st: &mut DaemonState, detail: &str) {
     );
 }
 
-fn status_response(st: &DaemonState) -> StatusResponse {
+fn status_response(st: &StatusState, indexed_count: usize) -> StatusResponse {
     StatusResponse {
-        indexed_count: st.index.count(),
+        indexed_count,
         status: st.status.clone(),
         status_message: st.status_message.clone(),
         watcher_healthy: st.watcher.is_healthy,
@@ -517,49 +631,43 @@ fn install_watches(watcher: &mut FanotifyWatcher, dirs: &[PathBuf]) -> WatcherSt
     watcher_status
 }
 
-fn handle_request(
-    req: Request,
-    state_dir: &Path,
-    config: &Config,
-    state: &Arc<Mutex<DaemonState>>,
-) -> Response {
+fn handle_request(req: Request, state_dir: &Path, config: &Config, daemon: &Daemon) -> Response {
     match req {
         Request::Flush => {
-            let st = state.lock().unwrap();
-            match save_index(&st.index, state_dir) {
+            let state = daemon.index.read();
+            match save_index(&state.index, state_dir) {
                 Ok(()) => Response::Ok,
                 Err(e) => Response::Error(e.to_string()),
             }
         }
         Request::Reindex => {
             let _ = fs::remove_file(state_dir.join("index.bin"));
-            let mut st = state.lock().unwrap();
-            st.status = DaemonStatus::Indexing;
-            st.status_message = "Reindexing".to_string();
-            drop(st);
-            let (new_index, duration) = build_index(config, state);
+            {
+                let mut st = daemon.status();
+                st.status = DaemonStatus::Indexing;
+                st.status_message = "Reindexing".to_string();
+            }
+            let (new_index, duration) = build_index(config, daemon);
             if let Err(e) = save_index(&new_index, state_dir) {
                 return Response::Error(e.to_string());
             }
-            let mut st = state.lock().unwrap();
-            replace_index(&mut st, new_index);
+            replace_index(daemon, new_index);
+            let mut st = daemon.status();
             st.build_duration_ms = duration;
             st.last_updated_unix = current_unix_time();
             st.status = DaemonStatus::Ready;
-            st.status_message = format!("Indexed {} entries", st.index.count());
+            st.status_message = format!("Indexed {} entries", daemon.index.count());
             Response::Ok
         }
         Request::Status => {
-            let st = state.lock().unwrap();
-            Response::Status(status_response(&st))
+            let st = daemon.status();
+            Response::Status(status_response(&st, daemon.index.count()))
         }
         Request::Query(q) => {
-            let mut st = state.lock().unwrap();
-            if st.status != DaemonStatus::Ready {
+            if !daemon.is_ready() {
                 return Response::Error("daemon not ready".into());
             }
-            let st = &mut *st;
-            handle_query(&mut st.index, &mut st.orders, &q, config.index_size)
+            handle_query(&daemon.index, &q, config.index_size)
         }
         Request::StreamQuery(_) | Request::OpenSession(_) | Request::OpenSessionPreview(_) => {
             Response::Error("stream request requires a streaming connection".into())
@@ -568,21 +676,17 @@ fn handle_request(
     }
 }
 
-fn handle_query(
-    index: &mut Index,
-    orders: &mut OrderCache,
-    q: &QueryRequest,
-    index_size: bool,
-) -> Response {
+fn handle_query(index_lock: &IndexLock, q: &QueryRequest, index_size: bool) -> Response {
     let query = match Query::parse(&q.raw) {
         Ok(query) => query,
         Err(e) => return Response::Error(e.to_string()),
     };
 
-    let ids = prepare_query_ids(index, orders, &query, index_size);
+    let (state, ids) = prepare_query_ids(index_lock, &query, index_size);
+    let index = &state.index;
 
     let total = ids.len();
-    let total_size: u64 = ids.iter().map(|id| index.entries[*id as usize].size).sum();
+    let total_size: u64 = ids.iter().map(|&id| index.entry(id).size).sum();
 
     let offset = q.offset.min(total);
     let end = offset.saturating_add(q.max_results).min(total);
@@ -590,7 +694,7 @@ fn handle_query(
 
     let rows = page
         .iter()
-        .map(|id| result_row(&index.entries[*id as usize], &query, q.highlight))
+        .map(|&id| result_row(index.entry(id), &query, q.highlight))
         .collect();
 
     Response::Results(ResultsResponse {
@@ -601,56 +705,137 @@ fn handle_query(
     })
 }
 
-fn prepare_query_ids(
-    index: &mut Index,
-    orders: &mut OrderCache,
+/// Selects the entries whose cached metadata should be re-read.
+type NeedsMetadata<'q> = Box<dyn Fn(&Entry) -> bool + 'q>;
+
+/// Re-read the metadata of the entries `ids` (every entry for `None`) that
+/// `needs` selects. The `stat` calls run under the shared lock `state`; only
+/// values that changed take the exclusive lock, briefly. Returns a shared
+/// lock on the refreshed index: if its epoch differs from the one `ids` came
+/// from, `ids` are stale.
+fn refresh_metadata<'a>(
+    index_lock: &'a IndexLock,
+    state: RwLockReadGuard<'a, IndexState>,
+    ids: Option<&[u32]>,
+    needs: &dyn Fn(&Entry) -> bool,
+) -> RwLockReadGuard<'a, IndexState> {
+    let index = &state.index;
+    let epoch = index.epoch();
+    let mut updates = Vec::new();
+    let mut check = |id: u32| {
+        let entry = index.entry(id);
+        let original = entry.metadata();
+        if needs(&entry)
+            && let Some(metadata) = index.read_metadata(id)
+            && metadata != original
+        {
+            updates.push((id, original, metadata));
+        }
+    };
+    match ids {
+        Some(ids) => ids.iter().copied().for_each(&mut check),
+        None => (0..entry_id(index.count())).for_each(&mut check),
+    }
+    if updates.is_empty() {
+        return state;
+    }
+    drop(state);
+    apply_metadata(index_lock, epoch, &updates);
+    index_lock.read()
+}
+
+/// Store metadata read under a shared lock at `epoch`, unless the IDs have
+/// changed meaning or a writer has already updated that entry since.
+fn apply_metadata(index_lock: &IndexLock, epoch: u64, updates: &[(u32, Metadata, Metadata)]) {
+    if updates.is_empty() {
+        return;
+    }
+    let mut state = index_lock.write();
+    if state.index.epoch() == epoch {
+        for &(id, original, metadata) in updates {
+            if state.index.entry(id).metadata() == original {
+                state.index.set_metadata_by_id(id, metadata);
+            }
+        }
+    }
+}
+
+/// Refresh `entry`, a copy of entry `id`, from the filesystem, remembering a
+/// changed value in `pending` for [`apply_metadata`].
+fn refresh_copy(
+    index: &Index,
+    id: u32,
+    entry: &mut Entry,
+    pending: &mut Vec<(u32, Metadata, Metadata)>,
+) {
+    let original = entry.metadata();
+    if let Some(metadata) = index.read_metadata(id)
+        && metadata != original
+    {
+        entry.set_metadata(metadata);
+        pending.push((id, original, metadata));
+    }
+}
+
+/// Match and sort `query`, returning the IDs with the shared index lock they
+/// are valid under.
+fn prepare_query_ids<'a>(
+    index_lock: &'a IndexLock,
     query: &Query,
     index_size: bool,
-) -> Vec<u32> {
+) -> (RwLockReadGuard<'a, IndexState>, Vec<u32>) {
     let (sort_key, ascending) = sort_params(query.sort);
 
     // Indexing, reconciliation and watcher events maintain cached metadata.
     // Hydrate missing date fields instead of stat-ing every match on every
-    // query/rebuild while holding the shared index lock.
+    // query/rebuild while holding the index lock.
     let needs_all_metadata = query.date_modified.is_some()
         || query.date_created.is_some()
         || query.date_accessed.is_some();
+    let mut state = index_lock.read();
     if needs_all_metadata {
-        for id in 0..entry_id(index.count()) {
-            if missing_query_dates(&index.entries[id as usize], query) {
-                index.update_metadata_by_id(id);
-            }
-        }
+        state = refresh_metadata(index_lock, state, None, &|entry| {
+            missing_query_dates(entry, query)
+        });
     }
 
-    let mut ids = match_query(index, query);
+    let mut ids = match_query(&state.index, query);
 
-    if matches!(
+    let needs: Option<NeedsMetadata<'_>> = if matches!(
         sort_key,
         SortKey::Modified | SortKey::Created | SortKey::Accessed
     ) && !needs_all_metadata
     {
-        for &id in &ids {
-            if missing_sort_date(&index.entries[id as usize], sort_key) {
-                index.update_metadata_by_id(id);
-            }
-        }
+        Some(Box::new(move |entry| missing_sort_date(entry, sort_key)))
     } else if index_size {
-        for id in &ids {
-            let entry = &index.entries[*id as usize];
-            if entry.is_dir || entry.size != 0 {
-                continue;
-            }
-            index.update_metadata_by_id(*id);
+        Some(Box::new(|entry| !entry.is_dir && entry.size == 0))
+    } else {
+        None
+    };
+    if let Some(needs) = needs {
+        let epoch = state.index.epoch();
+        let revision = state.index.revision();
+        let metadata_revision = state.index.metadata_revision();
+        let metadata_matters = needs_all_metadata || query.size.is_some();
+        state = refresh_metadata(index_lock, state, Some(&ids), &needs);
+        if state.index.epoch() != epoch
+            || state.index.revision() != revision
+            || (metadata_matters && state.index.metadata_revision() != metadata_revision)
+        {
+            ids = match_query(&state.index, query);
         }
     }
 
-    orders.sort(index, &mut ids, sort_key, ascending);
+    state
+        .orders
+        .lock()
+        .unwrap()
+        .sort(&state.index, &mut ids, sort_key, ascending);
 
-    ids
+    (state, ids)
 }
 
-fn missing_sort_date(entry: &toge_core::index::Entry, key: SortKey) -> bool {
+fn missing_sort_date(entry: &Entry, key: SortKey) -> bool {
     match key {
         SortKey::Modified => entry.modified == 0,
         SortKey::Created => entry.created == 0,
@@ -659,29 +844,23 @@ fn missing_sort_date(entry: &toge_core::index::Entry, key: SortKey) -> bool {
     }
 }
 
-fn missing_query_dates(entry: &toge_core::index::Entry, query: &Query) -> bool {
+fn missing_query_dates(entry: &Entry, query: &Query) -> bool {
     (query.date_modified.is_some() && entry.modified == 0)
         || (query.date_created.is_some() && entry.created == 0)
         || (query.date_accessed.is_some() && entry.accessed == 0)
 }
 
-fn result_row(entry: &toge_core::index::Entry, query: &Query, highlight: bool) -> ResultRow {
+fn result_row(entry: EntryRef<'_>, query: &Query, highlight: bool) -> ResultRow {
+    let path = entry.path();
     let display_path = if highlight && !query.terms.is_empty() {
-        highlight_path(&entry.path, query)
+        highlight_path(&path, query)
     } else {
-        entry.path.clone()
-    };
-    let name = entry.name().to_string();
-    let parent_end = entry.name_off as usize;
-    let parent = if parent_end > 0 {
-        entry.path[..parent_end.saturating_sub(1)].to_string()
-    } else {
-        String::new()
+        path
     };
     ResultRow {
         path: display_path,
-        name,
-        parent,
+        name: entry.name().to_string(),
+        parent: entry.parent().unwrap_or_default().to_string(),
         extension: entry.extension().to_string(),
         is_dir: entry.is_dir,
         size: entry.size,
@@ -797,15 +976,15 @@ impl StreamCursor {
     }
 }
 
-/// Stream the results of `request`, locking `state` only while filling each
-/// batch. The lock is released while the client reads, so a slow reader such
-/// as a pager holds up nothing but its own stream. `project` picks the index
-/// and order cache out of the locked state.
-fn stream_results<S>(
+/// Stream the results of `request`, holding the shared index lock only while
+/// filling each batch. The lock is released while the client reads, so a slow
+/// reader such as a pager holds up nothing but its own stream, and other
+/// readers run alongside it. Metadata read while filling a batch is stored
+/// under a brief exclusive lock afterwards.
+fn stream_results(
     stream: &mut UnixStream,
     request: &StreamQueryRequest,
-    state: &Mutex<S>,
-    project: impl Fn(&mut S) -> (&mut Index, &mut OrderCache),
+    index_lock: &IndexLock,
     index_size: bool,
 ) -> io::Result<()> {
     let query = match Query::parse(&request.query.raw) {
@@ -832,17 +1011,19 @@ fn stream_results<S>(
     };
     let mut budget = STREAM_LOCK_BUDGET;
     let (mut cursor, mut epoch, mut count) = {
-        let mut guard = state.lock().unwrap();
-        let (index, orders) = project(&mut guard);
         let started = Instant::now();
         // Index-order streams visit only trigram/extension candidates when
         // the query has a selective seed; posting lists are sorted, so order
         // holds. Otherwise every slot is scanned without an ID buffer.
-        let ids = if matched {
-            Some(prepare_query_ids(index, orders, &query, index_size))
+        let (state, ids) = if matched {
+            let (state, ids) = prepare_query_ids(index_lock, &query, index_size);
+            (state, Some(ids))
         } else {
-            candidate_ids(index, &query)
+            let state = index_lock.read();
+            let ids = candidate_ids(&state.index, &query);
+            (state, ids)
         };
+        let index = &state.index;
         let cursor = match ids {
             Some(ids) => StreamCursor::Ids { ids, next: 0 },
             None => StreamCursor::Scan {
@@ -854,15 +1035,16 @@ fn stream_results<S>(
         budget = budget.saturating_sub(started.elapsed());
         (cursor, index.epoch(), index.count())
     };
+    let mut pending: Vec<(u32, Metadata, Metadata)> = Vec::new();
     loop {
         let mut rows = Vec::with_capacity(STREAM_BATCH_SIZE);
         let finished = {
-            let mut guard = state.lock().unwrap();
-            let (index, _) = project(&mut guard);
+            let state = index_lock.read();
+            let index = &state.index;
             let started = Instant::now();
             if index.epoch() != epoch {
                 let Some(removals) = index.removals_since(epoch) else {
-                    drop(guard);
+                    drop(state);
                     return write_stream_event(
                         stream,
                         &StreamEvent::Error("the index was rebuilt during the stream".into()),
@@ -886,22 +1068,17 @@ fn stream_results<S>(
                     finished = true;
                     break;
                 };
-                if !matched
-                    && needs_dates
-                    && missing_query_dates(&index.entries[id as usize], &query)
-                {
-                    index.update_metadata_by_id(id);
+                // A copy, so metadata read now can be used before it is stored.
+                let mut entry = *index.entry(id);
+                if !matched && needs_dates && missing_query_dates(&entry, &query) {
+                    refresh_copy(index, id, &mut entry, &mut pending);
                 }
-                if !matched && !matcher.matches(&index.entries[id as usize]) {
+                if !matched && !matcher.matches(index.view(&entry)) {
                     continue;
                 }
-                if !matched && index_size {
-                    let entry = &index.entries[id as usize];
-                    if !entry.is_dir && entry.size == 0 {
-                        index.update_metadata_by_id(id);
-                    }
+                if !matched && index_size && !entry.is_dir && entry.size == 0 {
+                    refresh_copy(index, id, &mut entry, &mut pending);
                 }
-                let entry = &index.entries[id as usize];
                 let ordinal = summary.total_count;
                 summary.total_count += 1;
                 summary.total_size = summary.total_size.saturating_add(entry.size);
@@ -910,7 +1087,11 @@ fn stream_results<S>(
                 {
                     continue;
                 }
-                rows.push(result_row(entry, &query, request.query.highlight));
+                rows.push(result_row(
+                    index.view(&entry),
+                    &query,
+                    request.query.highlight,
+                ));
                 summary.returned_count += 1;
                 if rows.len() == STREAM_BATCH_SIZE {
                     break;
@@ -920,6 +1101,8 @@ fn stream_results<S>(
             count = index.count();
             finished
         };
+        apply_metadata(index_lock, epoch, &pending);
+        pending.clear();
         if !rows.is_empty() {
             write_stream_event(
                 stream,
@@ -941,22 +1124,16 @@ fn handle_stream_request(
     stream: &mut UnixStream,
     request: &StreamQueryRequest,
     config: &Config,
-    state: &Arc<Mutex<DaemonState>>,
+    daemon: &Daemon,
 ) -> io::Result<()> {
-    if state.lock().unwrap().status != DaemonStatus::Ready {
+    if !daemon.is_ready() {
         return write_stream_event(
             stream,
             &StreamEvent::Error("daemon not ready".into()),
             Some(Instant::now() + Duration::from_secs(5)),
         );
     }
-    stream_results(
-        stream,
-        request,
-        state,
-        |st| (&mut st.index, &mut st.orders),
-        config.index_size,
-    )
+    stream_results(stream, request, &daemon.index, config.index_size)
 }
 
 fn highlight_path(path: &str, query: &Query) -> String {
@@ -1093,7 +1270,7 @@ fn serve(
     state_dir: &Path,
     config_dir: &Path,
     config: &Config,
-    state: &Arc<Mutex<DaemonState>>,
+    daemon: &Arc<Daemon>,
     socket_path: &Path,
 ) -> io::Result<()> {
     ensure_private_dir(state_dir.parent().unwrap_or(state_dir))?;
@@ -1132,7 +1309,7 @@ fn serve(
         let state_dir = state_dir.to_path_buf();
         let config_dir = config_dir.to_path_buf();
         let config = config.clone();
-        let state = state.clone();
+        let daemon = Arc::clone(daemon);
         // Sessions stay open until the client leaves, and streams wait on
         // their reader, so Quit shuts their sockets down to unblock them;
         // other requests finish on their own.
@@ -1146,16 +1323,16 @@ fn serve(
             Request::StreamQuery(request) => {
                 // Transport failures close the connection. EOF without Done
                 // lets clients distinguish an interrupted stream from success.
-                let _ = handle_stream_request(&mut s, &request, &config, &state);
+                let _ = handle_stream_request(&mut s, &request, &config, &daemon);
             }
             ref request @ (Request::OpenSession(ref open)
             | Request::OpenSessionPreview(ref open)) => {
                 let preview = matches!(request, Request::OpenSessionPreview(_));
                 let env = session::SessionEnv::new(&config, &state_dir, &config_dir);
-                let _ = session::serve_session_with_preview(&mut s, open, &env, &state, preview);
+                let _ = session::serve_session_with_preview(&mut s, open, &env, &daemon, preview);
             }
             req => {
-                let resp = handle_request(req, &state_dir, &config, &state);
+                let resp = handle_request(req, &state_dir, &config, &daemon);
                 let _ = write_response(&mut s, &resp);
             }
         });
@@ -1217,20 +1394,14 @@ fn main() {
         let _ = fs::remove_file(state_dir.join("index.bin"));
     }
 
-    let state = Arc::new(Mutex::new(DaemonState {
-        index: Index::new(),
-        status: DaemonStatus::Starting,
-        status_message: "Initializing daemon".to_string(),
-        build_duration_ms: 0,
-        last_updated_unix: 0,
-        watcher: WatcherStatus::default(),
-        watcher_log: Vec::new(),
-        orders: OrderCache::default(),
-        index_generation: 0,
-    }));
+    let daemon = Arc::new(Daemon::new(
+        Index::new(),
+        DaemonStatus::Starting,
+        "Initializing daemon",
+    ));
 
     {
-        let mut st = state.lock().unwrap();
+        let mut st = daemon.status();
         st.status = DaemonStatus::LoadingConfig;
         st.status_message = "Loading configuration".to_string();
     }
@@ -1244,14 +1415,14 @@ fn main() {
         .unwrap_or_else(|_| Config::default_config());
 
     {
-        let mut st = state.lock().unwrap();
+        let mut st = daemon.status();
         st.status = DaemonStatus::LoadingIndex;
         st.status_message = "Checking for cached index".to_string();
     }
 
     let socket = socket_path.unwrap_or_else(|| state_dir.join("toged.sock"));
 
-    let watcher_state = Arc::clone(&state);
+    let watcher_state = Arc::clone(&daemon);
     let watcher_state_dir = state_dir.clone();
     let watcher_config_dir = config_dir.clone();
     let watcher_config = config.clone();
@@ -1264,7 +1435,7 @@ fn main() {
 
     let index_state_dir = state_dir.clone();
     let index_config = config.clone();
-    let index_state = Arc::clone(&state);
+    let index_state = Arc::clone(&daemon);
     let spawn_result = thread::Builder::new().spawn({
         let watcher_failure = watcher_failure.clone();
         move || {
@@ -1279,10 +1450,10 @@ fn main() {
 
     if let Err(err) = spawn_result {
         eprintln!("background indexing unavailable: {err}");
-        start_index(&state_dir, &config, &state, watcher_failure.as_deref());
+        start_index(&state_dir, &config, &daemon, watcher_failure.as_deref());
     }
 
-    serve(&state_dir, &config_dir, &config, &state, &socket).unwrap();
+    serve(&state_dir, &config_dir, &config, &daemon, &socket).unwrap();
 }
 
 /// Watcher events applied per index-lock acquisition.
@@ -1341,7 +1512,7 @@ struct Resync {
 
 fn request_resync(
     resync: &Arc<Mutex<Resync>>,
-    state: &Arc<Mutex<DaemonState>>,
+    daemon: &Arc<Daemon>,
     config: &Config,
     state_dir: &Path,
 ) {
@@ -1353,15 +1524,15 @@ fn request_resync(
         }
         pending.running = true;
     }
-    let (resync, state, config, state_dir) = (
+    let (resync, daemon, config, state_dir) = (
         Arc::clone(resync),
-        Arc::clone(state),
+        Arc::clone(daemon),
         config.clone(),
         state_dir.to_path_buf(),
     );
     thread::spawn(move || {
         loop {
-            resync_after_overflow(&state, &config, &state_dir);
+            resync_after_overflow(&daemon, &config, &state_dir);
             let mut pending = resync.lock().unwrap();
             if !pending.again {
                 pending.running = false;
@@ -1369,26 +1540,26 @@ fn request_resync(
             }
             pending.again = false;
         }
-        let mut st = state.lock().unwrap();
+        let mut st = daemon.status();
         st.watcher.is_healthy = st.watcher.watch_failure_count == 0;
     });
 }
 
 /// Lost events can only be recovered by walking. The current index keeps
 /// serving queries meanwhile, as at startup.
-fn resync_after_overflow(state: &Arc<Mutex<DaemonState>>, config: &Config, state_dir: &Path) {
-    let generation = {
-        let mut st = state.lock().unwrap();
-        st.status_message = "Reconciling after watcher overflow".to_string();
-        st.index_generation
-    };
+fn resync_after_overflow(daemon: &Daemon, config: &Config, state_dir: &Path) {
+    daemon.status().status_message = "Reconciling after watcher overflow".to_string();
+    let generation = daemon.index.read().generation;
     let start = Instant::now();
-    if reconcile_served_index(config, state, generation) {
-        let mut st = state.lock().unwrap();
-        let _ = save_index(&st.index, state_dir);
+    if reconcile_served_index(config, daemon, generation) {
+        {
+            let state = daemon.index.read();
+            let _ = save_index(&state.index, state_dir);
+        }
+        let mut st = daemon.status();
         st.build_duration_ms = elapsed_ms(start);
         st.last_updated_unix = current_unix_time();
-        st.status_message = format!("Reindexed {} entries", st.index.count());
+        st.status_message = format!("Reindexed {} entries", daemon.index.count());
         append_watcher_log(&mut st, "reindex completed after watcher overflow");
     }
 }
@@ -1475,13 +1646,15 @@ fn resolve_events(
     changes
 }
 
-/// Apply one resolved change. Returns true when events were lost and the
-/// index must be reconciled with the disk.
+/// Apply one resolved change to the index, adding its watcher log lines to
+/// `log`. Returns true when events were lost and the index must be
+/// reconciled with the disk.
 fn apply_change(
-    st: &mut DaemonState,
+    index: &mut Index,
     change: &IndexChange,
     config: &Config,
     roots: &[PathBuf],
+    log: &mut Vec<String>,
 ) -> bool {
     match change {
         IndexChange::Create {
@@ -1489,50 +1662,76 @@ fn apply_change(
             is_dir,
             metadata,
         } => {
-            append_watcher_log(
-                st,
-                format!("create {}{}", path, if *is_dir { " (dir)" } else { "" }),
-            );
-            index_created_path_with(st, path, *is_dir, *metadata, config);
+            log.push(format!(
+                "create {}{}",
+                path,
+                if *is_dir { " (dir)" } else { "" }
+            ));
+            index_created_path_with(index, path, *is_dir, *metadata, config);
         }
         IndexChange::Delete { path } => {
-            append_watcher_log(st, format!("delete {path}"));
-            remove_deleted_path(&mut st.index, path, roots);
+            log.push(format!("delete {path}"));
+            remove_deleted_path(index, path, roots);
         }
         IndexChange::Modify { path, metadata } => {
-            append_watcher_log(st, format!("modify {path}"));
+            log.push(format!("modify {path}"));
             // Refresh only entries already indexed, with the same type.
-            if let Some(id) = st.index.id_by_path(path) {
-                let entry = &st.index.entries[id as usize];
-                if entry.path == *path {
-                    let is_dir = entry.is_dir;
-                    let (size, modified, created, accessed) = *metadata;
-                    st.index
-                        .insert_with_metadata(path, is_dir, size, modified, created, accessed);
-                }
+            if let Some(id) = index.id_by_path(path) {
+                let is_dir = index.entry(id).is_dir;
+                let (size, modified, created, accessed) = *metadata;
+                index.insert_with_metadata(path, is_dir, size, modified, created, accessed);
             }
         }
         IndexChange::Move { from, to } => {
-            append_watcher_log(st, format!("move {from} -> {to}"));
-            remove_deleted_path(&mut st.index, from, roots);
-            index_created_path(st, to, Path::new(to).is_dir(), config);
+            log.push(format!("move {from} -> {to}"));
+            remove_deleted_path(index, from, roots);
+            index_created_path(index, to, Path::new(to).is_dir(), config);
         }
         IndexChange::Overflow => {
             eprintln!("fanotify queue overflow — some events may have been lost");
-            st.watcher.watch_overflow_count += 1;
-            st.watcher.is_healthy = false;
-            append_watcher_log(
-                st,
-                "overflow: fanotify queue overflow — some events may have been lost",
-            );
+            log.push("overflow: fanotify queue overflow — some events may have been lost".into());
             return true;
         }
     }
     false
 }
 
+/// Apply `changes` in chunks, releasing the index lock between chunks so
+/// queries are not stuck behind a burst of filesystem activity. Returns
+/// whether events were lost.
+fn apply_changes(
+    daemon: &Daemon,
+    changes: &[IndexChange],
+    config: &Config,
+    roots: &[PathBuf],
+) -> bool {
+    let mut overflowed = false;
+    for chunk in changes.chunks(WATCH_APPLY_BATCH) {
+        let mut log = Vec::new();
+        let mut overflows = 0;
+        {
+            let mut state = daemon.index.write();
+            for change in chunk {
+                if apply_change(&mut state.index, change, config, roots, &mut log) {
+                    overflows += 1;
+                }
+            }
+        }
+        let mut st = daemon.status();
+        for line in log {
+            append_watcher_log(&mut st, line);
+        }
+        if overflows > 0 {
+            st.watcher.watch_overflow_count += overflows;
+            st.watcher.is_healthy = false;
+            overflowed = true;
+        }
+    }
+    overflowed
+}
+
 fn start_watcher(
-    state: Arc<Mutex<DaemonState>>,
+    daemon: Arc<Daemon>,
     state_dir: PathBuf,
     config_dir: PathBuf,
     config: Config,
@@ -1541,11 +1740,8 @@ fn start_watcher(
         .name("fanotify-watcher".into())
         .spawn(move || {
             loop {
-                {
-                    let st = state.lock().unwrap();
-                    if st.status == DaemonStatus::StartingWatcher {
-                        break;
-                    }
+                if daemon.status().status == DaemonStatus::StartingWatcher {
+                    break;
                 }
                 thread::sleep(std::time::Duration::from_millis(100));
             }
@@ -1554,7 +1750,7 @@ fn start_watcher(
                 Ok(watcher) => watcher,
                 Err(e) => {
                     eprintln!("Failed to create fanotify watcher: {e}");
-                    mark_watcher_unavailable(&state, &format!("initialization error: {e}"));
+                    mark_watcher_unavailable(&daemon, &format!("initialization error: {e}"));
                     return;
                 }
             };
@@ -1564,13 +1760,13 @@ fn start_watcher(
             let resync = Arc::new(Mutex::new(Resync::default()));
             let watcher_status = install_watches(&mut watcher, &dirs);
             {
-                let mut st = state.lock().unwrap();
+                let mut st = daemon.status();
                 st.watcher = watcher_status;
                 if st.watcher.is_healthy {
                     st.status = DaemonStatus::Ready;
                     st.status_message = format!(
                         "Indexed {} entries in {}ms",
-                        st.index.count(),
+                        daemon.index.count(),
                         st.build_duration_ms
                     );
                     append_watcher_log(&mut st, "using fanotify filesystem watcher");
@@ -1601,17 +1797,8 @@ fn start_watcher(
                 }
 
                 let changes = resolve_events(events, &scope, &mut watcher);
-                let mut overflowed = false;
-                // Release the lock between chunks so queries are not stuck
-                // behind a burst of filesystem activity.
-                for chunk in changes.chunks(WATCH_APPLY_BATCH) {
-                    let mut st = state.lock().unwrap();
-                    for change in chunk {
-                        overflowed |= apply_change(&mut st, change, &config, &scope.roots);
-                    }
-                }
-                if overflowed {
-                    request_resync(&resync, &state, &config, &state_dir);
+                if apply_changes(&daemon, &changes, &config, &scope.roots) {
+                    request_resync(&resync, &daemon, &config, &state_dir);
                 }
             }
         });

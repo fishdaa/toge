@@ -1,15 +1,37 @@
 //! Core in-memory index.
+//!
+//! Entries are stored compactly: each keeps the ID of its parent directory in
+//! a deduplicated directory table and its filename in one shared byte arena,
+//! so no entry owns a heap allocation and a directory's path is stored once
+//! however many entries it holds. Trigram posting lists are delta-compressed
+//! (see [`posting`]) and paths are found through an ID-only hash table.
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::ops::Deref;
 
 use memchr::memchr2;
 
-/// An entry in the search index.
-#[derive(Debug, Clone, PartialEq, Eq)]
+mod posting;
+mod table;
+
+use posting::{Cursor, Posting};
+pub(crate) use table::FxHashMap;
+use table::{Dirs, PathTable, hash_table_bytes, path_tag};
+
+/// `Entry::parent` of a path that has no `/`.
+const NO_PARENT: u32 = u32::MAX;
+
+/// An entry's stored record: where its name lives, its parent directory and
+/// its metadata. Read paths and names through [`EntryRef`] (from
+/// [`Index::entry`]), which dereferences to this record for the metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Entry {
-    pub path: String,
-    pub name_off: u16,
-    pub ext_off: u16,
+    parent: u32,
+    name_start: u32,
+    name_len: u32,
+    /// Extension start relative to the name (0: no extension).
+    ext_rel: u16,
     pub is_dir: bool,
     pub size: u64,
     pub modified: i64,
@@ -17,20 +39,186 @@ pub struct Entry {
     pub accessed: i64,
 }
 
+/// `(size, modified, created, accessed)` as read from the filesystem.
+pub type Metadata = (u64, i64, i64, i64);
+
 impl Entry {
-    /// Return the filename portion of the path.
-    pub fn name(&self) -> &str {
-        &self.path[self.name_off as usize..]
+    pub fn metadata(&self) -> Metadata {
+        (self.size, self.modified, self.created, self.accessed)
     }
 
-    /// Return the extension (without dot), or empty string if none.
-    pub fn extension(&self) -> &str {
-        let name_start = self.name_off as usize;
-        let ext_start = self.ext_off as usize;
-        if ext_start > name_start && ext_start < self.path.len() {
-            &self.path[ext_start..]
+    pub fn set_metadata(&mut self, (size, modified, created, accessed): Metadata) {
+        self.size = size;
+        self.modified = modified;
+        self.created = created;
+        self.accessed = accessed;
+    }
+}
+
+/// An entry of an [`Index`]: its record plus access to its name and path.
+#[derive(Debug, Clone, Copy)]
+pub struct EntryRef<'a> {
+    index: &'a Index,
+    entry: &'a Entry,
+}
+
+impl Deref for EntryRef<'_> {
+    type Target = Entry;
+
+    fn deref(&self) -> &Entry {
+        self.entry
+    }
+}
+
+impl<'a> EntryRef<'a> {
+    /// The filename portion of the path.
+    #[inline]
+    pub fn name(&self) -> &'a str {
+        self.index.name_of(self.entry)
+    }
+
+    /// The extension (without dot), or an empty string if none.
+    pub fn extension(&self) -> &'a str {
+        let name = self.name();
+        let ext = self.entry.ext_rel as usize;
+        if ext > 0 && ext < name.len() {
+            &name[ext..]
         } else {
             ""
+        }
+    }
+
+    /// The text before the last `/` of the path, or `None` without a `/`.
+    #[inline]
+    pub fn parent(&self) -> Option<&'a str> {
+        (self.entry.parent != NO_PARENT).then(|| self.index.dirs.get(self.entry.parent))
+    }
+
+    /// Identifies the parent directory within this index while it is
+    /// unchanged: entries with equal parent text share it.
+    #[inline]
+    pub fn parent_id(&self) -> Option<u32> {
+        (self.entry.parent != NO_PARENT).then_some(self.entry.parent)
+    }
+
+    /// The index this entry belongs to.
+    pub fn index(&self) -> &'a Index {
+        self.index
+    }
+
+    /// The path as `[parent, separator, name]`; the separator is empty for
+    /// paths without a `/`.
+    #[inline]
+    pub fn path_parts(&self) -> [&'a str; 3] {
+        match self.parent() {
+            Some(parent) => [parent, "/", self.name()],
+            None => ["", "", self.name()],
+        }
+    }
+
+    pub fn path(&self) -> String {
+        let mut path = String::with_capacity(self.path_len());
+        self.write_path(&mut path);
+        path
+    }
+
+    /// Replace `out` with the path, reusing its allocation.
+    pub fn write_path(&self, out: &mut String) {
+        out.clear();
+        for part in self.path_parts() {
+            out.push_str(part);
+        }
+    }
+
+    pub fn path_len(&self) -> usize {
+        self.path_parts().iter().map(|part| part.len()).sum()
+    }
+
+    /// Byte offset of the name within the path.
+    pub fn name_offset(&self) -> usize {
+        self.path_len() - self.name().len()
+    }
+
+    /// Byte offset of the extension within the path, or 0 without one.
+    pub(crate) fn ext_offset(&self) -> usize {
+        match self.entry.ext_rel {
+            0 => 0,
+            ext => self.name_offset() + usize::from(ext),
+        }
+    }
+
+    pub fn path_eq(&self, path: &str) -> bool {
+        let [parent, separator, name] = self.path_parts();
+        path.len() == parent.len() + separator.len() + name.len()
+            && path.ends_with(name)
+            && path.starts_with(parent)
+            && path[parent.len()..].starts_with(separator)
+    }
+
+    pub fn path_starts_with(&self, prefix: &str) -> bool {
+        let mut rest = prefix.as_bytes();
+        for part in self.path_parts() {
+            let part = part.as_bytes();
+            let shared = rest.len().min(part.len());
+            if part[..shared] != rest[..shared] {
+                return false;
+            }
+            rest = &rest[shared..];
+        }
+        rest.is_empty()
+    }
+
+    /// Compare paths bytewise, as `self.path().cmp(&other.path())` would.
+    pub fn path_cmp(&self, other: &EntryRef<'_>) -> Ordering {
+        cmp_parts(&self.path_parts(), &other.path_parts())
+    }
+
+    /// FNV-1a hash of the path, as [`Index`] keys it.
+    pub fn path_hash(&self) -> u64 {
+        self.path_parts().iter().fold(fnv1a_64(&[]), |hash, part| {
+            fnv1a_extend(hash, part.as_bytes())
+        })
+    }
+
+    pub(crate) fn is_char_boundary(&self, offset: usize) -> bool {
+        let mut offset = offset;
+        for part in self.path_parts() {
+            if offset <= part.len() {
+                return part.is_char_boundary(offset);
+            }
+            offset -= part.len();
+        }
+        false
+    }
+}
+
+/// Compare the concatenations of `a` and `b` without building them.
+pub fn cmp_parts(a: &[&str], b: &[&str]) -> Ordering {
+    let (mut a_part, mut a_pos, mut b_part, mut b_pos) = (0, 0, 0, 0);
+    loop {
+        while a_part < a.len() && a_pos == a[a_part].len() {
+            a_part += 1;
+            a_pos = 0;
+        }
+        while b_part < b.len() && b_pos == b[b_part].len() {
+            b_part += 1;
+            b_pos = 0;
+        }
+        match (a_part < a.len(), b_part < b.len()) {
+            (false, false) => return Ordering::Equal,
+            (false, true) => return Ordering::Less,
+            (true, false) => return Ordering::Greater,
+            (true, true) => {}
+        }
+        let left = &a[a_part].as_bytes()[a_pos..];
+        let right = &b[b_part].as_bytes()[b_pos..];
+        let shared = left.len().min(right.len());
+        match left[..shared].cmp(&right[..shared]) {
+            Ordering::Equal => {
+                a_pos += shared;
+                b_pos += shared;
+            }
+            unequal => return unequal,
         }
     }
 }
@@ -147,12 +335,15 @@ fn gallop(list: &[u32], from: usize, target: u32) -> usize {
 /// Each list is advanced by galloping to the other lists' current candidate,
 /// so intersecting a rare trigram with a huge common one costs
 /// `O(rare * log(common))` rather than a scan of the common list.
-pub(crate) fn intersect_trigram_lists(trigrams: &HashMap<u32, Vec<u32>>, keys: &[u32]) -> Vec<u32> {
+pub(crate) fn intersect_trigram_lists(
+    trigrams: &FxHashMap<u32, Posting>,
+    keys: &[u32],
+) -> Vec<u32> {
     if keys.is_empty() {
         return Vec::new();
     }
 
-    let mut lists = Vec::<&[u32]>::with_capacity(keys.len());
+    let mut lists = Vec::<&Posting>::with_capacity(keys.len());
     for key in keys {
         let Some(list) = trigrams.get(key) else {
             return Vec::new();
@@ -164,22 +355,20 @@ pub(crate) fn intersect_trigram_lists(trigrams: &HashMap<u32, Vec<u32>>, keys: &
     if lists.len() == 1 {
         return lists[0].to_vec();
     }
-    let Some(&first) = lists[0].first() else {
+    let mut cursors: Vec<Cursor<'_>> = lists.iter().map(|list| list.cursor()).collect();
+    let Some(first) = cursors[0].seek(0) else {
         return Vec::new();
     };
 
     // Leapfrog join: visit the lists in turn, moving each to the first value
     // >= the candidate. A larger value becomes the new candidate; once every
     // list in a row holds the candidate, it is in the intersection.
-    let mut cursors = vec![0_usize; lists.len()];
     let mut result = Vec::new();
     let mut candidate = first;
     let mut agreeing = 0;
-    'outer: for turn in (0..lists.len()).cycle() {
-        let list = lists[turn];
-        let cursor = &mut cursors[turn];
-        *cursor = gallop(list, *cursor, candidate);
-        let Some(&value) = list.get(*cursor) else {
+    let count = cursors.len();
+    'outer: for turn in (0..count).cycle() {
+        let Some(value) = cursors[turn].seek(candidate) else {
             break 'outer;
         };
         if value == candidate {
@@ -188,7 +377,7 @@ pub(crate) fn intersect_trigram_lists(trigrams: &HashMap<u32, Vec<u32>>, keys: &
             candidate = value;
             agreeing = 1;
         }
-        if agreeing == lists.len() {
+        if agreeing == count {
             result.push(candidate);
             let Some(next) = candidate.checked_add(1) else {
                 break;
@@ -263,14 +452,27 @@ pub(crate) fn push_index_value<T>(values: &mut Vec<T>, value: T) {
     values.push(value);
 }
 
+/// Source of [`Index::dirs_version`] values, unique across every index in
+/// the process.
+static NEXT_DIRS_VERSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Names are compacted once removed names take this many bytes and more
+/// than half the arena.
+const NAME_GARBAGE_MIN: usize = 64 * 1024;
+
 /// Tiered search index.
 #[derive(Debug, Clone, Default)]
 pub struct Index {
-    pub entries: Vec<Entry>,
-    pub(crate) by_ext: HashMap<String, Vec<u32>>,
-    pub(crate) path_to_id: HashMap<u64, u32>,
-    pub(crate) trigrams: HashMap<u32, Vec<u32>>,
-    pub(crate) prefix_first_byte: HashMap<u8, Vec<u32>>,
+    pub(crate) records: Vec<Entry>,
+    /// Every entry's name, back to back. Removed names stay until
+    /// [`Index::compact`] or enough of them pile up.
+    names: String,
+    name_garbage: usize,
+    dirs: Dirs,
+    dirs_version: u64,
+    pub(crate) by_ext: FxHashMap<String, Vec<u32>>,
+    paths: PathTable,
+    pub(crate) trigrams: FxHashMap<u32, Posting>,
     /// Bumped whenever existing IDs may refer to different entries (removal
     /// swaps the last entry into the freed slot, or the index is replaced).
     pub(crate) epoch: u64,
@@ -287,7 +489,7 @@ pub struct Index {
     pub(crate) removal_base: u64,
 }
 
-/// Converts a position in [`Index::entries`] to its entry ID.
+/// Converts a position in the index to its entry ID.
 ///
 /// [`Index::insert_with_metadata`] refuses to grow an index to `u32::MAX`
 /// entries, so every position and the entry count itself fit in a `u32`.
@@ -298,13 +500,21 @@ pub fn entry_id(position: usize) -> u32 {
 /// Removal records kept for [`Index::removals_since`]; older caches rebuild.
 const REMOVAL_LOG_LIMIT: usize = 1 << 16;
 
+/// Split `path` at its last `/` into `(parent, name, name_start)`.
+fn split_path(path: &str) -> (Option<&str>, &str, usize) {
+    match path.rfind('/') {
+        Some(slash) => (Some(&path[..slash]), &path[slash + 1..], slash + 1),
+        None => (None, path, 0),
+    }
+}
+
 impl Index {
     pub fn new() -> Self {
         Self::default()
     }
 
     fn entry_count_u32(&self) -> u32 {
-        entry_id(self.entries.len())
+        entry_id(self.records.len())
     }
 
     /// Counter that changes whenever previously returned IDs may be stale.
@@ -321,6 +531,18 @@ impl Index {
     /// change through [`Index::insert_with_metadata`].
     pub fn metadata_revision(&self) -> u64 {
         self.metadata_revision
+    }
+
+    /// Identifies the meaning of every [`EntryRef::parent_id`]: while it is
+    /// unchanged, a parent ID keeps naming the same directory text. Distinct
+    /// indexes never share a non-zero version.
+    pub fn dirs_version(&self) -> u64 {
+        self.dirs_version
+    }
+
+    /// Upper bound (exclusive) of [`EntryRef::parent_id`] values.
+    pub fn dir_slots(&self) -> usize {
+        self.dirs.slot_count()
     }
 
     /// Mark this index as the replacement of `previous`, invalidating IDs
@@ -371,6 +593,45 @@ impl Index {
         remap
     }
 
+    #[inline]
+    fn name_of(&self, entry: &Entry) -> &str {
+        let start = entry.name_start as usize;
+        &self.names[start..start + entry.name_len as usize]
+    }
+
+    /// The entry with `id`. Panics if there is none, like slice indexing.
+    #[inline]
+    pub fn entry(&self, id: u32) -> EntryRef<'_> {
+        EntryRef {
+            index: self,
+            entry: &self.records[id as usize],
+        }
+    }
+
+    pub fn get(&self, id: u32) -> Option<EntryRef<'_>> {
+        self.records
+            .get(id as usize)
+            .map(|entry| EntryRef { index: self, entry })
+    }
+
+    /// View `entry`, a copy of one of this index's records (for example with
+    /// fresher metadata), with access to its name and path.
+    pub fn view<'a>(&'a self, entry: &'a Entry) -> EntryRef<'a> {
+        EntryRef { index: self, entry }
+    }
+
+    /// Every entry, in ID order.
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = EntryRef<'_>> + '_ {
+        self.records
+            .iter()
+            .map(move |entry| EntryRef { index: self, entry })
+    }
+
+    fn find_slot(&self, path: &str, path_hash: u64) -> Option<usize> {
+        self.paths
+            .find(path_tag(path_hash), |id| self.entry(id).path_eq(path))
+    }
+
     /// Insert or update `path`, returning its entry ID. See
     /// [`Index::insert_with_metadata`] for when this returns `None`.
     pub fn insert(&mut self, path: &str, is_dir: bool) -> Option<u32> {
@@ -380,9 +641,9 @@ impl Index {
     /// Insert or update `path` with its metadata, returning its entry ID.
     ///
     /// Returns `None`, leaving the index unchanged, when the path cannot be
-    /// stored: its filename or extension starts past byte `u16::MAX` (entries
-    /// keep those offsets as `u16`), or the index already holds
-    /// `u32::MAX - 1` entries and has no ID left to hand out.
+    /// stored: its filename or extension starts past byte `u16::MAX` (the
+    /// saved index format keeps those offsets as `u16`), or the index already
+    /// holds `u32::MAX - 1` entries and has no ID left to hand out.
     pub fn insert_with_metadata(
         &mut self,
         path: &str,
@@ -392,81 +653,143 @@ impl Index {
         created: i64,
         accessed: i64,
     ) -> Option<u32> {
+        let metadata = (size, modified, created, accessed);
         let path_hash = fnv1a_64(path.as_bytes());
-        let mut replaces_existing = false;
-        if let Some(&id) = self.path_to_id.get(&path_hash) {
-            let entry = &mut self.entries[id as usize];
-            replaces_existing = entry.path == path;
-            if replaces_existing && entry.is_dir == is_dir {
-                if (entry.size, entry.modified, entry.created, entry.accessed)
-                    != (size, modified, created, accessed)
-                {
+        let existing = self
+            .find_slot(path, path_hash)
+            .map(|slot| self.paths.id_at(slot));
+        if let Some(id) = existing {
+            let entry = &mut self.records[id as usize];
+            if entry.is_dir == is_dir {
+                if entry.metadata() != metadata {
                     self.metadata_revision += 1;
                 }
-                entry.size = size;
-                entry.modified = modified;
-                entry.created = created;
-                entry.accessed = accessed;
+                entry.set_metadata(metadata);
                 return Some(id);
             }
         }
+        if !Self::storable(path, is_dir) || self.entry_count_u32() == u32::MAX {
+            return None;
+        }
+        if existing.is_some() {
+            self.remove(path);
+        }
+        let id = self.append(path, path_hash, is_dir, metadata, true)?;
+        self.revision += 1;
+        Some(id)
+    }
 
-        let name_start = path.rfind('/').map_or(0, |i| i + 1);
-        let name = &path[name_start..];
+    /// Whether `path`'s name and extension offsets fit the saved format.
+    pub(crate) fn storable(path: &str, is_dir: bool) -> bool {
+        let (_, name, name_start) = split_path(path);
         let ext_start = if is_dir {
             0
         } else {
-            name.rfind('.').map_or(0, |i| name_start + i + 1)
+            name.rfind('.').map_or(0, |dot| name_start + dot + 1)
         };
-        let (Ok(name_off), Ok(ext_off)) = (u16::try_from(name_start), u16::try_from(ext_start))
-        else {
-            return None;
+        u16::try_from(name_start).is_ok()
+            && u16::try_from(ext_start).is_ok()
+            && u32::try_from(name.len()).is_ok()
+    }
+
+    /// Add a new entry for `path` (known to be absent and storable), indexing
+    /// its extension only when `index_ext`.
+    pub(crate) fn append(
+        &mut self,
+        path: &str,
+        path_hash: u64,
+        is_dir: bool,
+        metadata: Metadata,
+        index_ext: bool,
+    ) -> Option<u32> {
+        let (parent, name, _) = split_path(path);
+        if u32::try_from(self.names.len() + name.len()).is_err() {
+            self.compact_names();
+            if u32::try_from(self.names.len() + name.len()).is_err() {
+                return None;
+            }
+        }
+        let ext_rel = if is_dir {
+            0
+        } else {
+            name.rfind('.').map_or(0, |dot| dot + 1)
         };
-        if self.entry_count_u32() == u32::MAX {
-            return None;
-        }
-        if replaces_existing {
-            self.remove(path);
-        }
         let id = self.entry_count_u32();
-        self.revision += 1;
-
-        let entry = Entry {
-            path: path.to_string(),
-            name_off,
-            ext_off,
+        let parent = parent.map_or(NO_PARENT, |dir| self.intern_dir(dir));
+        let name_start = self.push_name(name);
+        let mut entry = Entry {
+            parent,
+            name_start,
+            name_len: u32::try_from(name.len()).ok()?,
+            ext_rel: u16::try_from(ext_rel).ok()?,
             is_dir,
-            size,
-            modified,
-            created,
-            accessed,
+            size: 0,
+            modified: 0,
+            created: 0,
+            accessed: 0,
         };
-        push_index_value(&mut self.entries, entry);
+        entry.set_metadata(metadata);
+        push_index_value(&mut self.records, entry);
+        self.paths.insert(path_tag(path_hash), id);
 
-        self.path_to_id.insert(path_hash, id);
-
-        if !is_dir {
-            let ext = if ext_off > name_off {
-                &path[ext_off as usize..]
-            } else {
-                ""
-            };
+        if index_ext && !is_dir {
+            let ext = if ext_rel > 0 { &name[ext_rel..] } else { "" };
             self.push_ext(ext, id);
         }
 
-        // Insert into trigram and prefix indexes from stack scratch buffers.
+        // Insert into the trigram index from stack scratch buffers.
         let trigrams = &mut self.trigrams;
-        let prefix_first_byte = &mut self.prefix_first_byte;
-        with_name_keys(name, |keys, first_byte| {
+        with_name_keys(name, |keys, _| {
             for &trigram in keys {
-                push_index_value(trigrams.entry(trigram).or_default(), id);
-            }
-            if let Some(first_byte) = first_byte {
-                push_index_value(prefix_first_byte.entry(first_byte).or_default(), id);
+                trigrams.entry(trigram).or_default().push(id);
             }
         });
-
         Some(id)
+    }
+
+    /// Turn a freshly appended (non-directory) entry into a directory,
+    /// dropping its extension. Used while loading, before extensions are
+    /// indexed.
+    pub(crate) fn mark_dir(&mut self, id: u32) {
+        let entry = &mut self.records[id as usize];
+        entry.is_dir = true;
+        entry.ext_rel = 0;
+    }
+
+    fn intern_dir(&mut self, dir: &str) -> u32 {
+        let (id, new_slot) = self.dirs.intern(dir);
+        if new_slot {
+            // A new or reused slot changes what its ID means.
+            self.bump_dirs_version();
+        }
+        id
+    }
+
+    fn bump_dirs_version(&mut self) {
+        self.dirs_version = NEXT_DIRS_VERSION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn push_name(&mut self, name: &str) -> u32 {
+        if self.names.capacity() - self.names.len() < name.len() {
+            self.names
+                .reserve_exact((self.names.len() / 4).max(name.len()).max(64));
+        }
+        let start = u32::try_from(self.names.len()).expect("checked by the caller");
+        self.names.push_str(name);
+        start
+    }
+
+    /// Rewrite the name arena without removed names.
+    fn compact_names(&mut self) {
+        let mut names = String::with_capacity(self.names.len() - self.name_garbage);
+        for entry in &mut self.records {
+            let start = entry.name_start as usize;
+            let new_start = u32::try_from(names.len()).expect("live names fit the arena");
+            names.push_str(&self.names[start..start + entry.name_len as usize]);
+            entry.name_start = new_start;
+        }
+        self.names = names;
+        self.name_garbage = 0;
     }
 
     /// Append `id` to the lowercased-extension bucket, allocating the bucket
@@ -491,15 +814,12 @@ impl Index {
 
     pub fn remove(&mut self, path: &str) -> bool {
         let path_hash = fnv1a_64(path.as_bytes());
-        let Some(&id) = self.path_to_id.get(&path_hash) else {
+        let Some(slot) = self.find_slot(path, path_hash) else {
             return false;
         };
-        let entry = &self.entries[id as usize];
-        if entry.path != path {
-            return false;
-        }
+        let id = self.paths.id_at(slot);
+        self.paths.remove_at(slot);
 
-        self.path_to_id.remove(&path_hash);
         if self.removal_base + self.removals.len() as u64 != self.epoch {
             self.removals.clear();
             self.removal_base = self.epoch;
@@ -512,104 +832,106 @@ impl Index {
         self.epoch += 1;
         self.revision += 1;
 
-        let is_dir = entry.is_dir;
-        let name_lower = lowered_bytes(entry.name());
-        let ext = if is_dir {
-            String::new()
-        } else {
-            entry.extension().to_lowercase()
-        };
-
-        // Remove from trigram index.
-        for trigram in unique_trigrams(&name_lower) {
-            if let Some(list) = self.trigrams.get_mut(&trigram)
-                && let Ok(pos) = list.binary_search(&id)
-            {
-                list.remove(pos);
-            }
-        }
-
-        // Remove from prefix first-byte bucket.
-        if let Some(&first_byte) = name_lower.first()
-            && let Some(list) = self.prefix_first_byte.get_mut(&first_byte)
+        let entry = self.records[id as usize];
+        self.unindex_name(&entry, |list| {
+            list.remove(id);
+        });
+        if !entry.is_dir
+            && let Some(list) = self
+                .by_ext
+                .get_mut(&self.view(&entry).extension().to_lowercase())
             && let Ok(pos) = list.binary_search(&id)
         {
             list.remove(pos);
         }
-
-        // Remove from by_ext.
-        if !is_dir
-            && let Some(list) = self.by_ext.get_mut(&ext)
-            && let Ok(pos) = list.binary_search(&id)
-        {
-            list.remove(pos);
+        if entry.parent != NO_PARENT {
+            self.dirs.release(entry.parent);
         }
+        self.name_garbage += entry.name_len as usize;
 
         let old_last_id = self.entry_count_u32() - 1;
-        self.entries.swap_remove(id as usize);
+        self.records.swap_remove(id as usize);
 
         if id != old_last_id {
-            let swapped_entry = &self.entries[id as usize];
-            let swapped_hash = fnv1a_64(swapped_entry.path.as_bytes());
-            self.path_to_id.insert(swapped_hash, id);
-
-            let swapped_name_lower = lowered_bytes(swapped_entry.name());
-            for trigram in unique_trigrams(&swapped_name_lower) {
-                if let Some(list) = self.trigrams.get_mut(&trigram) {
-                    replace_sorted_id(list, old_last_id, id);
-                }
-            }
-            if let Some(&first_byte) = swapped_name_lower.first()
-                && let Some(list) = self.prefix_first_byte.get_mut(&first_byte)
-            {
-                replace_sorted_id(list, old_last_id, id);
-            }
-            if !swapped_entry.is_dir {
-                let swapped_ext = swapped_entry.extension().to_lowercase();
-                if let Some(list) = self.by_ext.get_mut(&swapped_ext) {
+            let moved = self.records[id as usize];
+            let moved_hash = self.view(&moved).path_hash();
+            let slot = self
+                .paths
+                .find(path_tag(moved_hash), |candidate| candidate == old_last_id)
+                .expect("every entry is in the path table");
+            self.paths.set_id(slot, id);
+            self.unindex_name(&moved, |list| list.replace(old_last_id, id));
+            if !moved.is_dir {
+                let ext = self.view(&moved).extension().to_lowercase();
+                if let Some(list) = self.by_ext.get_mut(&ext) {
                     replace_sorted_id(list, old_last_id, id);
                 }
             }
         }
 
+        if self.name_garbage >= NAME_GARBAGE_MIN && self.name_garbage * 2 > self.names.len() {
+            self.compact_names();
+        }
         true
+    }
+
+    /// Apply `edit` to the posting list of every trigram of `entry`'s name.
+    fn unindex_name(&mut self, entry: &Entry, mut edit: impl FnMut(&mut Posting)) {
+        let start = entry.name_start as usize;
+        let name = &self.names[start..start + entry.name_len as usize];
+        let trigrams = &mut self.trigrams;
+        with_name_keys(name, |keys, _| {
+            for trigram in keys {
+                if let Some(list) = trigrams.get_mut(trigram) {
+                    edit(list);
+                }
+            }
+        });
     }
 
     pub fn update_metadata(&mut self, path: &str) -> bool {
-        let path_hash = fnv1a_64(path.as_bytes());
-        let Some(&id) = self.path_to_id.get(&path_hash) else {
-            return false;
-        };
-        if self.entries[id as usize].path != path {
-            return false;
+        match self.id_by_path(path) {
+            Some(id) => self.update_metadata_by_id(id),
+            None => false,
         }
-        self.update_metadata_by_id(id)
     }
 
-    /// Refresh an entry without allocating a copy of its path.
-    pub fn update_metadata_by_id(&mut self, id: u32) -> bool {
-        let Some(entry) = self.entries.get_mut(id as usize) else {
+    /// Read an entry's metadata from the filesystem, keeping the stored value
+    /// of any field that cannot be read. `None` for an unknown ID.
+    pub fn read_metadata(&self, id: u32) -> Option<Metadata> {
+        let entry = self.get(id)?;
+        let (mut size, mut modified, mut created, mut accessed) = entry.metadata();
+        let seconds = |time: std::io::Result<std::time::SystemTime>| {
+            time.ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|elapsed| elapsed.as_secs().cast_signed())
+        };
+        if let Ok(metadata) = std::fs::metadata(entry.path()) {
+            size = metadata.len();
+            modified = seconds(metadata.modified()).unwrap_or(modified);
+            created = seconds(metadata.created()).unwrap_or(created);
+            accessed = seconds(metadata.accessed()).unwrap_or(accessed);
+        }
+        Some((size, modified, created, accessed))
+    }
+
+    /// Store metadata read by [`Index::read_metadata`]. Like
+    /// [`Index::update_metadata_by_id`], this is a cache refresh and does not
+    /// bump [`Index::metadata_revision`].
+    pub fn set_metadata_by_id(&mut self, id: u32, metadata: Metadata) -> bool {
+        let Some(entry) = self.records.get_mut(id as usize) else {
             return false;
         };
-        if let Ok(metadata) = std::fs::metadata(&entry.path) {
-            entry.size = metadata.len();
-            if let Ok(t) = metadata.modified()
-                && let Ok(d) = t.duration_since(std::time::UNIX_EPOCH)
-            {
-                entry.modified = d.as_secs().cast_signed();
-            }
-            if let Ok(t) = metadata.created()
-                && let Ok(d) = t.duration_since(std::time::UNIX_EPOCH)
-            {
-                entry.created = d.as_secs().cast_signed();
-            }
-            if let Ok(t) = metadata.accessed()
-                && let Ok(d) = t.duration_since(std::time::UNIX_EPOCH)
-            {
-                entry.accessed = d.as_secs().cast_signed();
-            }
-        }
+        entry.set_metadata(metadata);
         true
+    }
+
+    /// Refresh an entry's metadata from the filesystem.
+    pub fn update_metadata_by_id(&mut self, id: u32) -> bool {
+        match self.read_metadata(id) {
+            Some(metadata) => self.set_metadata_by_id(id, metadata),
+            None => false,
+        }
     }
 
     pub fn search_substring(&self, text: &str) -> Vec<u32> {
@@ -629,7 +951,7 @@ impl Index {
             return (0..self.entry_count_u32()).collect();
         }
         let matches_all = |id: u32| {
-            let name = self.entries[id as usize].name();
+            let name = self.name_of(&self.records[id as usize]);
             needles
                 .iter()
                 .all(|needle| contains_ignore_case(name, needle.as_bytes()))
@@ -651,114 +973,87 @@ impl Index {
         candidates
     }
 
+    /// IDs whose name starts with `prefix` (case-insensitively), in index
+    /// order. Prefixes of three bytes or more only check the entries of their
+    /// rarest trigram: the prefix check rejects the rest as cheaply as
+    /// intersecting further lists would.
     pub fn search_prefix(&self, prefix: &str) -> Vec<u32> {
         let prefix_lower = prefix.to_lowercase();
         let prefix_bytes = prefix_lower.as_bytes();
-
-        if prefix_bytes.is_empty() {
-            return (0..self.entry_count_u32()).collect();
+        let starts = |id: &u32| {
+            starts_with_ignore_case(self.name_of(&self.records[*id as usize]), prefix_bytes)
+        };
+        if prefix_bytes.len() >= 3 {
+            let mut rarest: Option<&Posting> = None;
+            for key in extract_trigrams(prefix_bytes) {
+                let Some(list) = self.trigrams.get(&key) else {
+                    return Vec::new();
+                };
+                if rarest.is_none_or(|rarest| list.len() < rarest.len()) {
+                    rarest = Some(list);
+                }
+            }
+            let mut candidates = rarest.map(Posting::to_vec).unwrap_or_default();
+            candidates.retain(starts);
+            candidates
+        } else {
+            (0..self.entry_count_u32()).filter(starts).collect()
         }
-
-        if let Some(first_byte) = prefix_bytes.first()
-            && let Some(bucket) = self.prefix_first_byte.get(first_byte)
-        {
-            return bucket
-                .iter()
-                .filter(|&&id| {
-                    let entry = &self.entries[id as usize];
-                    starts_with_ignore_case(entry.name(), prefix_bytes)
-                })
-                .copied()
-                .collect();
-        }
-
-        Vec::new()
     }
 
-    pub fn get_path(&self, id: u32) -> Option<&str> {
-        self.entries.get(id as usize).map(|e| e.path.as_str())
+    pub fn get_path(&self, id: u32) -> Option<String> {
+        self.get(id).map(|entry| entry.path())
     }
 
     pub fn count(&self) -> usize {
-        self.entries.len()
+        self.records.len()
     }
 
     /// Release spare capacity after a bulk build or reconciliation.
     /// Search IDs and ordering are unchanged; subsequent inserts remain supported.
     pub fn compact(&mut self) {
-        self.entries.shrink_to_fit();
-        for entry in &mut self.entries {
-            entry.path.shrink_to_fit();
+        self.records.shrink_to_fit();
+        if self.name_garbage > 0 {
+            self.compact_names();
         }
+        self.names.shrink_to_fit();
+        self.dirs.shrink_to_fit();
         self.by_ext.retain(|_, ids| !ids.is_empty());
         self.trigrams.retain(|_, ids| !ids.is_empty());
-        self.prefix_first_byte.retain(|_, ids| !ids.is_empty());
-        for ids in self
-            .by_ext
-            .values_mut()
-            .chain(self.trigrams.values_mut())
-            .chain(self.prefix_first_byte.values_mut())
-        {
+        for ids in self.by_ext.values_mut() {
             ids.shrink_to_fit();
         }
-        self.by_ext.shrink_to_fit();
-        self.path_to_id.shrink_to_fit();
-        self.trigrams.shrink_to_fit();
-        self.prefix_first_byte.shrink_to_fit();
-    }
-
-    /// Estimate allocated index storage, including spare vector capacity and postings.
-    /// Hash table control bytes and allocator overhead are not included.
-    pub fn metadata_size(&self) -> usize {
-        self.entries.capacity() * std::mem::size_of::<Entry>()
-            + self
-                .entries
-                .iter()
-                .map(|e| e.path.capacity())
-                .sum::<usize>()
-            + self.by_ext.capacity() * std::mem::size_of::<(String, Vec<u32>)>()
-            + self
-                .by_ext
-                .keys()
-                .map(std::string::String::capacity)
-                .sum::<usize>()
-            + self.path_to_id.capacity() * std::mem::size_of::<(u64, u32)>()
-            + self.trigrams.capacity() * std::mem::size_of::<(u32, Vec<u32>)>()
-            + self.prefix_first_byte.capacity() * std::mem::size_of::<(u8, Vec<u32>)>()
-            + self
-                .by_ext
-                .values()
-                .chain(self.trigrams.values())
-                .chain(self.prefix_first_byte.values())
-                .map(|ids| ids.capacity() * std::mem::size_of::<u32>())
-                .sum::<usize>()
-    }
-
-    #[allow(dead_code)]
-    fn rebuild_maps(&mut self) {
-        self.path_to_id.clear();
-        self.by_ext.clear();
-        self.trigrams.clear();
-        self.prefix_first_byte.clear();
-        for (id, entry) in self.entries.iter().enumerate() {
-            let id = entry_id(id);
-            let path_hash = fnv1a_64(entry.path.as_bytes());
-            self.path_to_id.insert(path_hash, id);
-            if !entry.is_dir {
-                let ext = entry.extension().to_lowercase();
-                push_index_value(self.by_ext.entry(ext).or_default(), id);
-            }
-            let trigrams = &mut self.trigrams;
-            let prefix_first_byte = &mut self.prefix_first_byte;
-            with_name_keys(entry.name(), |keys, first_byte| {
-                for &trigram in keys {
-                    push_index_value(trigrams.entry(trigram).or_default(), id);
-                }
-                if let Some(first_byte) = first_byte {
-                    push_index_value(prefix_first_byte.entry(first_byte).or_default(), id);
-                }
-            });
+        for list in self.trigrams.values_mut() {
+            list.shrink_to_fit();
         }
+        self.by_ext.shrink_to_fit();
+        self.trigrams.shrink_to_fit();
+        self.paths.shrink_to_fit();
+        self.removals.shrink_to_fit();
+    }
+
+    /// Allocated index storage in bytes: records, the name arena, the
+    /// directory table, the path table, the extension and trigram maps
+    /// (including hash-table control bytes) and their posting lists, with
+    /// spare capacity. Allocator bookkeeping is not included.
+    pub fn metadata_size(&self) -> usize {
+        self.records.capacity() * size_of::<Entry>()
+            + self.names.capacity()
+            + self.dirs.heap_bytes()
+            + self.paths.heap_bytes()
+            + hash_table_bytes(self.by_ext.capacity(), size_of::<(String, Vec<u32>)>())
+            + self
+                .by_ext
+                .iter()
+                .map(|(ext, ids)| ext.capacity() + ids.capacity() * size_of::<u32>())
+                .sum::<usize>()
+            + hash_table_bytes(self.trigrams.capacity(), size_of::<(u32, Posting)>())
+            + self
+                .trigrams
+                .values()
+                .map(Posting::heap_bytes)
+                .sum::<usize>()
+            + self.removals.capacity() * size_of::<(u32, u32)>()
     }
 
     /// Look up entries by extension (used by the matcher).
@@ -770,8 +1065,14 @@ impl Index {
 
     /// Look up an entry id by full path.
     pub fn id_by_path(&self, path: &str) -> Option<u32> {
-        let path_hash = fnv1a_64(path.as_bytes());
-        self.path_to_id.get(&path_hash).copied()
+        self.find_slot(path, fnv1a_64(path.as_bytes()))
+            .map(|slot| self.paths.id_at(slot))
+    }
+
+    /// Number of entries in the path table (equals [`Index::count`]).
+    #[cfg(test)]
+    pub(crate) fn path_table_len(&self) -> usize {
+        self.paths.len()
     }
 }
 

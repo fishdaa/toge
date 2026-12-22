@@ -259,7 +259,7 @@ fn bench_walk(iterations: usize) {
 }
 
 fn checksum_sorted_paths(index: &Index) -> u64 {
-    let mut paths: Vec<&str> = (0..index.count())
+    let mut paths: Vec<String> = (0..index.count())
         .filter_map(|i| u32::try_from(i).ok().and_then(|id| index.get_path(id)))
         .collect();
     paths.sort_unstable();

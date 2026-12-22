@@ -243,7 +243,21 @@ fn streamed_save_keeps_v3_checksum_metadata_and_search_indexes() {
     let legacy_checksum = fnv1a_64(&[&data[..12], &data[20..]].concat());
     assert_eq!(&data[12..20], &legacy_checksum.to_le_bytes());
     let loaded = Index::load(&path).unwrap();
-    assert_eq!(loaded.entries, original.entries);
+    let snapshot = |index: &Index| -> Vec<_> {
+        index
+            .iter()
+            .map(|entry| {
+                (
+                    entry.path(),
+                    entry.name().to_string(),
+                    entry.extension().to_string(),
+                    entry.is_dir,
+                    entry.metadata(),
+                )
+            })
+            .collect()
+    };
+    assert_eq!(snapshot(&loaded), snapshot(&original));
     for term in ["foo", "日本語", "song"] {
         assert_eq!(
             loaded.search_substring(term),
@@ -316,12 +330,12 @@ fn concurrent_saves_publish_one_complete_index_without_temp_collisions() {
     });
     let loaded = Index::load(&path).unwrap();
     assert_eq!(loaded.count(), 2_000);
-    let prefix = loaded.entries[0].path.split('/').nth(1).unwrap();
+    let first = loaded.entry(0).path();
+    let prefix = first.split('/').nth(1).unwrap();
     assert!(
         loaded
-            .entries
             .iter()
-            .all(|entry| entry.path.split('/').nth(1) == Some(prefix))
+            .all(|entry| entry.path().split('/').nth(1) == Some(prefix))
     );
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
 }
@@ -331,15 +345,76 @@ fn test_load_rejects_entry_offsets_outside_their_path() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("bad-offsets.bin");
 
-    for (name_off, ext_off) in [(2, 0), (500, 0), (1, 2)] {
+    for (name_off, ext_off) in [(2_u16, 0_u16), (500, 0), (1, 2)] {
         let mut idx = Index::new();
         idx.insert("/é.txt", false).unwrap();
-        idx.entries[0].name_off = name_off;
-        idx.entries[0].ext_off = ext_off;
         idx.save(&path).unwrap();
+        // Overwrite the stored offsets (section 2 follows the header, the
+        // path section length and the path itself) and fix the checksum.
+        let mut data = fs::read(&path).unwrap();
+        let meta = 64 + 8 + "/é.txt".len() + 1;
+        data[meta..meta + 2].copy_from_slice(&name_off.to_le_bytes());
+        data[meta + 2..meta + 4].copy_from_slice(&ext_off.to_le_bytes());
+        let checksum = fnv1a_64(&[&data[..12], &data[20..]].concat());
+        data[12..20].copy_from_slice(&checksum.to_le_bytes());
+        fs::write(&path, data).unwrap();
 
         let err = Index::load(&path).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
         assert!(err.to_string().contains("entry offset outside its path"));
     }
+}
+
+#[test]
+fn test_load_rejects_duplicate_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("dup.bin");
+
+    let mut idx = Index::new();
+    idx.insert("/a/one.txt", false).unwrap();
+    idx.insert("/a/two.txt", false).unwrap();
+    idx.save(&path).unwrap();
+
+    let mut data = fs::read(&path).unwrap();
+    // Overwrite "/a/two.txt" with "/a/one.txt" (same byte length) and recompute checksum.
+    let needle = b"/a/two.txt";
+    let pos = data
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .expect("second path present");
+    data[pos..pos + needle.len()].copy_from_slice(b"/a/one.txt");
+    let checksum = fnv1a_64(&[&data[..12], &data[20..]].concat());
+    data[12..20].copy_from_slice(&checksum.to_le_bytes());
+    fs::write(&path, data).unwrap();
+
+    let err = Index::load(&path).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    assert!(err.to_string().contains("duplicate path"));
+}
+
+#[test]
+fn test_load_rejects_inconsistent_extension_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bad-ext.bin");
+
+    let mut idx = Index::new();
+    idx.insert("/a/one.txt", false).unwrap();
+    idx.insert("/a/two.log", false).unwrap();
+    idx.save(&path).unwrap();
+
+    let mut data = fs::read(&path).unwrap();
+    // Replace extension bucket key "log" with "xyz" (same byte length) so entry 1 no longer matches.
+    let needle = b"log";
+    let pos = data
+        .windows(needle.len())
+        .rposition(|w| w == needle)
+        .expect("ext key present");
+    data[pos..pos + needle.len()].copy_from_slice(b"xyz");
+    let checksum = fnv1a_64(&[&data[..12], &data[20..]].concat());
+    data[12..20].copy_from_slice(&checksum.to_le_bytes());
+    fs::write(&path, data).unwrap();
+
+    let err = Index::load(&path).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    assert!(err.to_string().contains("ext entry mismatch"));
 }
