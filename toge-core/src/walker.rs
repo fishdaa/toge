@@ -1,8 +1,11 @@
 //! Filesystem walking and exclusion logic.
 
 use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{SyncSender, sync_channel};
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::UNIX_EPOCH;
 
 use crate::index::{Index, fnv1a_64};
@@ -24,6 +27,14 @@ impl Excludes {
     }
 
     pub fn is_excluded(&self, path: &Path) -> bool {
+        self.is_excluded_by_leaf(path, path.file_name())
+            || self.folders.iter().any(|p| folder_matches(path, p))
+    }
+
+    /// The rules decided by `path` as a whole or by its final component
+    /// (`name`) alone; the folder rules, which look at every component, are
+    /// left to the caller.
+    fn is_excluded_by_leaf(&self, path: &Path, name: Option<&OsStr>) -> bool {
         if self.skip_system_paths {
             let s = path.as_os_str().as_encoded_bytes();
             if s == b"/proc" || s == b"/sys" || s == b"/dev" {
@@ -35,33 +46,33 @@ impl Excludes {
             return true;
         }
 
-        if self.skip_hidden
-            && path
-                .file_name()
-                .is_some_and(|n| n.as_encoded_bytes().starts_with(b"."))
-        {
+        if self.skip_hidden && name.is_some_and(|n| n.as_encoded_bytes().starts_with(b".")) {
             return true;
         }
 
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy())
-            .unwrap_or_default();
+        if self.include_only.is_empty() && self.patterns.is_empty() {
+            return false;
+        }
+        let name = name.map(OsStr::to_string_lossy).unwrap_or_default();
 
         if !self.include_only.is_empty() && !self.include_only.iter().any(|p| glob_match(&name, p))
         {
             return true;
         }
 
-        if self.patterns.iter().any(|p| glob_match(&name, p)) {
-            return true;
-        }
+        self.patterns.iter().any(|p| glob_match(&name, p))
+    }
 
-        if self.folders.iter().any(|p| folder_matches(path, p)) {
-            return true;
-        }
-
-        false
+    /// [`Excludes::is_excluded`] for a direct child `name` of a directory whose
+    /// own path (and every ancestor) is already known not to be excluded by the
+    /// folder rules, so only the new final component needs checking.
+    fn is_child_excluded(&self, path: &Path, name: &OsStr) -> bool {
+        self.is_excluded_by_leaf(path, Some(name))
+            || name.to_str().is_some_and(|component| {
+                self.folders
+                    .iter()
+                    .any(|p| glob_match(component, folder_pattern(p)))
+            })
     }
 }
 
@@ -227,26 +238,120 @@ fn still_indexed(path: &Path, roots: &[PathBuf], excludes: &Excludes) -> bool {
     }
 }
 
-fn visit(
-    root: &Path,
-    excludes: &Excludes,
-    fetch_metadata: bool,
-    mut on_entry: impl FnMut(&str, bool, (u64, i64, i64, i64)) -> bool,
-) -> usize {
-    let mut count = 0;
-    let mut stack: Vec<PathBuf> = vec![root.to_path_buf()];
+/// Entries per batch handed from a walker thread to the caller.
+const WALK_BATCH: usize = 512;
+/// Batches buffered between the walker threads and the caller before the
+/// threads wait, bounding memory when `on_entry` is slower than the disk.
+const WALK_BACKLOG: usize = 32;
+/// Most threads reading directories at once.
+const MAX_WALK_THREADS: usize = 8;
 
-    while let Some(dir) = stack.pop() {
-        if excludes.is_excluded(&dir) && dir != root {
-            continue;
+/// Directories still to read, shared by the walker threads.
+struct WorkQueue {
+    state: Mutex<QueueState>,
+    ready: Condvar,
+}
+
+struct QueueState {
+    dirs: Vec<PathBuf>,
+    /// Directories a thread has taken but not finished (they may add more).
+    busy: usize,
+    /// The walk is over (complete, or the caller stopped it).
+    closed: bool,
+}
+
+impl WorkQueue {
+    fn new(root: PathBuf) -> Self {
+        Self {
+            state: Mutex::new(QueueState {
+                dirs: vec![root],
+                busy: 0,
+                closed: false,
+            }),
+            ready: Condvar::new(),
         }
+    }
 
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
+    fn lock(&self) -> MutexGuard<'_, QueueState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The next directory to read, waiting while other threads may still add
+    /// some; `None` once the walk is over.
+    fn take(&self) -> Option<PathBuf> {
+        let mut state = self.lock();
+        loop {
+            if state.closed {
+                return None;
+            }
+            if let Some(dir) = state.dirs.pop() {
+                state.busy += 1;
+                return Some(dir);
+            }
+            if state.busy == 0 {
+                state.closed = true;
+                self.ready.notify_all();
+                return None;
+            }
+            state = self
+                .ready
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    /// Finish a directory taken with [`WorkQueue::take`], queueing its subdirectories.
+    fn finish(&self, subdirs: &mut Vec<PathBuf>) {
+        let mut state = self.lock();
+        state.busy -= 1;
+        let added = subdirs.len();
+        state.dirs.append(subdirs);
+        if added == 1 {
+            self.ready.notify_one();
+        } else if added > 1 || state.busy == 0 {
+            self.ready.notify_all();
+        }
+    }
+
+    fn close(&self) {
+        self.lock().closed = true;
+        self.ready.notify_all();
+    }
+}
+
+/// Ends the walk when dropped, so threads never wait on a caller that is gone.
+struct CloseOnDrop<'a>(&'a WorkQueue);
+impl Drop for CloseOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+/// What a walker thread needs to read one directory.
+struct DirReader<'a> {
+    excludes: &'a Excludes,
+    fetch_metadata: bool,
+}
+
+impl DirReader<'_> {
+    /// Read `dir`, sending its kept entries to `out` in batches (before any of
+    /// its subdirectories are queued, so a directory is reported before its
+    /// contents). Returns false once the receiver has gone away.
+    ///
+    /// Hidden directories and excluded entries are never queued, so every
+    /// directory read has visible, non-excluded ancestors: only an entry's own
+    /// name needs checking here.
+    fn read(&self, dir: &Path, subdirs: &mut Vec<PathBuf>, out: &SyncSender<Vec<Walked>>) -> bool {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return true;
         };
+        let mut batch: Vec<Walked> = Vec::new();
 
         for entry in entries.flatten() {
             let path = entry.path();
+            let Some(name) = path.file_name() else {
+                continue;
+            };
             let is_dir = match entry.file_type() {
                 Ok(ft) => {
                     if ft.is_symlink() {
@@ -254,7 +359,7 @@ fn visit(
                     }
                     ft.is_dir()
                 }
-                Err(_) => match fs::symlink_metadata(&path) {
+                Err(_) => match entry.metadata() {
                     Ok(md) => {
                         if md.file_type().is_symlink() {
                             continue;
@@ -265,98 +370,120 @@ fn visit(
                 },
             };
 
-            if has_hidden_ancestor_dir(&path) || is_hidden_dir_path(&path, is_dir) {
+            let name_bytes = name.as_encoded_bytes();
+            if is_dir && name_bytes.len() > 1 && name_bytes.starts_with(b".") {
+                continue;
+            }
+            if self.excludes.is_child_excluded(&path, name) {
                 continue;
             }
 
-            if excludes.is_excluded(&path) {
-                continue;
-            }
-
-            let metadata = if fetch_metadata {
-                let metadata = fs::symlink_metadata(&path).ok();
-                let size = metadata.as_ref().map_or(0, std::fs::Metadata::len);
-                let modified = metadata
-                    .as_ref()
-                    .and_then(|m| m.modified().ok())
-                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                    .map_or(0, |d| d.as_secs().cast_signed());
-                let created = metadata
-                    .as_ref()
-                    .and_then(|m| m.created().ok())
-                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                    .map_or(0, |d| d.as_secs().cast_signed());
-                let accessed = metadata
-                    .as_ref()
-                    .and_then(|m| m.accessed().ok())
-                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                    .map_or(0, |d| d.as_secs().cast_signed());
-
-                (size, modified, created, accessed)
+            let stamps = if self.fetch_metadata {
+                let time = |t: std::io::Result<std::time::SystemTime>| {
+                    t.ok()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map_or(0, |d| d.as_secs().cast_signed())
+                };
+                // Relative to the open directory, which is cheaper than a path lookup.
+                entry.metadata().ok().map_or((0, 0, 0, 0), |m| {
+                    (
+                        m.len(),
+                        time(m.modified()),
+                        time(m.created()),
+                        time(m.accessed()),
+                    )
+                })
             } else {
                 (0, 0, 0, 0)
             };
-            let keep_going = on_entry(path.to_str().unwrap_or(""), is_dir, metadata);
-            count += 1;
-            if !keep_going {
-                return count;
-            }
 
-            if is_dir {
-                stack.push(path);
+            let text = if is_dir {
+                let text = path.to_str().unwrap_or("").to_owned();
+                subdirs.push(path);
+                text
+            } else {
+                path.into_os_string().into_string().unwrap_or_default()
+            };
+            batch.push((text, is_dir, stamps));
+            if batch.len() >= WALK_BATCH && out.send(std::mem::take(&mut batch)).is_err() {
+                return false;
             }
         }
+        batch.is_empty() || out.send(batch).is_ok()
     }
+}
+
+/// Walk `root` with several threads reading directories while the calling
+/// thread feeds each entry to `on_entry`, which therefore never runs
+/// concurrently with itself. Entries arrive grouped by directory, a directory
+/// before its contents, but in no fixed order between directories. Returning
+/// false from `on_entry` stops the walk. Returns the number of `on_entry` calls.
+fn visit(
+    root: &Path,
+    excludes: &Excludes,
+    fetch_metadata: bool,
+    mut on_entry: impl FnMut(&str, bool, (u64, i64, i64, i64)) -> bool,
+) -> usize {
+    // Every entry's path contains `root`, so anything that hides or excludes
+    // the root's own components applies to the whole walk.
+    let root_has_hidden_component = root.components().any(|component| {
+        let name = component.as_os_str().as_encoded_bytes();
+        name.len() > 1 && name.starts_with(b".")
+    });
+    if root_has_hidden_component
+        || excludes.paths.iter().any(|path| root.starts_with(path))
+        || excludes.folders.iter().any(|p| folder_matches(root, p))
+    {
+        return 0;
+    }
+
+    let queue = WorkQueue::new(root.to_path_buf());
+    let reader = DirReader {
+        excludes,
+        fetch_metadata,
+    };
+    let threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZero::get)
+        .clamp(1, MAX_WALK_THREADS);
+    let mut count = 0;
+
+    std::thread::scope(|scope| {
+        let _end_walk = CloseOnDrop(&queue);
+        let (sender, receiver) = sync_channel::<Vec<Walked>>(WALK_BACKLOG);
+        for _ in 0..threads {
+            let sender = sender.clone();
+            let (queue, reader) = (&queue, &reader);
+            scope.spawn(move || {
+                let mut subdirs = Vec::new();
+                while let Some(dir) = queue.take() {
+                    let alive = reader.read(&dir, &mut subdirs, &sender);
+                    queue.finish(&mut subdirs);
+                    if !alive {
+                        queue.close();
+                        break;
+                    }
+                }
+            });
+        }
+        drop(sender);
+
+        for batch in receiver {
+            for (path, is_dir, metadata) in batch {
+                count += 1;
+                if !on_entry(&path, is_dir, metadata) {
+                    // Dropping the receiver on return unblocks threads mid-send.
+                    return;
+                }
+            }
+        }
+    });
 
     count
 }
 
-/// Very small glob matcher supporting `*` and `?`.
-fn glob_match(name: &str, pattern: &str) -> bool {
-    let mut chars = name.chars().peekable();
-    let mut pat = pattern.chars().peekable();
-
-    while let Some(p) = pat.next() {
-        match p {
-            '*' => {
-                while pat.peek() == Some(&'*') {
-                    pat.next();
-                }
-                let next = pat.peek().copied();
-                if next.is_none() {
-                    return true;
-                }
-                while let Some(c) = chars.peek().copied() {
-                    if Some(c) == next {
-                        let text_rest: String = chars.clone().collect();
-                        let pat_rest: String = pat.clone().collect();
-                        if glob_match(&text_rest, &pat_rest) {
-                            return true;
-                        }
-                    }
-                    chars.next();
-                }
-                return false;
-            }
-            '?' => {
-                if chars.next().is_none() {
-                    return false;
-                }
-            }
-            c => {
-                if chars.next() != Some(c) {
-                    return false;
-                }
-            }
-        }
-    }
-
-    chars.next().is_none()
-}
-
 /// Check if a path matches a folder exclude pattern like `**/node_modules`.
 fn folder_matches(path: &Path, pattern: &str) -> bool {
-    let normalized = pattern.strip_prefix("**/").unwrap_or(pattern);
+    let normalized = folder_pattern(pattern);
     for component in path.components() {
         if let Some(s) = component.as_os_str().to_str()
             && glob_match(s, normalized)
@@ -365,6 +492,15 @@ fn folder_matches(path: &Path, pattern: &str) -> bool {
         }
     }
     false
+}
+
+fn folder_pattern(pattern: &str) -> &str {
+    pattern.strip_prefix("**/").unwrap_or(pattern)
+}
+
+/// Very small glob matcher supporting `*` and `?`, shared with the query matcher.
+fn glob_match(name: &str, pattern: &str) -> bool {
+    crate::matcher::glob_match_from(name.as_bytes(), pattern.as_bytes(), false, false)
 }
 
 #[cfg(test)]

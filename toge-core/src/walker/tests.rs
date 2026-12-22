@@ -401,3 +401,177 @@ fn excluded_under_roots_checks_every_ancestor_below_the_root() {
         &excludes
     ));
 }
+
+fn walked(root: &Path, excludes: &Excludes) -> Vec<(String, bool)> {
+    let mut seen = Vec::new();
+    visit(root, excludes, false, |path, is_dir, _| {
+        seen.push((path.to_string(), is_dir));
+        true
+    });
+    seen.sort();
+    seen
+}
+
+#[test]
+fn walk_reports_every_entry_once_and_a_directory_before_its_contents() {
+    let (_dir, root) = visible_root();
+    let mut expected = Vec::new();
+    for a in 0..6 {
+        let dir_a = root.join(format!("a{a}"));
+        fs::create_dir(&dir_a).unwrap();
+        expected.push((dir_a.to_str().unwrap().to_string(), true));
+        for b in 0..5 {
+            let dir_b = dir_a.join(format!("b{b}"));
+            fs::create_dir(&dir_b).unwrap();
+            expected.push((dir_b.to_str().unwrap().to_string(), true));
+            for f in 0..(WALK_BATCH / 100 + 3) {
+                let file = dir_b.join(format!("f{f}.txt"));
+                fs::write(&file, "").unwrap();
+                expected.push((file.to_str().unwrap().to_string(), false));
+            }
+        }
+    }
+    expected.sort();
+
+    let mut order = Vec::new();
+    let count = visit(&root, &Excludes::new(), false, |path, is_dir, _| {
+        order.push((path.to_string(), is_dir));
+        true
+    });
+    assert_eq!(count, expected.len());
+    let mut sorted = order.clone();
+    sorted.sort();
+    assert_eq!(sorted, expected);
+    let position: std::collections::HashMap<_, _> = order
+        .iter()
+        .enumerate()
+        .map(|(i, (path, _))| (path.as_str(), i))
+        .collect();
+    for (path, _) in &order {
+        if let Some(parent) = Path::new(path).parent()
+            && let Some(&parent_at) = parent.to_str().and_then(|p| position.get(p))
+        {
+            assert!(parent_at < position[path.as_str()], "{path}");
+        }
+    }
+}
+
+#[test]
+fn walk_stops_when_on_entry_returns_false() {
+    let (_dir, root) = visible_root();
+    for d in 0..40 {
+        let dir = root.join(format!("d{d}"));
+        fs::create_dir(&dir).unwrap();
+        for f in 0..50 {
+            fs::write(dir.join(format!("f{f}")), "").unwrap();
+        }
+    }
+    let mut calls = 0;
+    let count = visit(&root, &Excludes::new(), false, |_, _, _| {
+        calls += 1;
+        calls < 7
+    });
+    assert_eq!(count, 7);
+    assert_eq!(calls, 7);
+    // Enough work remained to fill the backlog, and the walk still ended.
+    let total = visit(&root, &Excludes::new(), false, |_, _, _| true);
+    assert_eq!(total, 40 * 51);
+}
+
+#[test]
+fn walk_of_a_root_below_a_hidden_directory_reports_nothing() {
+    let (_dir, root) = visible_root();
+    let hidden = root.join(".config").join("app");
+    fs::create_dir_all(&hidden).unwrap();
+    fs::write(hidden.join("settings.toml"), "").unwrap();
+    assert!(walked(&hidden, &Excludes::new()).is_empty());
+    // A hidden directory below the root is still never entered.
+    fs::write(root.join("visible.txt"), "").unwrap();
+    let seen = walked(&root, &Excludes::new());
+    assert_eq!(seen.len(), 1);
+    assert!(seen[0].0.ends_with("visible.txt"));
+}
+
+#[test]
+fn walk_of_a_root_inside_an_excluded_path_or_folder_reports_nothing() {
+    let (_dir, root) = visible_root();
+    let inner = root.join("node_modules").join("pkg");
+    fs::create_dir_all(&inner).unwrap();
+    fs::write(inner.join("index.js"), "").unwrap();
+
+    let by_folder = Excludes {
+        folders: vec!["**/node_modules".into()],
+        ..Excludes::new()
+    };
+    assert!(walked(&inner, &by_folder).is_empty());
+    assert!(walked(&root, &by_folder).is_empty());
+    let by_path = Excludes {
+        paths: vec![root.join("node_modules")],
+        ..Excludes::new()
+    };
+    assert!(walked(&inner, &by_path).is_empty());
+    assert_eq!(walked(&root, &by_path).len(), 0);
+    // The root's own name is never tested against the name rules.
+    let by_pattern = Excludes {
+        patterns: vec!["pkg".into()],
+        include_only: vec![],
+        ..Excludes::new()
+    };
+    assert_eq!(walked(&inner, &by_pattern).len(), 1);
+}
+
+#[test]
+fn walk_checks_only_the_new_component_against_folder_and_name_rules() {
+    let (_dir, root) = visible_root();
+    for dir in ["a/build/x", "a/keep", "b/target", "c"] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    for file in [
+        "a/build/x/out.o",
+        "a/keep/main.rs",
+        "a/keep/notes.tmp",
+        "a/keep/.hidden-file",
+        "b/target/t.o",
+        "c/c.rs",
+    ] {
+        fs::write(root.join(file), "").unwrap();
+    }
+    let excludes = Excludes {
+        folders: vec!["**/build".into(), "target".into()],
+        patterns: vec!["*.tmp".into()],
+        skip_hidden: true,
+        ..Excludes::new()
+    };
+    let names: Vec<String> = walked(&root, &excludes)
+        .into_iter()
+        .map(|(path, _)| path.rsplit('/').next().unwrap().to_string())
+        .collect();
+    let mut names = names;
+    names.sort();
+    assert_eq!(names, ["a", "b", "c", "c.rs", "keep", "main.rs"]);
+
+    // Every walked path agrees with the whole-path rule.
+    for (path, _) in walked(&root, &excludes) {
+        assert!(!excludes.is_excluded(Path::new(&path)), "{path}");
+    }
+}
+
+#[test]
+fn glob_match_supports_star_and_question_without_backtracking_blowups() {
+    assert!(glob_match("file.tmp", "*.tmp"));
+    assert!(!glob_match("file.tmpx", "*.tmp"));
+    assert!(glob_match("node_modules", "node_modules"));
+    assert!(glob_match("a", "?"));
+    assert!(!glob_match("", "?"));
+    assert!(glob_match("abc", "*?"));
+    assert!(glob_match("abc", "a*?c"));
+    assert!(glob_match("日本語", "日?語"));
+    assert!(glob_match("日本語.txt", "*.txt"));
+    assert!(glob_match("", "*"));
+    assert!(glob_match("x", "**"));
+    assert!(!glob_match("abc", "abd"));
+    assert!(!glob_match(
+        "a".repeat(50).as_str(),
+        &format!("{}b", "a*".repeat(25))
+    ));
+}
