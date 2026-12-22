@@ -6,6 +6,12 @@ The format is based on Keep a Changelog and the project follows Semantic Version
 
 ## [Unreleased]
 
+### Changed
+
+- **Search-as-you-type latency:** The Slint client opens a result session directly and receives its first page inline, using one connection and one request per search instead of three and four. It checks on or starts the daemon only when opening fails, and falls back to the previous requests with an older daemon still running after an update. The typing delay drops from 100 ms to 30 ms.
+- Provisional results appear only for searches that take longer than about 15 ms, so fast searches no longer flash unsorted rows.
+- The Slint client no longer wakes its UI every second while results and index status are unchanged.
+
 ## [0.2.3] - 2026-12-22
 
 ### Changed

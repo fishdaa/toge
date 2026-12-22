@@ -10,6 +10,9 @@ use toge_core::sort::SortKey;
 const SYNC_INTERVAL: Duration = Duration::from_secs(1);
 /// Fetches queued behind a fast scroll are dropped except for the latest few.
 const FETCH_BACKLOG: usize = 4;
+/// Pause in typing after which a query runs. Superseded queries are cancelled,
+/// so this only has to absorb key repeat and fast bursts.
+const TYPING_DEBOUNCE: Duration = Duration::from_millis(30);
 /// How often the status bar refreshes the daemon's index summary.
 const INDEX_STATUS_INTERVAL: Duration = Duration::from_secs(3);
 
@@ -46,7 +49,7 @@ impl Mailbox {
                 + if immediate {
                     Duration::ZERO
                 } else {
-                    Duration::from_millis(100)
+                    TYPING_DEBOUNCE
                 },
         });
         self.wake.notify_one();
@@ -125,6 +128,7 @@ pub fn start(mailbox: Arc<Mailbox>, ui: slint::Weak<crate::AppWindow>) {
     // scan that takes ~1s server-side) can't stall a fresher one that supersedes
     // it mid-flight, the way a single shared worker thread would.
     let daemon_start = Arc::new(Mutex::new(()));
+    let size_indexed = Arc::new(SizeIndexed::new(config_path()));
     {
         let (ui, socket, mailbox) = (ui.clone(), crate::client::socket_path(), mailbox.clone());
         std::thread::spawn(move || poll_index_status(&ui, &socket, &mailbox));
@@ -136,7 +140,17 @@ pub fn start(mailbox: Arc<Mailbox>, ui: slint::Weak<crate::AppWindow>) {
             let ui = ui.clone();
             let socket = socket.clone();
             let daemon_start = daemon_start.clone();
-            std::thread::spawn(move || run_session(&q, &mailbox, &ui, &socket, &daemon_start));
+            let size_indexed = size_indexed.clone();
+            std::thread::spawn(move || {
+                run_session(
+                    &q,
+                    &mailbox,
+                    &ui,
+                    &socket,
+                    &daemon_start,
+                    size_indexed.get(),
+                );
+            });
         }
     });
 }
@@ -228,7 +242,7 @@ enum Reply {
         rows: Vec<toge_core::ipc::session::SessionRow>,
     },
     Synced {
-        rows: Option<Vec<toge_core::ipc::session::SessionRow>>,
+        rows: Vec<toge_core::ipc::session::SessionRow>,
     },
 }
 
@@ -238,8 +252,8 @@ fn run_session(
     ui: &slint::Weak<crate::AppWindow>,
     socket: &std::path::Path,
     daemon_start: &Arc<Mutex<()>>,
+    size_indexed: bool,
 ) {
-    let size_indexed = config_size_indexed();
     let query_error = toge_core::query::Query::parse(&q.text).err();
     let outcome = (|| {
         if let Some(error) = &query_error {
@@ -248,36 +262,44 @@ fn run_session(
                 error.to_string(),
             ));
         }
-        wait_until_ready(q, mailbox, ui, socket, daemon_start)?;
-        let sort = mailbox.sort();
-        let mut session = crate::client::open_session(
-            socket,
-            SessionOpen {
-                raw: q.text.clone(),
-                sort: sort_key(sort),
-            },
-            |socket| mailbox.register(q.id, socket),
-            |rows| {
-                if !mailbox.current(q.id) {
-                    return Err(std::io::Error::other("superseded"));
-                }
-                let (m, id) = (mailbox.clone(), q.id);
-                ui.upgrade_in_event_loop(move |ui| {
-                    if m.current(id) {
-                        results(&ui).set_size_indexed(size_indexed);
-                        if results(&ui).preview(rows, ui.get_selected()) {
-                            ui.invoke_select_row(-1);
-                        }
-                        ui.set_busy(true);
-                        ui.set_status("Searching… (preview)".into());
+        let open = || {
+            let sort = mailbox.sort();
+            crate::client::open_session(
+                socket,
+                &SessionOpen {
+                    raw: q.text.clone(),
+                    sort: sort_key(sort),
+                },
+                PAGE,
+                |socket| mailbox.register(q.id, socket),
+                |rows| {
+                    if !mailbox.current(q.id) {
+                        return Err(std::io::Error::other("superseded"));
                     }
-                })
-                .map_err(|error| std::io::Error::other(error.to_string()))
-            },
-        )?;
-        // Keep the preview until the sorted first page is ready. Opening only
-        // supplies IDs/totals; fetching may rebuild after an index mutation.
-        let rows = first_page(&mut session)?;
+                    let (m, id) = (mailbox.clone(), q.id);
+                    ui.upgrade_in_event_loop(move |ui| {
+                        if m.current(id) {
+                            results(&ui).set_size_indexed(size_indexed);
+                            if results(&ui).preview(rows, ui.get_selected()) {
+                                ui.invoke_select_row(-1);
+                            }
+                            ui.set_busy(true);
+                            ui.set_status("Searching… (preview)".into());
+                        }
+                    })
+                    .map_err(|error| std::io::Error::other(error.to_string()))
+                },
+            )
+            .map(|(session, rows)| (session, rows, sort))
+        };
+        // The daemon is nearly always up, so check on it only if opening fails.
+        let (mut session, rows, sort) = match open() {
+            Err(error) if crate::client::daemon_unavailable(&error) => {
+                wait_until_ready(q, mailbox, ui, socket, daemon_start)?;
+                open()?
+            }
+            opened => opened?,
+        };
         let (commands, inbox) = channel();
         let (m, id, state) = (mailbox.clone(), q.id, session.state());
         ui.upgrade_in_event_loop(move |ui| {
@@ -307,16 +329,23 @@ fn run_session(
     }
 }
 
-fn first_page(
-    session: &mut toge_core::ipc::session::SessionClient<std::os::unix::net::UnixStream>,
+fn first_page<S: std::io::Read + std::io::Write>(
+    session: &mut toge_core::ipc::session::SessionClient<S>,
 ) -> std::io::Result<Vec<toge_core::ipc::session::SessionRow>> {
-    match session.request(&SessionRequest::Fetch {
-        offset: 0,
-        len: PAGE,
-    })? {
-        SessionResponse::Rows { rows, .. } => Ok(rows),
-        _ => Err(std::io::Error::other("unexpected first page response")),
+    crate::client::fetch_page(session, PAGE)
+}
+
+/// Ask the daemon for changes. Returns the new first page if the session moved
+/// on from the state the UI last adopted, or `None` to leave the UI asleep.
+fn sync<S: std::io::Read + std::io::Write>(
+    session: &mut toge_core::ipc::session::SessionClient<S>,
+    shown: SessionState,
+) -> std::io::Result<Option<Vec<toge_core::ipc::session::SessionRow>>> {
+    session.request(&SessionRequest::Sync)?;
+    if session.state() == shown {
+        return Ok(None);
     }
+    first_page(session).map(Some)
 }
 
 fn serve_commands(
@@ -326,6 +355,9 @@ fn serve_commands(
     session: &mut toge_core::ipc::session::SessionClient<std::os::unix::net::UnixStream>,
     inbox: &Receiver<Command>,
 ) -> std::io::Result<()> {
+    // The state the UI was last told about. An action can move the session on
+    // without the UI adopting its state; the next sync then catches up.
+    let mut shown = session.state();
     loop {
         if !mailbox.current(q.id) {
             return Ok(());
@@ -337,14 +369,10 @@ fn serve_commands(
             Err(RecvTimeoutError::Disconnected) => return Ok(()),
         };
         let Some(first) = first else {
-            let before = session.state();
-            session.request(&SessionRequest::Sync)?;
-            let rows = if session.state() == before {
-                None
-            } else {
-                Some(first_page(session)?)
-            };
-            post(mailbox, ui, q.id, session.state(), Reply::Synced { rows })?;
+            if let Some(rows) = sync(session, shown)? {
+                shown = session.state();
+                post(mailbox, ui, q.id, shown, Reply::Synced { rows })?;
+            }
             continue;
         };
         let backlog = std::iter::once(first).chain(inbox.try_iter()).collect();
@@ -352,6 +380,7 @@ fn serve_commands(
             if !mailbox.current(q.id) {
                 return Ok(());
             }
+            let adopted = !matches!(command, Command::Action { .. });
             match command {
                 Command::Action {
                     generation,
@@ -432,6 +461,9 @@ fn serve_commands(
                         )?,
                     }
                 }
+            }
+            if adopted {
+                shown = session.state();
             }
         }
     }
@@ -556,7 +588,8 @@ fn set_search_status(ui: &crate::AppWindow, state: SessionState, size_indexed: b
     ui.set_status(text.into());
 }
 
-/// Keep the status bar's index summary current, refreshing every 3s.
+/// Keep the status bar's index summary current, checking every 3s and waking
+/// the UI only when the summary changed.
 /// Only reads daemon status; searches are what start the daemon. Stops when
 /// the window closes.
 fn poll_index_status(
@@ -564,16 +597,20 @@ fn poll_index_status(
     socket: &std::path::Path,
     mailbox: &Mailbox,
 ) {
+    let mut shown = None;
     while !mailbox.closed() {
         let text = match crate::client::status(socket) {
             Ok(status) => crate::format::index_status(&status),
             Err(_) => "Index unavailable".to_string(),
         };
-        let posted = ui
-            .clone()
-            .upgrade_in_event_loop(move |ui| ui.set_index_status(text.into()));
-        if posted.is_err() {
-            return;
+        if shown.as_ref() != Some(&text) {
+            shown = Some(text.clone());
+            let posted = ui
+                .clone()
+                .upgrade_in_event_loop(move |ui| ui.set_index_status(text.into()));
+            if posted.is_err() {
+                return;
+            }
         }
         std::thread::sleep(INDEX_STATUS_INTERVAL);
     }
@@ -660,25 +697,66 @@ fn apply(ui: &crate::AppWindow, state: SessionState, reply: Reply) {
                 Focus::Rename => crate::actions::place_rename(ui, position),
             }
         }
-        Reply::Rebuilt { rows } | Reply::Synced { rows: Some(rows) } => {
+        Reply::Rebuilt { rows } | Reply::Synced { rows } => {
             results.fill(state.generation, 0, rows);
             if ui.get_selected() >= total {
                 ui.set_selected(total - 1);
             }
         }
-        Reply::Synced { rows: None } => {}
     }
     ui.set_has_error(false);
 }
 
-fn config_size_indexed() -> bool {
-    let root = std::env::var_os("XDG_CONFIG_HOME").map_or_else(
-        || std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config"),
-        std::path::PathBuf::from,
-    );
-    toge_core::config::Config::load(&root.join("toge/config.toml"))
-        .unwrap_or_else(|_| toge_core::config::Config::default_config())
-        .index_size
+fn config_path() -> std::path::PathBuf {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .map_or_else(
+            || {
+                std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+                    .join(".config")
+            },
+            std::path::PathBuf::from,
+        )
+        .join("toge/config.toml")
+}
+
+/// Identifies one version of a file; `None` if it does not exist.
+type FileStamp = Option<(std::time::SystemTime, u64, u64)>;
+
+/// The `index_size` setting, parsed again only after `config.toml` changed.
+struct SizeIndexed {
+    path: std::path::PathBuf,
+    cached: Mutex<Option<(FileStamp, bool)>>,
+}
+impl SizeIndexed {
+    fn new(path: std::path::PathBuf) -> Self {
+        Self {
+            path,
+            cached: Mutex::new(None),
+        }
+    }
+
+    fn stamp(&self) -> FileStamp {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = std::fs::metadata(&self.path).ok()?;
+        // The inode catches a file replaced within the timestamp's granularity.
+        Some((metadata.modified().ok()?, metadata.len(), metadata.ino()))
+    }
+
+    fn get(&self) -> bool {
+        let mut cached = self.cached.lock().unwrap();
+        // Taken before reading, so a write in between is picked up next time.
+        let stamp = self.stamp();
+        if let Some((seen, value)) = *cached
+            && seen == stamp
+        {
+            return value;
+        }
+        let value = toge_core::config::Config::load(&self.path)
+            .unwrap_or_else(|_| toge_core::config::Config::default_config())
+            .index_size;
+        *cached = Some((stamp, value));
+        value
+    }
 }
 #[cfg(test)]
 mod tests {
@@ -816,6 +894,90 @@ mod tests {
         session.request(&SessionRequest::Sync).unwrap();
         assert_eq!(session.state().generation, 4);
         daemon.join().unwrap();
+    }
+
+    #[test]
+    fn sync_reports_only_states_the_ui_has_not_adopted() {
+        use toge_core::ipc::session::{
+            MAX_SESSION_FRAME_SIZE, SessionClient, read_frame, write_frame,
+        };
+        let state = |generation| SessionState {
+            generation,
+            total_count: 0,
+            total_size: 0,
+        };
+        let page = move |generation| SessionResponse::Rows {
+            state: state(generation),
+            offset: 0,
+            rows: vec![],
+        };
+        let (client, mut server) = std::os::unix::net::UnixStream::pair().unwrap();
+        let daemon = std::thread::spawn(move || {
+            for response in [
+                SessionResponse::State(state(1)), // open
+                SessionResponse::State(state(1)), // sync: unchanged
+                SessionResponse::State(state(2)), // sync: rebuilt
+                page(2),
+                page(3),                          // fetch for an action: rebuilt
+                SessionResponse::State(state(3)), // sync: unchanged since the action
+                page(3),
+            ] {
+                read_frame(&mut server, MAX_SESSION_FRAME_SIZE)
+                    .unwrap()
+                    .unwrap();
+                write_frame(&mut server, &response.encode()).unwrap();
+            }
+        });
+        let mut session = SessionClient::open(
+            client,
+            SessionOpen {
+                raw: String::new(),
+                sort: None,
+            },
+        )
+        .unwrap();
+        let shown = session.state();
+        assert!(sync(&mut session, shown).unwrap().is_none());
+        assert!(sync(&mut session, shown).unwrap().is_some());
+        let shown = session.state();
+        // An action's fetch rebuilds the session behind the UI's back.
+        first_page(&mut session).unwrap();
+        assert_ne!(session.state(), shown);
+        assert!(sync(&mut session, shown).unwrap().is_some());
+        daemon.join().unwrap();
+    }
+
+    #[test]
+    fn size_setting_follows_config_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let default = toge_core::config::Config::default_config();
+        let setting = SizeIndexed::new(path.clone());
+        assert_eq!(setting.get(), default.index_size);
+        for index_size in [!default.index_size, default.index_size] {
+            let config = toge_core::config::Config {
+                index_size,
+                ..default.clone()
+            };
+            config.save(&path).unwrap();
+            assert_eq!(setting.get(), index_size);
+            assert_eq!(setting.get(), index_size);
+        }
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(setting.get(), default.index_size);
+    }
+
+    #[test]
+    fn typing_is_debounced_briefly_and_submitting_is_not() {
+        let m = Mailbox::default();
+        let before = Instant::now();
+        m.submit("typed".into(), false);
+        m.next().unwrap();
+        assert!(before.elapsed() >= TYPING_DEBOUNCE);
+        let before = Instant::now();
+        m.submit("submitted".into(), true);
+        assert!(m.next().unwrap().due <= Instant::now());
+        assert!(before.elapsed() < TYPING_DEBOUNCE);
     }
 
     #[test]

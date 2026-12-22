@@ -4,6 +4,8 @@ mod client;
 mod format;
 mod global_shortcuts;
 mod instance;
+#[cfg(test)]
+mod latency_bench;
 mod model;
 mod preferences;
 mod preview;

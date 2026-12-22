@@ -412,7 +412,7 @@ fn progressive_open_previews_before_sort_and_keeps_exact_final_results() {
         sort: Some((SortKey::Name, true)),
     };
     let mut previews = Vec::new();
-    let session = Session::open_preview(&st, &request, false, |index, ids| {
+    let session = Session::open_preview(&st, &request, false, Duration::ZERO, |index, ids| {
         assert!(ids.len() <= SESSION_PREVIEW_ROWS);
         if !ids.is_empty() {
             previews.push(index.entry(ids[0]).path());
@@ -429,7 +429,7 @@ fn progressive_open_previews_before_sort_and_keeps_exact_final_results() {
     );
     assert_eq!(session.ids, open(&st, "txt", request.sort).ids);
     let mut calls = 0;
-    let error = Session::open_preview(&st, &request, false, |_, _| {
+    let error = Session::open_preview(&st, &request, false, Duration::ZERO, |_, _| {
         calls += 1;
         Err(io::Error::other("cancelled"))
     })
@@ -527,6 +527,7 @@ fn date_sessions_use_indexed_metadata_and_sync_watcher_changes() {
             sort: Some((SortKey::Modified, true)),
         },
         true,
+        Duration::ZERO,
         |_, _| Ok(()),
     )
     .unwrap();
@@ -619,7 +620,7 @@ fn open_preview_rematches_when_an_insert_lands_during_preview_handoff() {
             st.index.insert(&b_path, false);
         });
         let mut tx = Some(tx);
-        let session = Session::open_preview(&daemon, &open, false, move |_, _| {
+        let session = Session::open_preview(&daemon, &open, false, Duration::ZERO, move |_, _| {
             if let Some(tx) = tx.take() {
                 tx.send(()).unwrap();
                 std::thread::sleep(Duration::from_millis(30));
@@ -641,4 +642,121 @@ fn open_preview_rematches_when_an_insert_lands_during_preview_handoff() {
         session.state().total_count,
         session.revision,
     );
+}
+
+/// Open over a socket pair with the first page inline, collecting previews.
+fn open_page(
+    state: &Daemon,
+    raw: &str,
+    sort: Option<(SortKey, bool)>,
+    rows: usize,
+    check: impl FnOnce(SessionClient<UnixStream>, Vec<SessionRow>, usize),
+) {
+    let config = Config::default_config();
+    let (client, mut server) = UnixStream::pair().unwrap();
+    std::thread::scope(|scope| {
+        let daemon = scope.spawn(|| {
+            let bytes = read_frame(&mut server, MAX_SESSION_FRAME_SIZE)?.unwrap();
+            let toge_core::ipc::Request::OpenSessionPage { open, rows } =
+                toge_core::ipc::Request::decode(&bytes).unwrap()
+            else {
+                panic!("expected an open with a page")
+            };
+            let dir = Path::new("/nonexistent");
+            let env = SessionEnv::new(&config, dir, dir);
+            serve_session_with_page(&mut server, &open, &env, state, rows)
+        });
+        let mut previews = 0;
+        let open = SessionOpen {
+            raw: raw.into(),
+            sort,
+        };
+        let (session, page) = SessionClient::open_with_page(client, open, rows, |rows| {
+            assert!(!rows.is_empty());
+            previews += 1;
+            Ok(())
+        })
+        .unwrap();
+        check(session, page, previews);
+        daemon.join().unwrap().unwrap();
+    });
+}
+
+#[test]
+fn page_open_matches_a_plain_open_followed_by_a_fetch() {
+    let paths: Vec<_> = (0..600u64)
+        .rev()
+        .map(|i| (format!("/r/{i:04}.txt"), i + 1))
+        .collect();
+    let refs: Vec<_> = paths
+        .iter()
+        .map(|(path, size)| (path.as_str(), *size))
+        .collect();
+    let st = daemon(&refs);
+    let config = Config::default_config();
+    let dir = Path::new("/nonexistent");
+    let env = SessionEnv::new(&config, dir, dir);
+    for (raw, sort) in [
+        ("txt", Some((SortKey::Name, true))),
+        ("", Some((SortKey::Size, false))),
+        ("0042", None),
+        ("no such file", None),
+    ] {
+        let mut plain = open(&st, raw, sort);
+        let expected = plain.handle(
+            &st,
+            SessionRequest::Fetch {
+                offset: 0,
+                len: 256,
+            },
+            &env,
+        );
+        open_page(&st, raw, sort, 256, |mut session, page, _| {
+            let state = session.state();
+            assert_eq!(
+                SessionResponse::Rows {
+                    state,
+                    offset: 0,
+                    rows: page
+                },
+                expected
+            );
+            // The connection goes on as an ordinary session.
+            session.request(&SessionRequest::Sync).unwrap();
+            assert_eq!(session.state(), state);
+        });
+    }
+}
+
+#[test]
+fn previews_wait_for_the_delay_or_for_slow_metadata_reads() {
+    let paths: Vec<_> = (0..2000).map(|i| format!("/r/{i:04}.txt")).collect();
+    let refs: Vec<_> = paths.iter().map(|path| (path.as_str(), 0)).collect();
+    let st = daemon(&refs);
+    let previewed = |sort, index_size, delay| {
+        let mut rows = 0;
+        let mut checks = 0;
+        let request = SessionOpen {
+            raw: "txt".into(),
+            sort: Some((sort, true)),
+        };
+        let session = Session::open_preview(&st, &request, index_size, delay, |_, ids| {
+            checks += 1;
+            rows = rows.max(ids.len());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(session.state().total_count, 2000);
+        // Cancellation is still checked while previews are held back.
+        assert!(checks > 1);
+        rows
+    };
+    let never = Duration::from_hours(1);
+    assert_eq!(previewed(SortKey::Name, true, never), 0);
+    assert_eq!(
+        previewed(SortKey::Name, true, Duration::ZERO),
+        SESSION_PREVIEW_ROWS
+    );
+    // Sizes are unknown, so sorting by size has to stat every match.
+    assert_eq!(previewed(SortKey::Size, true, never), SESSION_PREVIEW_ROWS);
 }
