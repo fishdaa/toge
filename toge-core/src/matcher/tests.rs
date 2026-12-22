@@ -428,3 +428,145 @@ fn parsed_negation_excludes_matching_names() {
     assert_eq!(ids("!*.txt"), vec![2, 3]);
     assert_eq!(ids("\"!foo\""), vec![3]);
 }
+
+fn odd_names_index() -> Index {
+    let mut index = Index::new();
+    for (path, is_dir) in [
+        ("/srv/Data/Reports/file_one.txt", false),
+        ("/srv/data/reports/File_Two.TXT", false),
+        ("/srv/data/reports/sub/deep_file.txt", false),
+        ("/srv/data//reports/spaced.txt", false),
+        ("/srv/data/./reports/dotted.txt", false),
+        ("/srv/data/reports/", false),
+        ("/srv/data/reports/trail/", true),
+        ("/srv/Ünï/rëports/naïve file.txt", false),
+        ("/srv/data/reports/ww one two_three-four.txt", false),
+        ("/srv/data/reports/ww.txt", false),
+        ("/srv/data/reports/budget_report_final.md", false),
+        ("/srv/data/reports/budget.md", false),
+        ("/srv/data/reports/report.md", false),
+        ("relative/reports/rel.txt", false),
+        ("./reports/dot.txt", false),
+        ("/top.txt", false),
+        ("top2.txt", false),
+    ] {
+        index.insert(path, is_dir);
+    }
+    index
+}
+
+/// Every query must give the same answer through the candidate-seeded
+/// `match_query` and the full scan of `iter_query`, which never uses seeds.
+#[test]
+fn seeded_and_scanned_searches_agree() {
+    let index = odd_names_index();
+    for raw in [
+        "file one",
+        "file txt",
+        "report budget",
+        "budget report",
+        "report budget final",
+        "rep bud",
+        "FILE_TWO txt",
+        "case: file_two txt",
+        "naïve file",
+        "path:/srv/data/reports/ txt",
+        "path:SRV/DATA",
+        "case: path:SRV/DATA",
+        "case: path:srv/data",
+        "path:Ünï",
+        "parent:/srv/data/reports",
+        "parent:/SRV/Data/Reports",
+        "case: parent:/srv/data/reports",
+        "case: parent:/srv/Data/Reports",
+        "parent:/srv/data/reports/",
+        "parent:relative/reports",
+        "parent:./reports",
+        "parent:/srv/ünï/rëports",
+        "parent:/",
+        "ww: one",
+        "ww: ww",
+        "ww: two_three",
+        "ww: two",
+        "ww: TWO_THREE",
+        "case: ww: Two",
+        "ww: txt",
+        "ww: file",
+        "ww: file_one",
+        "ww: naïve",
+        "ww: path: one",
+        "ww: ww.txt",
+        "ww: one.two",
+        "path: file_one",
+        "ext:md budget report",
+        "ext:txt file",
+        "!budget report",
+        "file|report budget",
+    ] {
+        let query = Query::parse(raw).unwrap();
+        let scanned: Vec<u32> = iter_query(&index, &query).collect();
+        assert_eq!(match_query(&index, &query), scanned, "{raw}");
+    }
+}
+
+#[test]
+fn every_positive_substring_term_narrows_the_candidates() {
+    let index = odd_names_index();
+    let candidates = |raw: &str| candidate_ids(&index, &Query::parse(raw).unwrap());
+    let both = candidates("report budget").unwrap();
+    assert_eq!(both, vec![10]);
+    // The longer term alone leaves more candidates than both together.
+    assert!(candidates("budget").unwrap().len() > both.len());
+    assert!(candidates("report").unwrap().len() > both.len());
+    // Short terms, negations, alternatives and path searches don't seed.
+    assert!(candidates("ab").is_none());
+    assert!(candidates("!budget").is_none());
+    assert!(candidates("budget|report").is_none());
+    assert!(candidates("path: budget").is_none());
+    assert_eq!(candidates("ext:md report budget").unwrap(), vec![10]);
+    assert_eq!(
+        candidates("budget ab").unwrap(),
+        candidates("budget").unwrap()
+    );
+}
+
+#[test]
+fn parent_filter_compares_path_components_not_spellings() {
+    let index = odd_names_index();
+    let names = |raw: &str| -> Vec<String> {
+        match_query(&index, &Query::parse(raw).unwrap())
+            .into_iter()
+            .map(|id| index.entries[id as usize].name().to_string())
+            .collect()
+    };
+    // `//`, `/./` and a trailing `/` in the stored path don't change its parent.
+    let in_reports = names("parent:/srv/data/reports");
+    for expected in ["File_Two.TXT", "spaced.txt", "dotted.txt", "ww.txt"] {
+        assert!(in_reports.iter().any(|n| n == expected), "{expected}");
+    }
+    assert!(!in_reports.iter().any(|n| n == "deep_file.txt"));
+    assert_eq!(in_reports, names("parent:/srv/data/reports/"));
+    assert_eq!(in_reports, names("parent:/SRV/data/Reports"));
+    assert!(!names("case: parent:/SRV/data/Reports").contains(&"File_Two.TXT".to_string()));
+    assert_eq!(names("parent:relative/reports"), ["rel.txt"]);
+    assert_eq!(names("parent:./reports"), ["dot.txt"]);
+    assert_eq!(names("parent:/"), ["top.txt"]);
+    assert_eq!(names("parent:/srv/ünï/rëports"), ["naïve file.txt"]);
+}
+
+#[test]
+fn whole_word_search_is_bounded_by_non_word_characters() {
+    let index = odd_names_index();
+    let count = |raw: &str| match_query(&index, &Query::parse(raw).unwrap()).len();
+    assert_eq!(count("ww: ww"), 2);
+    assert_eq!(count("ww: one"), 1);
+    assert_eq!(count("ww: file"), 1);
+    assert_eq!(count("ww: two_three"), 1);
+    assert_eq!(count("ww: THREE"), 0);
+    assert_eq!(count("ww: two"), 0);
+    assert_eq!(count("ww: file_two"), 1);
+    assert_eq!(count("case: ww: file_two"), 0);
+    // A needle with a non-word character can never equal a word.
+    assert_eq!(count("ww: ww.txt"), 0);
+    assert_eq!(count("ww: naïve"), 1);
+}

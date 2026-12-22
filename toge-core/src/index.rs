@@ -2,6 +2,8 @@
 
 use std::collections::HashMap;
 
+use memchr::memchr2;
+
 /// An entry in the search index.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
@@ -84,8 +86,67 @@ pub(crate) fn unique_trigrams(name_lower: &[u8]) -> Vec<u32> {
     trigrams
 }
 
+/// Longest name whose lowered bytes and trigram keys fit the scratch buffers
+/// of [`with_name_keys`]; longer or non-ASCII names take the heap path.
+const SCRATCH_NAME_LEN: usize = 256;
+
+/// Call `f` with the sorted, unique trigram keys of `name` (lowercased) and the
+/// first lowercased byte. Typical (short, ASCII) names are processed in stack
+/// scratch buffers, so indexing an entry does not allocate for them.
+pub(crate) fn with_name_keys<R>(name: &str, f: impl FnOnce(&[u32], Option<u8>) -> R) -> R {
+    if !name.is_ascii() || name.len() > SCRATCH_NAME_LEN {
+        let lowered = lowered_bytes(name);
+        return f(&unique_trigrams(&lowered), lowered.first().copied());
+    }
+    let mut lowered = [0_u8; SCRATCH_NAME_LEN];
+    let lowered = &mut lowered[..name.len()];
+    lowered.copy_from_slice(name.as_bytes());
+    lowered.make_ascii_lowercase();
+
+    let mut keys = [0_u32; SCRATCH_NAME_LEN];
+    let count = lowered.len().saturating_sub(2);
+    for (key, window) in keys.iter_mut().zip(lowered.windows(3)) {
+        *key = pack_trigram(window[0], window[1], window[2]);
+    }
+    let keys = &mut keys[..count];
+    keys.sort_unstable();
+    let mut unique = 0;
+    for read in 0..keys.len() {
+        if read == 0 || keys[read] != keys[unique - 1] {
+            keys[unique] = keys[read];
+            unique += 1;
+        }
+    }
+    f(&keys[..unique], lowered.first().copied())
+}
+
+/// First index at or after `from` whose value is `>= target` (or `list.len()`),
+/// found by exponential then binary search so skipping `n` elements costs
+/// `O(log n)`. `list` must be sorted ascending.
+#[inline]
+fn gallop(list: &[u32], from: usize, target: u32) -> usize {
+    if from >= list.len() || list[from] >= target {
+        return from;
+    }
+    // Invariant: list[low] < target.
+    let mut low = from;
+    let mut step = 1;
+    let mut high = from + 1;
+    while high < list.len() && list[high] < target {
+        low = high;
+        step <<= 1;
+        high = low.saturating_add(step);
+    }
+    let high = high.min(list.len());
+    low + 1 + list[low + 1..high].partition_point(|&value| value < target)
+}
+
 /// Intersect sorted trigram posting lists, starting with the smallest list.
-/// Returns entries appearing in all lists.
+/// Returns entries appearing in all lists, sorted ascending.
+///
+/// Each list is advanced by galloping to the other lists' current candidate,
+/// so intersecting a rare trigram with a huge common one costs
+/// `O(rare * log(common))` rather than a scan of the common list.
 pub(crate) fn intersect_trigram_lists(trigrams: &HashMap<u32, Vec<u32>>, keys: &[u32]) -> Vec<u32> {
     if keys.is_empty() {
         return Vec::new();
@@ -103,26 +164,37 @@ pub(crate) fn intersect_trigram_lists(trigrams: &HashMap<u32, Vec<u32>>, keys: &
     if lists.len() == 1 {
         return lists[0].to_vec();
     }
+    let Some(&first) = lists[0].first() else {
+        return Vec::new();
+    };
 
-    let mut idx: Vec<usize> = vec![0; lists.len()];
+    // Leapfrog join: visit the lists in turn, moving each to the first value
+    // >= the candidate. A larger value becomes the new candidate; once every
+    // list in a row holds the candidate, it is in the intersection.
+    let mut cursors = vec![0_usize; lists.len()];
     let mut result = Vec::new();
-
-    'outer: while idx[0] < lists[0].len() {
-        let candidate = lists[0][idx[0]];
-
-        for i in 1..lists.len() {
-            while idx[i] < lists[i].len() && lists[i][idx[i]] < candidate {
-                idx[i] += 1;
-            }
-            if idx[i] >= lists[i].len() || lists[i][idx[i]] != candidate {
-                idx[0] += 1;
-                continue 'outer;
-            }
+    let mut candidate = first;
+    let mut agreeing = 0;
+    'outer: for turn in (0..lists.len()).cycle() {
+        let list = lists[turn];
+        let cursor = &mut cursors[turn];
+        *cursor = gallop(list, *cursor, candidate);
+        let Some(&value) = list.get(*cursor) else {
+            break 'outer;
+        };
+        if value == candidate {
+            agreeing += 1;
+        } else {
+            candidate = value;
+            agreeing = 1;
         }
-
-        result.push(candidate);
-        for cursor in idx.iter_mut().take(lists.len()) {
-            *cursor += 1;
+        if agreeing == lists.len() {
+            result.push(candidate);
+            let Some(next) = candidate.checked_add(1) else {
+                break;
+            };
+            candidate = next;
+            agreeing = 0;
         }
     }
 
@@ -131,11 +203,13 @@ pub(crate) fn intersect_trigram_lists(trigrams: &HashMap<u32, Vec<u32>>, keys: &
 
 /// Zero-allocation case-insensitive substring check.
 /// `needle_lower` must already be lowercased; `haystack` is lowercased byte-by-byte during comparison.
+/// ASCII inputs jump between candidate positions with a vectorised search for
+/// the needle's first byte in either case.
 #[inline]
 pub(crate) fn contains_ignore_case(haystack: &str, needle_lower: &[u8]) -> bool {
-    if needle_lower.is_empty() {
+    let Some((&first, rest)) = needle_lower.split_first() else {
         return true;
-    }
+    };
     if !haystack.is_ascii() || !needle_lower.is_ascii() {
         let needle = std::str::from_utf8(needle_lower).unwrap_or_default();
         return haystack.to_lowercase().contains(needle);
@@ -144,15 +218,25 @@ pub(crate) fn contains_ignore_case(haystack: &str, needle_lower: &[u8]) -> bool 
     if needle_lower.len() > hb.len() {
         return false;
     }
-    if needle_lower.len() == 1 {
-        let n = needle_lower[0].to_ascii_lowercase();
-        return hb.iter().any(|&b| b.to_ascii_lowercase() == n);
-    }
-    hb.windows(needle_lower.len()).any(|w| {
-        w.iter()
-            .zip(needle_lower)
+    let upper = first.to_ascii_uppercase();
+    // A match must start early enough for the whole needle to fit.
+    let last_start = hb.len() - needle_lower.len();
+    let mut pos = 0;
+    while pos <= last_start {
+        let Some(offset) = memchr2(first, upper, &hb[pos..=last_start]) else {
+            return false;
+        };
+        let start = pos + offset;
+        if hb[start + 1..start + needle_lower.len()]
+            .iter()
+            .zip(rest)
             .all(|(&a, &b)| a.to_ascii_lowercase() == b)
-    })
+        {
+            return true;
+        }
+        pos = start + 1;
+    }
+    false
 }
 
 /// Zero-allocation case-insensitive prefix check.
@@ -367,19 +451,42 @@ impl Index {
             } else {
                 ""
             };
-            push_index_value(self.by_ext.entry(ext.to_lowercase()).or_default(), id);
+            self.push_ext(ext, id);
         }
 
-        // Insert into trigram and prefix indexes using a temporary lowered copy.
-        let name_lower = lowered_bytes(name);
-        for trigram in unique_trigrams(&name_lower) {
-            push_index_value(self.trigrams.entry(trigram).or_default(), id);
-        }
-        if let Some(&first_byte) = name_lower.first() {
-            push_index_value(self.prefix_first_byte.entry(first_byte).or_default(), id);
-        }
+        // Insert into trigram and prefix indexes from stack scratch buffers.
+        let trigrams = &mut self.trigrams;
+        let prefix_first_byte = &mut self.prefix_first_byte;
+        with_name_keys(name, |keys, first_byte| {
+            for &trigram in keys {
+                push_index_value(trigrams.entry(trigram).or_default(), id);
+            }
+            if let Some(first_byte) = first_byte {
+                push_index_value(prefix_first_byte.entry(first_byte).or_default(), id);
+            }
+        });
 
         Some(id)
+    }
+
+    /// Append `id` to the lowercased-extension bucket, allocating the bucket
+    /// key only the first time an extension is seen.
+    fn push_ext(&mut self, ext: &str, id: u32) {
+        let mut buffer = [0_u8; 32];
+        let lowered = if ext.is_ascii() && ext.len() <= buffer.len() {
+            let buffer = &mut buffer[..ext.len()];
+            buffer.copy_from_slice(ext.as_bytes());
+            buffer.make_ascii_lowercase();
+            std::str::from_utf8(buffer).ok()
+        } else {
+            None
+        };
+        if let Some(list) = lowered.and_then(|key| self.by_ext.get_mut(key)) {
+            push_index_value(list, id);
+        } else {
+            let key = lowered.map_or_else(|| ext.to_lowercase(), str::to_owned);
+            push_index_value(self.by_ext.entry(key).or_default(), id);
+        }
     }
 
     pub fn remove(&mut self, path: &str) -> bool {
@@ -506,29 +613,42 @@ impl Index {
     }
 
     pub fn search_substring(&self, text: &str) -> Vec<u32> {
-        let needle = text.to_lowercase();
-        let needle_bytes = needle.as_bytes();
+        self.search_substrings(&[text])
+    }
 
-        if needle_bytes.len() >= 3 {
-            let trigrams_keys = unique_trigrams(needle_bytes);
-            let candidates = intersect_trigram_lists(&self.trigrams, &trigrams_keys);
-            candidates
-                .into_iter()
-                .filter(|&id| {
-                    let entry = &self.entries[id as usize];
-                    contains_ignore_case(entry.name(), needle_bytes)
-                })
-                .collect()
-        } else if needle_bytes.is_empty() {
-            (0..self.entry_count_u32()).collect()
-        } else {
-            self.entries
-                .iter()
-                .enumerate()
-                .filter(|(_, e)| contains_ignore_case(e.name(), needle_bytes))
-                .map(|(i, _)| entry_id(i))
-                .collect()
+    /// IDs whose name contains every one of `texts` (case-insensitively), in
+    /// index order. All needles' trigrams are intersected together, so a rare
+    /// needle narrows the candidates that a common one would otherwise leave.
+    pub fn search_substrings(&self, texts: &[&str]) -> Vec<u32> {
+        let needles: Vec<String> = texts
+            .iter()
+            .filter(|text| !text.is_empty())
+            .map(|text| text.to_lowercase())
+            .collect();
+        if needles.is_empty() {
+            return (0..self.entry_count_u32()).collect();
         }
+        let matches_all = |id: u32| {
+            let name = self.entries[id as usize].name();
+            needles
+                .iter()
+                .all(|needle| contains_ignore_case(name, needle.as_bytes()))
+        };
+
+        let mut keys: Vec<u32> = Vec::new();
+        for needle in needles.iter().filter(|needle| needle.len() >= 3) {
+            keys.extend(extract_trigrams(needle.as_bytes()));
+        }
+        if keys.is_empty() {
+            return (0..self.entry_count_u32())
+                .filter(|&id| matches_all(id))
+                .collect();
+        }
+        keys.sort_unstable();
+        keys.dedup();
+        let mut candidates = intersect_trigram_lists(&self.trigrams, &keys);
+        candidates.retain(|&id| matches_all(id));
+        candidates
     }
 
     pub fn search_prefix(&self, prefix: &str) -> Vec<u32> {
@@ -628,13 +748,16 @@ impl Index {
                 let ext = entry.extension().to_lowercase();
                 push_index_value(self.by_ext.entry(ext).or_default(), id);
             }
-            let name_lower = lowered_bytes(entry.name());
-            for trigram in unique_trigrams(&name_lower) {
-                push_index_value(self.trigrams.entry(trigram).or_default(), id);
-            }
-            if let Some(&first_byte) = name_lower.first() {
-                push_index_value(self.prefix_first_byte.entry(first_byte).or_default(), id);
-            }
+            let trigrams = &mut self.trigrams;
+            let prefix_first_byte = &mut self.prefix_first_byte;
+            with_name_keys(entry.name(), |keys, first_byte| {
+                for &trigram in keys {
+                    push_index_value(trigrams.entry(trigram).or_default(), id);
+                }
+                if let Some(first_byte) = first_byte {
+                    push_index_value(prefix_first_byte.entry(first_byte).or_default(), id);
+                }
+            });
         }
     }
 

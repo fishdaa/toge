@@ -2,13 +2,109 @@
 
 use crate::index::{Entry, Index, contains_ignore_case, entry_id};
 use crate::query::{Query, RangeFilter, TextTerm};
+use memchr::{memchr2, memmem};
 use regex::{Regex, RegexBuilder};
 use std::path::{Component, Path, PathBuf};
 
 struct CompiledTerms {
     items: Vec<CompiledTerm>,
     /// Expected parent folder, lowercased once when matching ignores case.
-    parent: Option<PathBuf>,
+    parent: Option<ParentFilter>,
+    /// `path:` substring, prepared once for the whole scan.
+    path_filter: Option<PathFilter>,
+}
+
+struct ParentFilter {
+    expected: PathBuf,
+    /// The expected path's bytes when it is in canonical form (no empty or `.`
+    /// segments), which lets most entries be rejected by a byte comparison.
+    canonical: Option<Box<[u8]>>,
+}
+
+impl ParentFilter {
+    fn new(expected: PathBuf) -> Self {
+        let bytes = expected.as_os_str().as_encoded_bytes();
+        let canonical = (cfg!(unix) && is_canonical_path(bytes)).then(|| bytes.into());
+        Self {
+            expected,
+            canonical,
+        }
+    }
+
+    /// `actual == expected`, comparing ASCII-insensitively when `fold` (the
+    /// expected path is then already lowercase).
+    fn matches(&self, actual: &Path, fold: bool) -> bool {
+        let bytes = actual.as_os_str().as_encoded_bytes();
+        if let Some(expected) = &self.canonical
+            && (!fold || bytes.is_ascii())
+        {
+            if bytes.len() < expected.len() {
+                // Normalising never lengthens a path.
+                return false;
+            }
+            let same = if fold {
+                bytes.eq_ignore_ascii_case(expected)
+            } else {
+                bytes == &**expected
+            };
+            if bytes.len() == expected.len() {
+                // Equal length and different text: `actual` is canonical too, or
+                // it would normalise to something shorter than `expected`.
+                return same;
+            }
+            if same || is_canonical_path(bytes) {
+                return same;
+            }
+            // A longer, non-canonical spelling (`a//b`, `a/./b`) may still equal it.
+        }
+        if !fold {
+            actual == self.expected
+        } else if actual.as_os_str().is_ascii() {
+            paths_eq_ignore_ascii_case(actual, &self.expected)
+        } else {
+            Path::new(&actual.to_string_lossy().to_lowercase()) == self.expected
+        }
+    }
+}
+
+/// Whether `path` is spelled exactly as its components joined by `/`: no empty
+/// segments (`//`, trailing `/`) and no `.` segments.
+fn is_canonical_path(path: &[u8]) -> bool {
+    path.split(|&byte| byte == b'/')
+        .enumerate()
+        .all(|(index, segment)| {
+            if index == 0 {
+                segment != b"."
+            } else {
+                !segment.is_empty() && segment != b"."
+            }
+        })
+}
+
+enum PathFilter {
+    /// Case-sensitive: a searcher built once from the filter text.
+    Exact(Box<memmem::Finder<'static>>),
+    /// Case-insensitive: the lowercased filter, compared without copying the path.
+    Folded(Box<[u8]>),
+}
+
+impl PathFilter {
+    fn new(filter: &str, match_case: bool) -> Self {
+        if match_case {
+            Self::Exact(Box::new(
+                memmem::Finder::new(filter.as_bytes()).into_owned(),
+            ))
+        } else {
+            Self::Folded(filter.to_lowercase().into_bytes().into_boxed_slice())
+        }
+    }
+
+    fn is_in(&self, path: &str) -> bool {
+        match self {
+            Self::Exact(finder) => finder.find(path.as_bytes()).is_some(),
+            Self::Folded(needle) => contains_ignore_case(path, needle),
+        }
+    }
 }
 
 enum CompiledTerm {
@@ -54,12 +150,16 @@ fn compile(query: &Query) -> CompiledTerms {
     CompiledTerms {
         items: compile_terms(&query.terms, query.match_case),
         parent: query.parent_filter.as_ref().map(|parent| {
-            if query.match_case {
+            ParentFilter::new(if query.match_case {
                 PathBuf::from(parent)
             } else {
                 PathBuf::from(parent.to_lowercase())
-            }
+            })
         }),
+        path_filter: query
+            .path_filter
+            .as_deref()
+            .map(|filter| PathFilter::new(filter, query.match_case)),
     }
 }
 
@@ -98,8 +198,10 @@ pub fn iter_query<'a>(index: &'a Index, query: &Query) -> impl Iterator<Item = u
 /// trigram indexes, or `None` when the query has no selective seed and every
 /// entry must be scanned. Candidates still need the full matcher.
 pub fn candidate_ids(index: &Index, query: &Query) -> Option<Vec<u32>> {
-    let seed = if query.match_path {
-        None
+    // Every positive substring term must appear in the name, so all of their
+    // trigrams are intersected: a rare term prunes what a common one leaves.
+    let seeds: Vec<&str> = if query.match_path {
+        Vec::new()
     } else {
         query
             .terms
@@ -108,7 +210,7 @@ pub fn candidate_ids(index: &Index, query: &Query) -> Option<Vec<u32>> {
                 TextTerm::Substring(value) if value.len() >= 3 => Some(value.as_str()),
                 _ => None,
             })
-            .max_by_key(|value| value.len())
+            .collect()
     };
     if let Some(exts) = &query.ext {
         let mut ext_ids: Vec<u32> = Vec::new();
@@ -119,13 +221,15 @@ pub fn candidate_ids(index: &Index, query: &Query) -> Option<Vec<u32>> {
         }
         ext_ids.sort_unstable();
         ext_ids.dedup();
-        Some(if let Some(seed) = seed {
-            intersect_sorted_ids(&ext_ids, &index.search_substring(seed))
-        } else {
+        Some(if seeds.is_empty() {
             ext_ids
+        } else {
+            intersect_sorted_ids(&ext_ids, &index.search_substrings(&seeds))
         })
+    } else if seeds.is_empty() {
+        None
     } else {
-        seed.map(|seed| index.search_substring(seed))
+        Some(index.search_substrings(&seeds))
     }
 }
 
@@ -173,16 +277,11 @@ fn entry_matches(entry: &Entry, query: &Query, compiled: &CompiledTerms) -> bool
     {
         return false;
     }
-    if let Some(expected) = &compiled.parent {
+    if let Some(parent) = &compiled.parent {
         let actual = Path::new(&entry.path)
             .parent()
             .unwrap_or_else(|| Path::new(""));
-        let matches = if query.match_case {
-            actual == expected
-        } else {
-            Path::new(&actual.to_string_lossy().to_lowercase()) == expected
-        };
-        if !matches {
+        if !parent.matches(actual, !query.match_case) {
             return false;
         }
     }
@@ -204,33 +303,10 @@ fn entry_matches(entry: &Entry, query: &Query, compiled: &CompiledTerms) -> bool
         return false;
     }
 
-    if let Some(path_filter) = &query.path_filter {
-        let haystack = if query.match_case {
-            entry.path.as_bytes()
-        } else {
-            &[]
-        };
-        let needle_bytes: Vec<u8> = if query.match_case {
-            path_filter.as_bytes().to_vec()
-        } else {
-            path_filter.to_lowercase().bytes().collect()
-        };
-        if query.match_case {
-            if !haystack
-                .windows(needle_bytes.len())
-                .any(|w| w == needle_bytes)
-            {
-                return false;
-            }
-        } else {
-            let path_lower: Vec<u8> = entry.path.to_lowercase().bytes().collect();
-            if !path_lower
-                .windows(needle_bytes.len())
-                .any(|w| w == needle_bytes)
-            {
-                return false;
-            }
-        }
+    if let Some(path_filter) = &compiled.path_filter
+        && !path_filter.is_in(&entry.path)
+    {
+        return false;
     }
 
     if let Some(size_filter) = &query.size
@@ -288,31 +364,21 @@ fn compiled_term_matches(entry: &Entry, term: &CompiledTerm, query: &Query) -> b
             if needle.is_empty() {
                 return true;
             }
-            if query.match_path {
-                let haystack: Vec<u8> = if query.match_case {
-                    entry.path.as_bytes().to_vec()
-                } else {
-                    entry.path.to_lowercase().bytes().collect()
-                };
-                if query.match_whole_word {
-                    contains_whole_word_bytes(&haystack, needle)
-                } else {
-                    haystack.windows(needle.len()).any(|w| w == needle)
-                }
+            let text = if query.match_path {
+                entry.path.as_str()
             } else {
-                let name = entry.name();
-                if query.match_whole_word {
-                    let haystack: Vec<u8> = if query.match_case {
-                        name.as_bytes().to_vec()
-                    } else {
-                        name.to_lowercase().bytes().collect()
-                    };
-                    contains_whole_word_bytes(&haystack, needle)
-                } else if query.match_case {
-                    name.as_bytes().windows(needle.len()).any(|w| w == needle)
+                entry.name()
+            };
+            if query.match_whole_word {
+                if query.match_case {
+                    contains_whole_word_bytes(text.as_bytes(), needle)
                 } else {
-                    contains_ignore_case(name, needle)
+                    contains_whole_word_ignore_case(text, needle)
                 }
+            } else if query.match_case {
+                text.as_bytes().windows(needle.len()).any(|w| w == needle)
+            } else {
+                contains_ignore_case(text, needle)
             }
         }
         CompiledTerm::Wildcard(pattern) => {
@@ -383,9 +449,80 @@ fn contains_whole_word_bytes(text: &[u8], needle: &[u8]) -> bool {
         return contains_whole_word(text, needle);
     }
 
-    word_spans_bytes(text)
-        .into_iter()
-        .any(|(start, end)| &text[start..end] == needle)
+    ascii_word_match(text, needle, false)
+}
+
+/// Whole-word match of a lowercased `needle` against `text` ignoring case,
+/// without copying `text` when it is ASCII.
+fn contains_whole_word_ignore_case(text: &str, needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if text.is_ascii() && needle_lower.is_ascii() {
+        return ascii_word_match(text.as_bytes(), needle_lower, true);
+    }
+    contains_whole_word_bytes(text.to_lowercase().as_bytes(), needle_lower)
+}
+
+fn is_ascii_word_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+/// Whether some maximal run of ASCII word characters in `text` equals `needle`
+/// (ignoring ASCII case when `fold`, where `needle` is lowercase). Scans for the
+/// needle and checks the bytes around it rather than splitting `text` into words.
+fn ascii_word_match(text: &[u8], needle: &[u8], fold: bool) -> bool {
+    // A word holds only word characters, so any other needle matches no word.
+    if !needle.iter().all(|&byte| is_ascii_word_byte(byte)) {
+        return false;
+    }
+    let first = needle[0];
+    let first_upper = if fold {
+        first.to_ascii_uppercase()
+    } else {
+        first
+    };
+    let mut from = 0;
+    while let Some(offset) = memchr2(first, first_upper, &text[from..]) {
+        let start = from + offset;
+        let end = start + needle.len();
+        if end > text.len() {
+            return false;
+        }
+        let bounded = (start == 0 || !is_ascii_word_byte(text[start - 1]))
+            && text.get(end).is_none_or(|&byte| !is_ascii_word_byte(byte));
+        let same = if fold {
+            text[start..end].eq_ignore_ascii_case(needle)
+        } else {
+            &text[start..end] == needle
+        };
+        if bounded && same {
+            return true;
+        }
+        from = start + 1;
+    }
+    false
+}
+
+/// Component-wise `Path` equality where `a` may differ in ASCII case from the
+/// (already lowercase) `b`.
+fn paths_eq_ignore_ascii_case(a: &Path, b: &Path) -> bool {
+    let (mut a, mut b) = (a.components(), b.components());
+    loop {
+        match (a.next(), b.next()) {
+            (None, None) => return true,
+            (Some(x), Some(y)) => {
+                if !x
+                    .as_os_str()
+                    .as_encoded_bytes()
+                    .eq_ignore_ascii_case(y.as_os_str().as_encoded_bytes())
+                {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
 }
 
 fn regex_matches(re: &Regex, text: &str, whole_word: bool) -> bool {
@@ -393,22 +530,14 @@ fn regex_matches(re: &Regex, text: &str, whole_word: bool) -> bool {
         return re.is_match(text);
     }
 
-    word_spans(text).into_iter().any(|(start, end)| {
-        let word = &text[start..end];
+    word_spans(text).any(|word| {
         re.find_iter(word)
             .any(|m| m.start() == 0 && m.end() == word.len())
     })
 }
 
 fn glob_match_word(text: &str, pattern: &str, fold: bool) -> bool {
-    word_spans(text).into_iter().any(|(start, end)| {
-        glob_match_from(
-            &text.as_bytes()[start..end],
-            pattern.as_bytes(),
-            false,
-            fold,
-        )
-    })
+    word_spans(text).any(|word| glob_match_from(word.as_bytes(), pattern.as_bytes(), false, fold))
 }
 
 fn contains_whole_word(text: &str, needle: &str) -> bool {
@@ -416,51 +545,13 @@ fn contains_whole_word(text: &str, needle: &str) -> bool {
         return true;
     }
 
-    word_spans(text)
-        .into_iter()
-        .any(|(start, end)| &text[start..end] == needle)
+    word_spans(text).any(|word| word == needle)
 }
 
-fn word_spans(text: &str) -> Vec<(usize, usize)> {
-    let mut spans = Vec::new();
-    let mut start = None;
-
-    for (idx, ch) in text.char_indices() {
-        if is_word_char(ch) {
-            if start.is_none() {
-                start = Some(idx);
-            }
-        } else if let Some(word_start) = start.take() {
-            spans.push((word_start, idx));
-        }
-    }
-
-    if let Some(word_start) = start {
-        spans.push((word_start, text.len()));
-    }
-
-    spans
-}
-
-fn word_spans_bytes(text: &[u8]) -> Vec<(usize, usize)> {
-    let mut spans = Vec::new();
-    let mut start = None;
-
-    for (idx, &ch) in text.iter().enumerate() {
-        if ch.is_ascii_alphanumeric() || ch == b'_' {
-            if start.is_none() {
-                start = Some(idx);
-            }
-        } else if let Some(word_start) = start.take() {
-            spans.push((word_start, idx));
-        }
-    }
-
-    if let Some(word_start) = start {
-        spans.push((word_start, text.len()));
-    }
-
-    spans
+/// The maximal runs of word characters in `text`, without collecting them.
+fn word_spans(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|ch: char| !is_word_char(ch))
+        .filter(|word| !word.is_empty())
 }
 
 fn is_word_char(ch: char) -> bool {
@@ -489,7 +580,7 @@ fn glob_match_substring(text: &str, pattern: &str, fold: bool) -> bool {
 /// UTF-8 bytes; `?` and backtracking step whole characters, so literal bytes are
 /// only ever compared from a character boundary. With `fold`, text bytes are
 /// ASCII-lowercased before comparing with the (lowercase) pattern.
-fn glob_match_from(text: &[u8], pattern: &[u8], leading_star: bool, fold: bool) -> bool {
+pub(crate) fn glob_match_from(text: &[u8], pattern: &[u8], leading_star: bool, fold: bool) -> bool {
     let char_len = |lead: u8| match lead {
         0xF0.. => 4,
         0xE0.. => 3,

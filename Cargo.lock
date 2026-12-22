@@ -4733,6 +4733,7 @@ name = "toge-core"
 version = "0.2.2"
 dependencies = [
  "libc",
+ "memchr",
  "regex",
  "tempfile",
 ]

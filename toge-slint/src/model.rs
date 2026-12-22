@@ -68,9 +68,60 @@ impl From<SessionRow> for Row {
     }
 }
 
+/// One fetched page of rows, with each row's table cells built on first use and
+/// kept so repainting or scrolling over it only clones a reference.
+struct Page {
+    rows: Vec<Row>,
+    cells: Vec<Option<ModelRc<StandardListViewItem>>>,
+    /// The `size_indexed` setting the cached cells were built with.
+    size_indexed: bool,
+}
+impl Page {
+    fn new(rows: Vec<Row>) -> Self {
+        Self {
+            cells: vec![None; rows.len()],
+            rows,
+            size_indexed: false,
+        }
+    }
+
+    /// The cells of row `index` within the page, if it exists. Cached cells are
+    /// rebuilt when `size_indexed` has changed since they were made.
+    fn cells(&mut self, index: usize, size_indexed: bool) -> Option<ModelRc<StandardListViewItem>> {
+        if self.size_indexed != size_indexed {
+            self.size_indexed = size_indexed;
+            self.cells.fill(None);
+        }
+        let row = self.rows.get(index)?;
+        let cells = self.cells[index].get_or_insert_with(|| Self::build(row, size_indexed));
+        Some(ModelRc::clone(cells))
+    }
+
+    fn build(row: &Row, size_indexed: bool) -> ModelRc<StandardListViewItem> {
+        let (name, parent) = Row::split(&row.path);
+        let size = if size_indexed {
+            crate::format::format_size(row.size)
+        } else {
+            "—".into()
+        };
+        let cells = [
+            name.to_string(),
+            parent.to_string(),
+            size,
+            crate::format::format_time(row.modified_unix),
+        ];
+        ModelRc::new(VecModel::from(
+            cells
+                .into_iter()
+                .map(|text| StandardListViewItem::from(slint::SharedString::from(text)))
+                .collect::<Vec<_>>(),
+        ))
+    }
+}
+
 #[derive(Default)]
 struct Pages {
-    loaded: HashMap<usize, Vec<Row>>,
+    loaded: HashMap<usize, Page>,
     /// Least recently used first.
     order: VecDeque<usize>,
     requested: HashMap<usize, Instant>,
@@ -172,9 +223,10 @@ impl Results {
         {
             let mut pages = self.pages.borrow_mut();
             pages.requested.remove(&page);
-            pages
-                .loaded
-                .insert(page, rows.into_iter().take(count).map(Row::from).collect());
+            pages.loaded.insert(
+                page,
+                Page::new(rows.into_iter().take(count).map(Row::from).collect()),
+            );
             pages.touch(page);
             while pages.loaded.len() > PAGE_LIMIT {
                 let Some(oldest) = pages.order.pop_front() else {
@@ -194,6 +246,7 @@ impl Results {
             .borrow()
             .loaded
             .get(&(index / PAGE))?
+            .rows
             .get(index % PAGE)
             .map(|row| row.path.to_string())
     }
@@ -240,27 +293,16 @@ impl Model for Results {
             return None;
         }
         let page = row / PAGE;
+        let size_indexed = self.size_indexed.get();
         let mut pages = self.pages.borrow_mut();
-        let Some(r) = pages
+        let Some(cells) = pages
             .loaded
-            .get(&page)
-            .and_then(|rows| rows.get(row % PAGE))
+            .get_mut(&page)
+            .and_then(|loaded| loaded.cells(row % PAGE, size_indexed))
         else {
             self.request(&mut pages, page);
             return Some(self.placeholder());
         };
-        let (name, parent) = Row::split(&r.path);
-        let size = if self.size_indexed.get() {
-            crate::format::format_size(r.size)
-        } else {
-            "—".into()
-        };
-        let cells = [
-            name.to_string(),
-            parent.to_string(),
-            size,
-            crate::format::format_time(r.modified_unix),
-        ];
         pages.touch(page);
         // Prefetch neighbours so ordinary scrolling rarely shows placeholders.
         if row % PAGE >= PAGE / 2 {
@@ -268,12 +310,7 @@ impl Model for Results {
         } else if page > 0 {
             self.request(&mut pages, page - 1);
         }
-        Some(ModelRc::new(VecModel::from(
-            cells
-                .into_iter()
-                .map(|text| StandardListViewItem::from(slint::SharedString::from(text)))
-                .collect::<Vec<_>>(),
-        )))
+        Some(cells)
     }
     fn model_tracker(&self) -> &dyn ModelTracker {
         &self.notify
@@ -409,5 +446,76 @@ mod tests {
         let _ = model.row_data(PAGE + 1);
         assert!(!model.send(Command::Fetch(1)));
         assert!(rx.try_iter().next().is_none());
+    }
+
+    #[test]
+    fn repainted_rows_share_cached_cells_until_the_data_or_size_setting_changes() {
+        let (model, _rx) = attached(PAGE * 2);
+        model.fill(1, 0, rows(0, PAGE));
+        let first = model.row_data(3).unwrap();
+        assert!(
+            first == model.row_data(3).unwrap(),
+            "repaint rebuilt the row"
+        );
+        assert_ne!(first, model.row_data(4).unwrap());
+        assert_eq!(text(&model, 3, 2), "—");
+
+        // Changing the size column rebuilds every cached row.
+        model.set_size_indexed(true);
+        let sized = model.row_data(3).unwrap();
+        assert_ne!(sized, first);
+        assert_eq!(
+            sized.row_data(2).unwrap().text,
+            crate::format::format_size(3)
+        );
+        assert_eq!(sized, model.row_data(3).unwrap());
+        model.set_size_indexed(false);
+        assert_eq!(text(&model, 3, 2), "—");
+
+        // A refetched page replaces its rows and their cached cells.
+        let before = model.row_data(3).unwrap();
+        let mut refreshed = rows(0, PAGE);
+        refreshed[3].path = "/tmp/other/renamed.txt".into();
+        model.fill(1, 0, refreshed);
+        assert_ne!(model.row_data(3).unwrap(), before);
+        assert_eq!(text(&model, 3, 0), "renamed.txt");
+        assert_eq!(text(&model, 3, 1), "/tmp/other");
+        assert_eq!(text(&model, 4, 0), "4.txt");
+    }
+
+    /// Repaint throughput of `row_data` over fully loaded pages.
+    /// Run with: `cargo test -p toge-slint --release bench_row_data -- --ignored --nocapture`
+    #[test]
+    #[ignore = "benchmark; run explicitly in release mode"]
+    fn bench_row_data() {
+        const ROUNDS: usize = 200;
+        let total = PAGE * PAGE_LIMIT;
+        let (model, _rx) = attached(total);
+        model.set_size_indexed(true);
+        for page in 0..PAGE_LIMIT {
+            model.fill(1, page * PAGE, rows(page * PAGE, PAGE));
+        }
+        let mut samples = Vec::new();
+        for round in 0..=10 {
+            let start = Instant::now();
+            for _ in 0..ROUNDS {
+                for row in 0..total {
+                    std::hint::black_box(model.row_data(row));
+                }
+            }
+            if round > 0 {
+                samples.push(start.elapsed().as_secs_f64());
+            }
+        }
+        samples.sort_by(f64::total_cmp);
+        let median = samples[samples.len() / 2];
+        #[allow(clippy::cast_precision_loss)]
+        let calls = (ROUNDS * total) as f64;
+        println!(
+            "row_data over {total} loaded rows x {ROUNDS}: median {:.1} ms, {:.0} ns/call, {:.2} M rows/s",
+            median * 1000.0,
+            median / calls * 1e9,
+            calls / median / 1e6
+        );
     }
 }
