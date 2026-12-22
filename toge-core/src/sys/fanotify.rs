@@ -17,6 +17,7 @@
 //! Grant both capabilities with:
 //!   sudo setcap `cap_sys_admin,cap_dac_read_search+ep` /path/to/toged
 
+use super::handle_cache::{DIR_CACHE_CAPACITY, DirHandleCache, HandleKey};
 use super::{FsWatcher, WatchEvent};
 use std::env;
 use std::ffi::{CString, c_char, c_void};
@@ -127,6 +128,9 @@ pub struct FanotifyWatcher {
     /// btrfs root mount points we created (to unmount on drop)
     btrfs_mounts: Vec<PathBuf>,
     buf: Vec<u8>,
+    /// Resolved parent-directory handles, so a burst of events in one
+    /// directory resolves its handle once.
+    dirs: DirHandleCache,
 }
 
 impl FanotifyWatcher {
@@ -142,6 +146,7 @@ impl FanotifyWatcher {
             marked_count: 0,
             btrfs_mounts: Vec::new(),
             buf: vec![0u8; 65536],
+            dirs: DirHandleCache::new(DIR_CACHE_CAPACITY),
         })
     }
 
@@ -377,8 +382,21 @@ impl FanotifyWatcher {
         ])
     }
 
+    /// Resolve `key` through the directory cache, falling back to
+    /// `open_by_handle_at`.
+    fn resolve_dir(&mut self, key: &HandleKey) -> Option<PathBuf> {
+        if let Some(path) = self.dirs.get(key) {
+            return Some(path.to_path_buf());
+        }
+        let handle = key.handle();
+        let handle_bytes = u32::try_from(handle.len()).ok()?;
+        let path = self.resolve_handle(handle_bytes, key.handle_type(), handle)?;
+        self.dirs.insert(*key, path.clone());
+        Some(path)
+    }
+
     fn extract_dir_and_name(
-        &self,
+        &mut self,
         event_start: usize,
         event_len: u32,
     ) -> Option<(PathBuf, String)> {
@@ -397,15 +415,20 @@ impl FanotifyWatcher {
                 if fh_off + FILE_HANDLE_HDR_LEN > event_end {
                     break;
                 }
+                let fsid: [u8; FSID_LEN] = self.buf[off + FID_HDR_LEN..fh_off]
+                    .try_into()
+                    .expect("fsid is FSID_LEN bytes");
                 let handle_bytes = self.read_u32(fh_off);
                 let handle_type = self.read_i32(fh_off + 4);
                 let data_start = fh_off + FILE_HANDLE_HDR_LEN;
                 if data_start + handle_bytes as usize > event_end {
                     break;
                 }
-                let handle_data = &self.buf[data_start..data_start + handle_bytes as usize];
-
-                let parent = self.resolve_handle(handle_bytes, handle_type, handle_data);
+                let key = HandleKey::new(
+                    fsid,
+                    handle_type,
+                    &self.buf[data_start..data_start + handle_bytes as usize],
+                );
 
                 let name = if info_type == FAN_EVENT_INFO_TYPE_DFID_NAME {
                     let name_start = data_start + handle_bytes as usize;
@@ -421,7 +444,7 @@ impl FanotifyWatcher {
                     None
                 };
 
-                if let Some(parent) = parent {
+                if let Some(parent) = key.and_then(|key| self.resolve_dir(&key)) {
                     return Some((parent, name.unwrap_or_default()));
                 }
             }
@@ -551,6 +574,8 @@ impl FsWatcher for FanotifyWatcher {
             }
 
             if mask & FAN_Q_OVERFLOW != 0 {
+                // Lost events may include directory renames.
+                self.dirs.clear();
                 if fd != FAN_NOFD {
                     let _ = unsafe { OwnedFd::from_raw_fd(fd) };
                 }
@@ -585,6 +610,12 @@ impl FsWatcher for FanotifyWatcher {
                 offset += event_len;
                 continue;
             };
+
+            // A renamed or deleted directory's handle may be cached under its
+            // old path, as may every directory below it.
+            if is_dir && mask & (FAN_DELETE | FAN_MOVED_FROM | FAN_MOVED_TO) != 0 {
+                self.dirs.invalidate(&path);
+            }
 
             let path_str = path.to_string_lossy().to_string();
 

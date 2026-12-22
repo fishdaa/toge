@@ -157,8 +157,8 @@ fn test_walk_without_metadata_leaves_fields_zeroed() {
     let mut idx = Index::new();
     walk(&root, &mut idx, &Excludes::new(), false);
 
-    let id = idx.search_substring("file.txt")[0] as usize;
-    let entry = &idx.entries[id];
+    let id = idx.search_substring("file.txt")[0];
+    let entry = idx.entry(id);
     assert_eq!(entry.size, 0);
     assert_eq!(entry.modified, 0);
     assert_eq!(entry.created, 0);
@@ -173,8 +173,8 @@ fn test_walk_with_metadata_populates_file_fields() {
     let mut idx = Index::new();
     walk(&root, &mut idx, &Excludes::new(), true);
 
-    let id = idx.search_substring("file.txt")[0] as usize;
-    let entry = &idx.entries[id];
+    let id = idx.search_substring("file.txt")[0];
+    let entry = idx.entry(id);
     assert_eq!(entry.size, 5);
     assert!(entry.modified > 0);
 }
@@ -216,8 +216,8 @@ fn test_reconcile_refreshes_metadata_changed_while_offline() {
 
     reconcile(&[root], &mut idx, &Excludes::new(), true);
 
-    let id = idx.search_substring("file.txt")[0] as usize;
-    assert_eq!(idx.entries[id].size, 14);
+    let id = idx.search_substring("file.txt")[0];
+    assert_eq!(idx.entry(id).size, 14);
 }
 
 #[test]
@@ -269,7 +269,10 @@ fn reconcile_tracks_seen_entries_when_file_types_change_and_ids_move() {
     idx.insert(kept.to_str().unwrap(), false);
     reconcile(&[root.clone(), root], &mut idx, &Excludes::new(), false);
     assert_eq!(idx.count(), 2);
-    assert!(idx.entries[idx.id_by_path(changed.to_str().unwrap()).unwrap() as usize].is_dir);
+    assert!(
+        idx.entry(idx.id_by_path(changed.to_str().unwrap()).unwrap())
+            .is_dir
+    );
     assert_eq!(idx.search_substring("kept").len(), 1);
     assert!(idx.search_substring("stale").is_empty());
 }
@@ -291,7 +294,10 @@ fn reconcile_preserves_already_seen_entry_swapped_by_a_type_change() {
     reconcile(&[first, second], &mut idx, &Excludes::new(), false);
     assert_eq!(idx.count(), 2);
     assert_eq!(idx.search_substring("kept").len(), 1);
-    assert!(!idx.entries[idx.id_by_path(changed.to_str().unwrap()).unwrap() as usize].is_dir);
+    assert!(
+        !idx.entry(idx.id_by_path(changed.to_str().unwrap()).unwrap())
+            .is_dir
+    );
 }
 
 #[test]
