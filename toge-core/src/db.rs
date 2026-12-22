@@ -254,6 +254,9 @@ fn parse_body<R: BufRead>(input: &mut Input<R>, entry_count: usize) -> io::Resul
         if !Index::storable(path, true) {
             return Err(invalid("entry offset outside its path"));
         }
+        if index.id_by_path(path).is_some() {
+            return Err(invalid("duplicate path"));
+        }
         index
             .append(path, fnv1a_64(path.as_bytes()), false, (0, 0, 0, 0), false)
             .ok_or_else(|| invalid("index names exceed limit"))?;
@@ -331,15 +334,20 @@ fn parse_body<R: BufRead>(input: &mut Input<R>, entry_count: usize) -> io::Resul
             return Err(invalid("ext values overrun"));
         }
         // Older indexes kept separate buckets for PDF, Pdf and pdf.
-        let ids = index.by_ext.entry(key.to_lowercase()).or_default();
-        ids.reserve(value_count);
+        let key_lower = key.to_lowercase();
+        let mut parsed = Vec::with_capacity(value_count);
         for _ in 0..value_count {
             let id = input.u32("ext values overrun")?;
             if id as usize >= entry_count {
                 return Err(invalid("ext entry out of range"));
             }
-            ids.push(id);
+            let entry = index.entry(id);
+            if entry.is_dir || entry.extension().to_lowercase() != key_lower {
+                return Err(invalid("ext entry mismatch"));
+            }
+            parsed.push(id);
         }
+        index.by_ext.entry(key_lower).or_default().extend(parsed);
     }
     for ids in index.by_ext.values_mut() {
         ids.sort_unstable();

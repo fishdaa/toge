@@ -801,3 +801,27 @@ fn status_polls_and_queries_do_not_wait_for_each_other() {
     drop(writer);
     assert_eq!(daemon.index.count(), 101);
 }
+
+#[test]
+fn apply_metadata_skips_entries_updated_by_a_newer_modify() {
+    let mut index = Index::new();
+    let id = index
+        .insert_with_metadata("/r/doc.txt", false, 0, 100, 0, 0)
+        .unwrap();
+    let original = index.entry(id).metadata();
+    let epoch = index.epoch();
+    let lock = IndexLock::new(index);
+
+    // Simulate a watcher Modify landing after a reader collected a stale stat.
+    {
+        let mut writer = lock.write();
+        writer
+            .index
+            .insert_with_metadata("/r/doc.txt", false, 999, 500, 0, 0);
+    }
+
+    crate::apply_metadata(&lock, epoch, &[(id, original, (123, 200, 0, 0))]);
+    let state = lock.read();
+    assert_eq!(state.index.entry(id).size, 999);
+    assert_eq!(state.index.entry(id).modified, 500);
+}

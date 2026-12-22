@@ -364,3 +364,57 @@ fn test_load_rejects_entry_offsets_outside_their_path() {
         assert!(err.to_string().contains("entry offset outside its path"));
     }
 }
+
+#[test]
+fn test_load_rejects_duplicate_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("dup.bin");
+
+    let mut idx = Index::new();
+    idx.insert("/a/one.txt", false).unwrap();
+    idx.insert("/a/two.txt", false).unwrap();
+    idx.save(&path).unwrap();
+
+    let mut data = fs::read(&path).unwrap();
+    // Overwrite "/a/two.txt" with "/a/one.txt" (same byte length) and recompute checksum.
+    let needle = b"/a/two.txt";
+    let pos = data
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .expect("second path present");
+    data[pos..pos + needle.len()].copy_from_slice(b"/a/one.txt");
+    let checksum = fnv1a_64(&[&data[..12], &data[20..]].concat());
+    data[12..20].copy_from_slice(&checksum.to_le_bytes());
+    fs::write(&path, data).unwrap();
+
+    let err = Index::load(&path).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    assert!(err.to_string().contains("duplicate path"));
+}
+
+#[test]
+fn test_load_rejects_inconsistent_extension_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bad-ext.bin");
+
+    let mut idx = Index::new();
+    idx.insert("/a/one.txt", false).unwrap();
+    idx.insert("/a/two.log", false).unwrap();
+    idx.save(&path).unwrap();
+
+    let mut data = fs::read(&path).unwrap();
+    // Replace extension bucket key "log" with "xyz" (same byte length) so entry 1 no longer matches.
+    let needle = b"log";
+    let pos = data
+        .windows(needle.len())
+        .rposition(|w| w == needle)
+        .expect("ext key present");
+    data[pos..pos + needle.len()].copy_from_slice(b"xyz");
+    let checksum = fnv1a_64(&[&data[..12], &data[20..]].concat());
+    data[12..20].copy_from_slice(&checksum.to_le_bytes());
+    fs::write(&path, data).unwrap();
+
+    let err = Index::load(&path).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    assert!(err.to_string().contains("ext entry mismatch"));
+}

@@ -724,11 +724,12 @@ fn refresh_metadata<'a>(
     let mut updates = Vec::new();
     let mut check = |id: u32| {
         let entry = index.entry(id);
+        let original = entry.metadata();
         if needs(&entry)
             && let Some(metadata) = index.read_metadata(id)
-            && metadata != entry.metadata()
+            && metadata != original
         {
-            updates.push((id, metadata));
+            updates.push((id, original, metadata));
         }
     };
     match ids {
@@ -744,27 +745,35 @@ fn refresh_metadata<'a>(
 }
 
 /// Store metadata read under a shared lock at `epoch`, unless the IDs have
-/// changed meaning since.
-fn apply_metadata(index_lock: &IndexLock, epoch: u64, updates: &[(u32, Metadata)]) {
+/// changed meaning or a writer has already updated that entry since.
+fn apply_metadata(index_lock: &IndexLock, epoch: u64, updates: &[(u32, Metadata, Metadata)]) {
     if updates.is_empty() {
         return;
     }
     let mut state = index_lock.write();
     if state.index.epoch() == epoch {
-        for &(id, metadata) in updates {
-            state.index.set_metadata_by_id(id, metadata);
+        for &(id, original, metadata) in updates {
+            if state.index.entry(id).metadata() == original {
+                state.index.set_metadata_by_id(id, metadata);
+            }
         }
     }
 }
 
 /// Refresh `entry`, a copy of entry `id`, from the filesystem, remembering a
 /// changed value in `pending` for [`apply_metadata`].
-fn refresh_copy(index: &Index, id: u32, entry: &mut Entry, pending: &mut Vec<(u32, Metadata)>) {
+fn refresh_copy(
+    index: &Index,
+    id: u32,
+    entry: &mut Entry,
+    pending: &mut Vec<(u32, Metadata, Metadata)>,
+) {
+    let original = entry.metadata();
     if let Some(metadata) = index.read_metadata(id)
-        && metadata != entry.metadata()
+        && metadata != original
     {
         entry.set_metadata(metadata);
-        pending.push((id, metadata));
+        pending.push((id, original, metadata));
     }
 }
 
@@ -805,8 +814,14 @@ fn prepare_query_ids<'a>(
     };
     if let Some(needs) = needs {
         let epoch = state.index.epoch();
+        let revision = state.index.revision();
+        let metadata_revision = state.index.metadata_revision();
+        let metadata_matters = needs_all_metadata || query.size.is_some();
         state = refresh_metadata(index_lock, state, Some(&ids), &needs);
-        if state.index.epoch() != epoch {
+        if state.index.epoch() != epoch
+            || state.index.revision() != revision
+            || (metadata_matters && state.index.metadata_revision() != metadata_revision)
+        {
             ids = match_query(&state.index, query);
         }
     }
@@ -1020,7 +1035,7 @@ fn stream_results(
         budget = budget.saturating_sub(started.elapsed());
         (cursor, index.epoch(), index.count())
     };
-    let mut pending: Vec<(u32, Metadata)> = Vec::new();
+    let mut pending: Vec<(u32, Metadata, Metadata)> = Vec::new();
     loop {
         let mut rows = Vec::with_capacity(STREAM_BATCH_SIZE);
         let finished = {

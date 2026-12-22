@@ -591,3 +591,54 @@ fn stalled_preview_reader_does_not_hold_the_index_lock() {
         assert!(unlocked, "socket backpressure kept the shared index locked");
     });
 }
+
+#[test]
+fn open_preview_rematches_when_an_insert_lands_during_preview_handoff() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a.txt");
+    let b = dir.path().join("b.txt");
+    std::fs::write(&a, b"a").unwrap();
+    std::fs::write(&b, b"b").unwrap();
+
+    let mut index = Index::new();
+    index.insert(a.to_str().unwrap(), false);
+    let daemon = Daemon::new(index, DaemonStatus::Ready, "ready");
+    let open = SessionOpen {
+        raw: "dm:today .txt".into(),
+        sort: Some((SortKey::Name, true)),
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let daemon_ref = &daemon;
+    let b_path = b.to_str().unwrap().to_string();
+    let session = std::thread::scope(|scope| {
+        let writer = scope.spawn(move || {
+            if rx.recv().is_err() {
+                return;
+            }
+            let mut st = daemon_ref.index.write();
+            st.index.insert(&b_path, false);
+        });
+        let mut tx = Some(tx);
+        let session = Session::open_preview(&daemon, &open, false, move |_, _| {
+            if let Some(tx) = tx.take() {
+                tx.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            Ok(())
+        })
+        .unwrap();
+        writer.join().unwrap();
+        session
+    });
+    // Either the writer landed during the preview lock handoff (open_preview
+    // rematched immediately -> 2) or after open_preview released its final read
+    // lock (session keeps the pre-insert revision, so Sync will rebuild).
+    // In neither case may the session stamp the post-insert revision on 1 row.
+    let index_rev = daemon.index.read().index.revision();
+    assert!(
+        session.state().total_count == 2 || session.revision < index_rev,
+        "stale session stamped with post-insert revision: count={}, session.rev={}, index.rev={index_rev}",
+        session.state().total_count,
+        session.revision,
+    );
+}

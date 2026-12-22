@@ -209,4 +209,24 @@ mod tests {
         cache.clear();
         assert_eq!(cache.len(), 0);
     }
+
+    #[test]
+    fn invalidation_handles_non_utf8_directory_basenames() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let mut cache = DirHandleCache::new(16);
+        let parent = PathBuf::from("/home/u");
+        let raw_dir = parent.join(OsStr::from_bytes(b"bad\xffdir"));
+        let raw_child = raw_dir.join("sub");
+        let sibling = parent.join("keep");
+        cache.insert(key(1, b"bad"), raw_dir.clone());
+        cache.insert(key(1, b"sub"), raw_child);
+        cache.insert(key(1, b"ok"), sibling);
+
+        cache.invalidate(&raw_dir);
+        assert!(cache.get(&key(1, b"bad")).is_none());
+        assert!(cache.get(&key(1, b"sub")).is_none());
+        assert!(cache.get(&key(1, b"ok")).is_some());
+    }
 }
