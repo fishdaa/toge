@@ -570,3 +570,25 @@ fn whole_word_search_is_bounded_by_non_word_characters() {
     assert_eq!(count("ww: ww.txt"), 0);
     assert_eq!(count("ww: naïve"), 1);
 }
+
+#[test]
+fn case_sensitive_unicode_sigma_matches_exhaustive_scan() {
+    let mut index = Index::new();
+    index.insert("/dir/longprefix-ΟΣΑ", false);
+    index.insert("/dir/longprefix-ΟΣ", false);
+    index.insert("/dir/longprefix-οσα", false);
+    index.insert("/dir/other-ΟΣΑ", false);
+
+    for raw in [
+        "case: longprefix ΟΣ",
+        "case: ΟΣ",
+        "case: ΟΣΑ",
+        "case: longprefix ΟΣΑ",
+    ] {
+        let query = Query::parse(raw).unwrap();
+        let indexed = match_query(&index, &query);
+        let exhaustive: Vec<u32> = iter_query(&index, &query).collect();
+        assert_eq!(indexed, exhaustive, "mismatch for query `{raw}`");
+        assert!(!indexed.is_empty(), "expected matches for `{raw}`");
+    }
+}

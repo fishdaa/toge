@@ -97,26 +97,30 @@ fn report(name: &str, samples: &mut [f64], results: usize, checksum: u64) {
 fn bench_insert(entries: usize, iterations: usize) {
     let paths: Vec<String> = (0..entries).map(corpus_path).collect();
     let mut samples = Vec::new();
-    for _ in 0..iterations {
+    let mut last_checksum = 0_u64;
+    for round in 0..iterations {
         let start = Instant::now();
         let mut index = Index::new();
         for path in &paths {
             index.insert(path, false);
         }
         samples.push(start.elapsed().as_secs_f64() * 1000.0);
+        if round + 1 == iterations {
+            last_checksum = checksum_sorted_paths(&index);
+        }
         black_box(&index);
     }
     report(
         &format!("insert {entries}"),
         &mut samples,
         entries,
-        entries as u64,
+        last_checksum,
     );
 }
 
 fn bench_search(index: &Index, iterations: usize) {
     // Rare × common trigram intersection: "rar", "are" are rare, ".tx"/"txt" are everywhere.
-    measure("search_substring rare.txt", iterations, || {
+    measure("search_substring rare_0000", iterations, || {
         index.search_substring("rare_0000")
     });
     measure(
@@ -233,18 +237,40 @@ fn bench_walk(iterations: usize) {
         // Warm the page cache, then take the median.
         let mut samples = Vec::new();
         let mut count = 0;
-        for round in 0..=iterations.min(15) {
+        let mut last_checksum = 0_u64;
+        let rounds = iterations.min(15);
+        for round in 0..=rounds {
             let start = Instant::now();
             let mut index = Index::new();
             count = walker::walk(&root, &mut index, excludes, metadata);
             let elapsed = start.elapsed().as_secs_f64() * 1000.0;
+            if round == rounds {
+                last_checksum = checksum_sorted_paths(&index);
+            }
             black_box(&index);
             if round > 0 {
                 samples.push(elapsed);
             }
         }
-        report(name, &mut samples, count, count as u64);
+        report(name, &mut samples, count, last_checksum);
     }
 
     fs::remove_dir_all(&dir).ok();
+}
+
+fn checksum_sorted_paths(index: &Index) -> u64 {
+    let mut paths: Vec<&str> = (0..index.count())
+        .filter_map(|i| u32::try_from(i).ok().and_then(|id| index.get_path(id)))
+        .collect();
+    paths.sort_unstable();
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for path in paths {
+        for &b in path.as_bytes() {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
 }

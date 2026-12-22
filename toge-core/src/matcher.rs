@@ -200,6 +200,10 @@ pub fn iter_query<'a>(index: &'a Index, query: &Query) -> impl Iterator<Item = u
 pub fn candidate_ids(index: &Index, query: &Query) -> Option<Vec<u32>> {
     // Every positive substring term must appear in the name, so all of their
     // trigrams are intersected: a rare term prunes what a common one leaves.
+    // Trigrams are indexed on `name.to_lowercase()`, which is context-sensitive
+    // for some Unicode characters (e.g. Greek sigma: "ΟΣ" -> "ος" while "ΟΣΑ"
+    // -> "οσα"). Under `match_case`, seed only with ASCII terms so case-sensitive
+    // Unicode matches are never dropped before exact verification.
     let seeds: Vec<&str> = if query.match_path {
         Vec::new()
     } else {
@@ -207,7 +211,11 @@ pub fn candidate_ids(index: &Index, query: &Query) -> Option<Vec<u32>> {
             .terms
             .iter()
             .filter_map(|term| match term {
-                TextTerm::Substring(value) if value.len() >= 3 => Some(value.as_str()),
+                TextTerm::Substring(value)
+                    if value.len() >= 3 && (!query.match_case || value.is_ascii()) =>
+                {
+                    Some(value.as_str())
+                }
                 _ => None,
             })
             .collect()
