@@ -20,10 +20,11 @@
 use super::handle_cache::{DIR_CACHE_CAPACITY, DirHandleCache, HandleKey};
 use super::{FsWatcher, WatchEvent};
 use std::env;
-use std::ffi::{CString, c_char, c_void};
+use std::ffi::{CString, OsStr, OsString, c_char, c_void};
 use std::fs;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 // ===== FFI =====
@@ -399,7 +400,7 @@ impl FanotifyWatcher {
         &mut self,
         event_start: usize,
         event_len: u32,
-    ) -> Option<(PathBuf, String)> {
+    ) -> Option<(PathBuf, OsString)> {
         let event_end = event_start + event_len as usize;
         let mut off = event_start + METADATA_LEN;
 
@@ -436,7 +437,7 @@ impl FanotifyWatcher {
                         let name_end = (off + info_len).min(event_end);
                         let raw = &self.buf[name_start..name_end];
                         let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
-                        Some(String::from_utf8_lossy(&raw[..end]).to_string())
+                        Some(OsStr::from_bytes(&raw[..end]).to_os_string())
                     } else {
                         None
                     }

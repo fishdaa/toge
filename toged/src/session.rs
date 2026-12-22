@@ -125,6 +125,9 @@ impl Session {
         let state = index_lock.read();
         let index = &state.index;
         let epoch = index.epoch();
+        let revision = index.revision();
+        let metadata_revision = index.metadata_revision();
+        let metadata_matters = dates || query.size.is_some();
         let candidates = candidate_ids(index, &query);
         let count = candidates.as_ref().map_or(index.count(), Vec::len);
         let mut ids = Vec::new();
@@ -168,12 +171,17 @@ impl Session {
             None
         };
         let mut state = index_lock.read();
+        let unchanged = |index: &Index| {
+            index.epoch() == epoch
+                && index.revision() == revision
+                && (!metadata_matters || index.metadata_revision() == metadata_revision)
+        };
         if let Some(needs) = needs
-            && state.index.epoch() == epoch
+            && unchanged(&state.index)
         {
             state = refresh_metadata(index_lock, state, Some(&ids), &needs);
         }
-        if state.index.epoch() != epoch {
+        if !unchanged(&state.index) {
             // The index changed under the preview; finish like a plain open.
             drop(state);
             let mut session = Self::open(daemon, open, index_size).map_err(io::Error::other)?;
