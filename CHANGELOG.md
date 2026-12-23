@@ -6,6 +6,15 @@ The format is based on Keep a Changelog and the project follows Semantic Version
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-23
+
+### Changed
+
+- **Sidebar Options window, polished dialogs & status bar (#80):**
+  - **Left-sidebar Options navigation:** Replaced the top tab bar with a 164 px icon-and-label sidebar (`General`, `Folders`, `Shortcuts`, `Diagnostics`), structured setting cards, and an upgraded Live File Updates watcher status pill.
+  - **Live health dot & shortcut hints in the status bar:** Added a color-coded index/watcher health indicator dot and dynamic keycap hints reflecting the user's configured shortcuts (automatically hidden on narrow windows or when a notice is active).
+  - **Dialog & contrast polish:** Aligned `Properties`, `Batch Rename`, `About`, and `Access` windows with the semantic `Theme` hierarchy, retuned Light status colors to >= 4.58:1 contrast, and fixed Options watcher status reset on daemon disconnect and health dot recovery after brief restarts.
+
 ## [0.4.0] - 2026-12-23
 
 ### Added
@@ -281,7 +290,8 @@ This version was released without a Git tag.
 - Initial public workspace structure for `needle-core`, `needled`, and `ndl`
 - Initial open source project scaffolding
 
-[Unreleased]: https://github.com/fishdaa/toge/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/fishdaa/toge/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/fishdaa/toge/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/fishdaa/toge/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/fishdaa/toge/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/fishdaa/toge/compare/v0.2.5...v0.3.0
