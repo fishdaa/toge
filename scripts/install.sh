@@ -121,9 +121,65 @@ format_roots_toml() {
 }
 
 write_config=no
-if [ ! -e "$cfg" ] || [ "$roots_explicit" = yes ] || [ "$index_size_explicit" = yes ]; then
+merge_config=no
+if [ ! -e "$cfg" ]; then
   write_config=yes
+elif [ "$roots_explicit" = yes ] || [ "$index_size_explicit" = yes ]; then
+  merge_config=yes
 fi
+
+desktop_exec_arg() {
+  if printf '%s' "$1" | LC_ALL=C grep -Eq '[[:space:]"''\\`$><~|&;*?#()=]'; then
+    escaped=$(printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g; s/`/\\`/g; s/\$/\\$/g')
+    printf '"%s"' "$escaped"
+  else
+    printf '%s' "$1"
+  fi
+}
+
+upsert_toml_key() {
+  file=$1
+  section=$2
+  key=$3
+  val=$4
+  tmp_cfg="${file}.tmp.$$"
+  awk -v sec="[$section]" -v k="$key" -v v="$val" '
+    BEGIN { in_sec = 0; found_sec = 0; updated = 0 }
+    /^[[:space:]]*\[.*\][[:space:]]*$/ {
+      if (in_sec && !updated) {
+        print k " = " v
+        updated = 1
+      }
+      trimmed = $0
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", trimmed)
+      if (trimmed == sec) {
+        in_sec = 1
+        found_sec = 1
+      } else {
+        in_sec = 0
+      }
+      print
+      next
+    }
+    {
+      if (in_sec && $0 ~ "^[[:space:]]*" k "[[:space:]]*=") {
+        print k " = " v
+        updated = 1
+        next
+      }
+      print
+    }
+    END {
+      if (!found_sec) {
+        print ""
+        print sec
+        print k " = " v
+      } else if (in_sec && !updated) {
+        print k " = " v
+      }
+    }
+  ' "$file" > "$tmp_cfg" && mv "$tmp_cfg" "$file"
+}
 
 if [ "$assume" != yes ] && [ -t 0 ]; then
   if [ "$roots_explicit" != yes ]; then
@@ -218,18 +274,35 @@ for bin in toge toged toge-slint; do
 done
 install -m 644 "$script_dir/toge.svg" "$data_home/icons/hicolor/scalable/apps/toge.svg"
 install -m 644 "$script_dir/toge.desktop" "$data_home/applications/toge.desktop"
-sed "s|^TryExec=.*|TryExec=$prefix/bin/toge-slint|; s|^Exec=.*|Exec=$prefix/bin/toge-slint|" "$data_home/applications/toge.desktop" > "$data_home/applications/.toge.desktop.tmp"
+slint_bin="$prefix/bin/toge-slint"
+slint_exec=$(desktop_exec_arg "$slint_bin")
+awk -v try_exec="$slint_bin" -v exec_val="$slint_exec" '
+  /^TryExec=/ { print "TryExec=" try_exec; next }
+  /^Exec=/ { print "Exec=" exec_val; next }
+  { print }
+' "$data_home/applications/toge.desktop" > "$data_home/applications/.toge.desktop.tmp"
 mv "$data_home/applications/.toge.desktop.tmp" "$data_home/applications/toge.desktop"
 
 if [ "$autostart" = yes ]; then
   mkdir -p "$config_home/autostart"
-  printf '[Desktop Entry]\nType=Application\nName=Toge\nComment=Start Toge hidden at login\nTryExec=%s/bin/toge-slint\nExec=%s/bin/toge-slint --background\nIcon=toge\nTerminal=false\nX-GNOME-Autostart-enabled=true\n' "$prefix" "$prefix" > "$config_home/autostart/toge.desktop"
+  printf '[Desktop Entry]\nType=Application\nName=Toge\nComment=Start Toge hidden at login\nTryExec=%s\nExec=%s --background\nIcon=toge\nTerminal=false\nX-GNOME-Autostart-enabled=true\n' "$slint_bin" "$slint_exec" > "$config_home/autostart/toge.desktop"
+else
+  rm -f "$config_home/autostart/toge.desktop"
 fi
 
 mkdir -p "$config_home/toge"
 if [ "$write_config" = yes ]; then
   roots_toml=$(format_roots_toml "$roots")
   printf '[index]\nsize = %s\n\n[roots]\nauto_detect = false\ninclude = %s\n' "$index_size" "$roots_toml" > "$cfg"
+elif [ "$merge_config" = yes ]; then
+  if [ "$index_size_explicit" = yes ]; then
+    upsert_toml_key "$cfg" index size "$index_size"
+  fi
+  if [ "$roots_explicit" = yes ]; then
+    roots_toml=$(format_roots_toml "$roots")
+    upsert_toml_key "$cfg" roots auto_detect false
+    upsert_toml_key "$cfg" roots include "$roots_toml"
+  fi
 fi
 
 if [ "$caps" = yes ] && [ "$watcher" = fanotify ]; then
