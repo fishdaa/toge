@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Toge
+Comment=Fast local file search
+TryExec=toge-slint
+Exec=toge-slint
+Icon=toge
+Terminal=false
+Categories=Utility;FileTools;
+Keywords=search;files;find;everything;
+StartupWMClass=toge-slint

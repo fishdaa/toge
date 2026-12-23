@@ -77,11 +77,21 @@ launcher setup and CLI compatibility requirements.
 
 The repository includes `rust-toolchain.toml` so the expected toolchain components are installed consistently for contributors.
 
+### Quick Install
+
+Install the latest Linux release with:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/fishdaa/toge/main/scripts/install.sh | sh
+```
+
+Or download the archive for your architecture from [GitHub Releases](https://github.com/fishdaa/toge/releases), extract it, and run `./install.sh`. The installer places the CLI, daemon, desktop client, app icon, and desktop entry in your user directories. Use `--no-autostart` to disable login startup or `--no-caps` to skip fanotify capability setup. Run `./uninstall.sh` to remove the application files.
+
 ### Build From Source
 
 ```bash
-git clone https://github.com/fishdaa/needle.git
-cd needle
+git clone https://github.com/fishdaa/toge.git
+cd toge
 cargo build --workspace
 ```
 

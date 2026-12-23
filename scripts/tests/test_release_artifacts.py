@@ -30,6 +30,12 @@ class ReleaseArtifactsTest(unittest.TestCase):
                     (root / name).write_text(name)
                 (root / "toge-slint").mkdir()
                 (root / "toge-slint" / "README.md").write_text("Slint usage")
+                (root / "scripts").mkdir(exist_ok=True)
+                for name in ("install.sh", "uninstall.sh"):
+                    (root / "scripts" / name).write_text("#!/bin/sh\n")
+                (root / "packaging").mkdir()
+                for name in ("toge.desktop", "toge.svg"):
+                    (root / "packaging" / name).write_text(name)
                 subprocess.run(
                     ["bash", str(scripts / "package-artifacts.sh"), "v0.2.0", "stable", architecture],
                     cwd=root, check=True, capture_output=True,
@@ -37,7 +43,7 @@ class ReleaseArtifactsTest(unittest.TestCase):
                 stem = f"toge-v0.2.0-{architecture}"
                 archive = root / "dist" / f"{stem}.tar.gz"
                 with tarfile.open(archive) as packaged:
-                    expected = {"toge", "toged", "toge-slint", "README.md", "README-slint.md", "CHANGELOG.md", "LICENSE"}
+                    expected = {"toge", "toged", "toge-slint", "README.md", "README-slint.md", "CHANGELOG.md", "LICENSE", "install.sh", "uninstall.sh", "toge.desktop", "toge.svg"}
                     members = {pathlib.PurePosixPath(m.name).name: m for m in packaged.getmembers() if m.isfile()}
                     self.assertEqual(set(members), expected)
                     for name in ("toge", "toged", "toge-slint"):
