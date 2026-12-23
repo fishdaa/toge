@@ -98,11 +98,7 @@ pub fn open() -> Result<AppWindow, slint::PlatformError> {
         crate::model::Results::default(),
     )));
     let mailbox = Arc::new(worker::Mailbox::default());
-    let state = APP.with_borrow_mut(|app| {
-        app.preferences
-            .get_or_insert_with(|| Rc::new(RefCell::new(preferences::load(&preferences::path()))))
-            .clone()
-    });
+    let state = preference_state();
     preferences::connect(&ui, preferences::path(), state, mailbox.clone());
     let shortcut_state = shortcut_state();
     ui.on_shortcut_action(move |text, control, alt, shift, meta| {
@@ -229,6 +225,7 @@ pub fn show_about() {
             None => match AboutWindow::new() {
                 Ok(ui) => {
                     ui.set_version(concat!("v", env!("CARGO_PKG_VERSION")).into());
+                    preferences::apply_theme(&ui, preference_state().borrow().theme);
                     APP.with_borrow_mut(|app| app.about = Some(ui.clone_strong()));
                     ui
                 }
@@ -239,6 +236,28 @@ pub fn show_about() {
             },
         };
     let _ = about.show();
+}
+
+fn preference_state() -> Rc<RefCell<preferences::UiState>> {
+    APP.with_borrow_mut(|app| {
+        app.preferences
+            .get_or_insert_with(|| Rc::new(RefCell::new(preferences::load(&preferences::path()))))
+            .clone()
+    })
+}
+
+pub fn apply_theme_to_all(theme: preferences::Theme) {
+    APP.with_borrow(|app| {
+        for entry in &app.windows {
+            preferences::apply_theme(&entry.ui, theme);
+        }
+        if let Some(options) = &app.options {
+            preferences::apply_theme(options, theme);
+        }
+        if let Some(about) = &app.about {
+            preferences::apply_theme(about, theme);
+        }
+    });
 }
 
 fn shortcut_state() -> Rc<RefCell<shortcuts::Shortcuts>> {
@@ -289,6 +308,9 @@ fn apply_live_updates_to_options(ui: &OptionsWindow, status: &toge_core::ipc::St
 }
 
 fn refresh_options_state(ui: &OptionsWindow) {
+    let theme = preference_state().borrow().theme;
+    ui.set_theme_index(theme.index());
+    preferences::apply_theme(ui, theme);
     ui.set_autostart_enabled(settings::autostart_enabled(&settings::xdg_config_home()));
     match settings::load_config(&settings::config_path()) {
         Ok(config) => apply_config_to_options(ui, &config),
@@ -411,6 +433,27 @@ pub fn create_options_window() -> Result<OptionsWindow, slint::PlatformError> {
     ))));
     ui.set_global_status(crate::global_shortcuts::status().into());
     refresh_options_state(&ui);
+
+    let weak = ui.as_weak();
+    let pref_state = preference_state();
+    ui.on_theme_changed(move |index| {
+        let Some(ui) = weak.upgrade() else { return };
+        let theme = preferences::Theme::from_index(index);
+        ui.set_theme_index(theme.index());
+        preferences::apply_theme(&ui, theme);
+        apply_theme_to_all(theme);
+        let mut state = pref_state.borrow_mut();
+        state.theme = theme;
+        match state.save(&preferences::path()) {
+            Ok(()) => {
+                ui.set_error_message("".into());
+                ui.set_general_message(format!("Theme set to {}.", theme.label()).into());
+            }
+            Err(error) => {
+                ui.set_error_message(format!("Could not save theme setting: {error}").into());
+            }
+        }
+    });
 
     let weak = ui.as_weak();
     ui.on_toggle_autostart(move |enabled| {
