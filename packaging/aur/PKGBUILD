@@ -36,12 +36,18 @@ prepare() {
 build() {
   cd "$pkgname-$pkgver"
   export RUSTUP_TOOLCHAIN=stable
-  cargo build --release --frozen --target-dir target -p toge -p toged -p toge-ui
+  gui_pkg=toge-ui
+  [ -d toge-ui ] || gui_pkg=toge-slint
+  cargo build --release --frozen --target-dir target -p toge -p toged -p "$gui_pkg"
 }
 
 package() {
   cd "$pkgname-$pkgver"
   # Also links the former name toge-slint to toge-ui.
   sh packaging/install-files.sh "$pkgdir" target/release /usr
+  if [ ! -e "$pkgdir/usr/bin/toge-ui" ] && [ -e "$pkgdir/usr/bin/toge-slint" ]; then
+    mv "$pkgdir/usr/bin/toge-slint" "$pkgdir/usr/bin/toge-ui"
+    ln -s toge-ui "$pkgdir/usr/bin/toge-slint"
+  fi
   install -Dm644 README.md CHANGELOG.md -t "$pkgdir/usr/share/doc/$pkgname"
 }

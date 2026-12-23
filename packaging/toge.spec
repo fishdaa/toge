@@ -61,11 +61,17 @@ cp "%{toge_root}/LICENSE" "%{toge_root}/README.md" "%{toge_root}/CHANGELOG.md" .
 
 %build
 %if %{without prebuilt}
-cargo build --release --locked --target-dir target -p toge -p toged -p toge-ui
+gui_pkg=toge-ui
+[ -d toge-ui ] || gui_pkg=toge-slint
+cargo build --release --locked --target-dir target -p toge -p toged -p "$gui_pkg"
 %endif
 
 %install
 sh packaging/install-files.sh %{buildroot} "%{?toge_bin_dir}%{!?toge_bin_dir:target/release}" %{_prefix}
+if [ ! -e "%{buildroot}%{_bindir}/toge-ui" ] && [ -e "%{buildroot}%{_bindir}/toge-slint" ]; then
+  mv "%{buildroot}%{_bindir}/toge-slint" "%{buildroot}%{_bindir}/toge-ui"
+  ln -s toge-ui "%{buildroot}%{_bindir}/toge-slint"
+fi
 
 %check
 desktop-file-validate %{buildroot}%{_datadir}/applications/toge.desktop
