@@ -1,9 +1,10 @@
 use crate::{
-    Daemon, IndexChange, IndexLock, WatchScope, apply_highlight_ranges, canonical_starts_with,
-    discover_roots, ensure_private_dir, hand_off_to_watcher, handle_query, handle_request,
-    highlight_path, index_created_path, is_ignored_path, is_own_path, is_within_roots,
-    mark_watcher_unavailable, read_request, remove_deleted_path, resolve_events, status_response,
-    stream_results, term_needles, write_stream_event,
+    Daemon, IndexChange, IndexLock, WatchScope, apply_changes, apply_highlight_ranges,
+    canonical_starts_with, discover_roots, ensure_private_dir, hand_off_to_watcher, handle_query,
+    handle_request, highlight_path, index_created_path, index_excludes, init_watcher_with,
+    is_ignored_path, is_own_path, is_within_roots, mark_watcher_ready, mark_watcher_unavailable,
+    read_request, remove_deleted_path, resolve_events, status_response, stream_results,
+    term_needles, write_stream_event,
 };
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
@@ -824,4 +825,81 @@ fn apply_metadata_skips_entries_updated_by_a_newer_modify() {
     let state = lock.read();
     assert_eq!(state.index.entry(id).size, 999);
     assert_eq!(state.index.entry(id).modified, 500);
+}
+
+#[test]
+fn unprivileged_fanotify_fallback_uses_inotify_and_receives_live_events() {
+    use toge_core::sys::FsWatcher;
+
+    let root = visible_tempdir();
+    let subdir = root.path().join("docs");
+    fs::create_dir(&subdir).unwrap();
+    let own = visible_tempdir();
+    let state_dir = own.path().join("state");
+    let config_dir = own.path().join("config");
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::create_dir_all(&config_dir).unwrap();
+
+    let mut config = Config::default_config();
+    config.roots = vec![root.path().to_path_buf()];
+    let dirs = discover_roots(&config);
+    let excludes = index_excludes(&config);
+
+    let mut initialized = init_watcher_with(&dirs, excludes.clone(), || {
+        Err(io::Error::from_raw_os_error(libc::EPERM))
+    })
+    .expect("EPERM from fanotify should fall back to inotify");
+
+    assert!(initialized.status.is_healthy);
+    assert_eq!(initialized.status.watched_dir_count, 2);
+    assert_eq!(
+        initialized.log_message,
+        "Watching 2 directories with inotify (unprivileged)"
+    );
+
+    let daemon = Daemon::new(
+        Index::new(),
+        DaemonStatus::StartingWatcher,
+        "Setting up file watcher",
+    );
+    mark_watcher_ready(&daemon, initialized.status, initialized.log_message);
+
+    let status = {
+        let st = daemon.status();
+        status_response(&st, daemon.index.count())
+    };
+    assert_eq!(status.status, DaemonStatus::Ready);
+    assert!(status.watcher_healthy);
+    assert_eq!(status.watched_dir_count, 2);
+    assert!(
+        status
+            .watcher_log
+            .last()
+            .unwrap()
+            .contains("Watching 2 directories with inotify (unprivileged)")
+    );
+
+    let scope = WatchScope::new(&dirs, excludes, &state_dir, &config_dir);
+    let created = subdir.join("live-update.txt");
+    let created_str = created.to_string_lossy().into_owned();
+    fs::write(&created, b"hello inotify").unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut indexed = false;
+    while Instant::now() < deadline {
+        let events = initialized.watcher.poll_events().unwrap();
+        if !events.is_empty() {
+            let changes = resolve_events(events, &scope, &mut initialized.watcher);
+            let _ = apply_changes(&daemon, &changes, &config, &scope.roots);
+            if daemon.index.read().index.id_by_path(&created_str).is_some() {
+                indexed = true;
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        indexed,
+        "expected inotify fallback to index live created file {created_str}"
+    );
 }

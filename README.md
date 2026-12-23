@@ -85,7 +85,7 @@ Install the latest Linux release with:
 curl -fsSL https://raw.githubusercontent.com/fishdaa/toge/main/scripts/install.sh | sh
 ```
 
-Or download the archive for your architecture from [GitHub Releases](https://github.com/fishdaa/toge/releases), extract it, and run `./install.sh`. The installer places the CLI, daemon, desktop client, app icon, and desktop entry in your user directories. Use `--no-autostart` to disable login startup or `--no-caps` to skip fanotify capability setup. Run `./uninstall.sh` to remove the application files.
+Or download the archive for your architecture from [GitHub Releases](https://github.com/fishdaa/toge/releases), extract it, and run `./install.sh`. The installer places the CLI, daemon, desktop client, app icon, and desktop entry in your user directories, and writes `~/.config/toge/config.toml` (preserving an existing config unless you confirm overwrite or pass `--roots`/`--index-size`). When run in a terminal without `--yes`, it prompts for directories to index, watcher mode (`inotify` or `fanotify`), login autostart (`toge-slint --background`), and size indexing. Non-interactive flags include `--roots <comma-paths>`, `--watcher <inotify|fanotify>`, `--index-size`, `--no-autostart`, `--no-caps`, and `--yes`. Run `./uninstall.sh` to remove the application files.
 
 ### Build From Source
 
@@ -104,8 +104,14 @@ WebKit. See [the Slint guide](toge-slint/README.md) for system dependencies,
 keyboard controls, live-update setup, and current limitations. Release assets
 also include SHA-256 checksum files.
 
-`toged` needs Linux capabilities for filesystem-wide fanotify marks. Grant them
-after extracting or rebuilding the daemon:
+### Live Updates (Hybrid Watcher)
+
+`toged` provides live filesystem updates out of the box using a hybrid watcher:
+
+- **Default (`inotify`, unprivileged):** When Linux capabilities are not granted, `toged` automatically falls back to recursive `inotify` watches on configured roots (skipping hidden and excluded directories). Normal `$HOME` setups work immediately with zero `sudo` or `pkexec`.
+- **Optional upgrade (`fanotify`):** When `toged` has `CAP_SYS_ADMIN` and `CAP_DAC_READ_SEARCH`, it automatically uses `FAN_MARK_FILESYSTEM` (one mark per filesystem instead of one per directory). Recommended when indexing `/` or trees that exceed `fs.inotify.max_user_watches`.
+
+Grant `fanotify` capabilities after extracting or rebuilding the daemon (or click **Enable live updates** in the Slint client's banner if `inotify` hits the watch limit):
 
 ```bash
 # From an extracted release archive (requires the libcap tools):
@@ -114,6 +120,28 @@ sudo setcap cap_sys_admin,cap_dac_read_search+ep ./toged
 # From a source checkout after a debug build:
 ./scripts/setcap-toged.sh target/debug/toged
 ```
+
+### Query Syntax
+
+Both `toge` and `toge-slint` share the same Everything-inspired query syntax:
+
+| Syntax | Meaning | Example |
+| --- | --- | --- |
+| `foo bar` | Match all terms (AND) | `report 2026` |
+| `foo\|bar` | Match either term (OR) | `invoice\|receipt` |
+| `!term` | Exclude matching names (`"!lit"` for literal) | `report !draft` |
+| `*` / `?` | Wildcards | `*.rs`, `img_??.png` |
+| `ext:` | Filter by semicolon-separated extensions | `ext:pdf;docx` |
+| `file:` / `folder:` | Restrict to files or directories only | `folder: downloads` |
+| `path:` / `parent:` | Match path substring or direct parent folder | `path:src`, `parent:/home/u` |
+| `depth:` | Filter by directory depth (`n`, `min..max`, `>=n`) | `depth:2..4` |
+| `size:` | Filter by size (`>10mb`, `1kb..5mb`, `<=512b`) | `size:>100mb` |
+| `dm:` / `dc:` / `da:` | Date modified / created / accessed | `dm:today`, `dm:2026-01..2026-12` |
+| `attrib:` | Attributes (`D` directory, `H` hidden) | `attrib:DH` |
+| `case:` / `ww:` | Match case / whole word | `case:Makefile`, `ww:test` |
+| `regex:` | Regular expression search | `regex:^main\.rs$` |
+| `sort:` | Sort order (`name`, `path`, `size`, `modified`, `ext`, `-asc`/`-desc`) | `sort:modified-desc` |
+| Type macros | Built-in extension presets | `audio:`, `doc:`, `pic:`, `video:`, `zip:` |
 
 ### GUI Development Profiles
 
@@ -201,9 +229,8 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the contribution workflow and release
 Near-term priorities:
 
 - stabilize public interfaces ahead of `1.0`
-- autostart and daemon configuration editing in the Slint client; shortcut
-  preferences and portal-backed global shortcuts are already available
-- installer packages for the Slint client
+- expand diagnostics and watcher observability
+- native distribution packaging alongside the Linux release installer
 
 ## Contributing
 

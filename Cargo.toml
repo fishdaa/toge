@@ -7,7 +7,7 @@ version = "0.2.3"
 edition = "2024"
 authors = ["fishdaa <git@fishda.net>"]
 license = "Apache-2.0"
-repository = "https://github.com/fishdaa/needle"
+repository = "https://github.com/fishdaa/toge"
 
 [workspace.lints.clippy]
 pedantic = { level = "warn", priority = -1 }

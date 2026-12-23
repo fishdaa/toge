@@ -11,7 +11,7 @@ Slint client:
 - config loading
 - IPC request and response types
 - ANSI highlighting helpers
-- Linux watcher abstractions
+- Linux watcher abstractions (`InotifyWatcher` unprivileged default, `FanotifyWatcher` with `DirHandleCache`)
 
 ## Modules
 
@@ -141,5 +141,23 @@ exact final totals. The pre-existing `Request::Query` protocol is unchanged.
 
 Result sessions (`ipc::session`) keep a query's results on the daemon so a
 client can fetch pages, resort, locate a path, and reconcile paths it changed on
-disk without re-running the query. See the [toged README](../toged/README.md) for the request types
-and limits.
+disk without re-running the query. `Request::OpenSessionPage` opens a session
+and returns the first page of sorted rows in the initial response (saving a
+round trip) while emitting provisional previews only when a query exceeds ~15 ms.
+See the [toged README](../toged/README.md) for the request types, `RwLock`
+concurrent read model, and limits.
+
+## Filesystem Watchers (`sys`)
+
+On Linux, `toge_core::sys` provides two `FsWatcher` implementations:
+
+- `InotifyWatcher` (`sys::inotify`): unprivileged recursive `inotify` watcher
+  that skips hidden and excluded directories (`walker::Excludes`), auto-watches
+  newly created subdirectories, pairs rename cookies, emits `WatchEvent::Overflow`
+  on `IN_Q_OVERFLOW`, and reports `ENOSPC` when `fs.inotify.max_user_watches` is
+  exhausted.
+- `FanotifyWatcher` (`sys::fanotify`): filesystem-level `FAN_MARK_FILESYSTEM`
+  watcher using one kernel mark per filesystem (with btrfs subvolume root
+  translation) and a bounded `DirHandleCache` to avoid repeated
+  `open_by_handle_at` syscalls during bursts of events in the same directory.
+  Requires `CAP_SYS_ADMIN` and `CAP_DAC_READ_SEARCH`.
