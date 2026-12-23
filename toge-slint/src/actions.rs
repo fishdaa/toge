@@ -1,3 +1,4 @@
+use crate::portal::SaveOutcome;
 use clipboard_rs::{Clipboard, ClipboardContent, ClipboardContext};
 use slint::ComponentHandle;
 use std::cell::RefCell;
@@ -409,9 +410,8 @@ fn delete_summary(paths: &[PathBuf]) -> String {
     summary
 }
 
-/// Ask the desktop where to save, then export there. Without an answer the file
-/// goes to the download folder. The session thread is not kept waiting, so the
-/// results stay usable while the file chooser is open.
+/// Ask the desktop where to save, then export there. The session thread is not
+/// kept waiting, so the results stay usable while the file chooser is open.
 fn choose_export(ui: &crate::AppWindow, format: crate::export::Format, choosing: &Arc<AtomicBool>) {
     if choosing.swap(true, Ordering::AcqRel) {
         ui.invoke_show_notice("A file chooser for an export is already open".into());
@@ -423,38 +423,53 @@ fn choose_export(ui: &crate::AppWindow, format: crate::export::Format, choosing:
     let weak = ui.as_weak();
     std::thread::spawn(move || {
         let folder = crate::export::directory();
-        let destination = match crate::portal::choose_save_path(
-            &crate::export::suggested_name(format),
-            &folder,
-        ) {
-            Ok(path) => crate::export::Destination::File(path),
-            Err(error) => {
-                eprintln!("No file chosen for the export: {error}");
-                crate::export::Destination::Folder(folder)
-            }
-        };
+        let name = crate::export::suggested_name(format);
+        let outcome = crate::portal::choose_save_path(&name, &folder);
         choosing.store(false, Ordering::Release);
         let _ = weak.upgrade_in_event_loop(move |ui| {
-            if ui.get_query_text() != query {
-                ui.invoke_show_notice("The search changed — export the results again".into());
-                return;
-            }
-            let results = crate::worker::results(&ui);
-            let sent = results.send(crate::model::Command::Export {
-                destination,
-                format,
-                size_indexed: results.size_indexed.get(),
-            });
-            ui.invoke_show_notice(
-                if sent {
-                    "Exporting…"
-                } else {
-                    "Results are not ready to export — try again when the search finishes"
-                }
-                .into(),
-            );
+            finish_export(&ui, outcome, folder, format, &query);
         });
     });
+}
+
+/// Start the export that the file chooser's `outcome` asks for. The file goes to
+/// `folder` only when the desktop has no file chooser.
+fn finish_export(
+    ui: &crate::AppWindow,
+    outcome: SaveOutcome,
+    folder: PathBuf,
+    format: crate::export::Format,
+    query: &str,
+) {
+    let destination = match outcome {
+        SaveOutcome::Chosen(path) => crate::export::Destination::File(path),
+        SaveOutcome::Cancelled => {
+            ui.invoke_show_notice("Export cancelled".into());
+            return;
+        }
+        SaveOutcome::Unavailable(error) => {
+            eprintln!("No file chooser for the export: {error}");
+            crate::export::Destination::Folder(folder)
+        }
+    };
+    if ui.get_query_text() != query {
+        ui.invoke_show_notice("The search changed — export the results again".into());
+        return;
+    }
+    let results = crate::worker::results(ui);
+    let sent = results.send(crate::model::Command::Export {
+        destination,
+        format,
+        size_indexed: results.size_indexed.get(),
+    });
+    ui.invoke_show_notice(
+        if sent {
+            "Exporting…"
+        } else {
+            "Results are not ready to export — try again when the search finishes"
+        }
+        .into(),
+    );
 }
 
 pub fn connect(ui: &crate::AppWindow) {
@@ -674,6 +689,44 @@ fn perform_action(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_cancelled_export_sends_no_command_and_creates_no_file() {
+        use crate::export::{Destination, Format};
+        use crate::model::{Command, Results};
+        crate::preview::headless_window(900, 580);
+        let ui = crate::AppWindow::new().unwrap();
+        ui.set_rows(slint::ModelRc::new(Results::default()));
+        let (send, receive) = std::sync::mpsc::channel();
+        let state = toge_core::ipc::session::SessionState {
+            generation: 1,
+            total_count: 3,
+            total_size: 0,
+        };
+        crate::worker::results(&ui).attach(send, state);
+        let dir = tempfile::tempdir().unwrap();
+        let exported = |outcome| {
+            while receive.try_recv().is_ok() {}
+            finish_export(&ui, outcome, dir.path().into(), Format::Csv, "");
+            receive.try_iter().find_map(|command| match command {
+                Command::Export { destination, .. } => Some(destination),
+                _ => None,
+            })
+        };
+        assert_eq!(exported(SaveOutcome::Cancelled), None);
+        assert_eq!(ui.get_notice(), "Export cancelled");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+
+        let file = dir.path().join("chosen.csv");
+        assert_eq!(
+            exported(SaveOutcome::Chosen(file.clone())),
+            Some(Destination::File(file))
+        );
+        assert_eq!(
+            exported(SaveOutcome::Unavailable("no portal".into())),
+            Some(Destination::Folder(dir.path().into()))
+        );
+        assert_eq!(ui.get_notice(), "Exporting…");
+    }
     #[test]
     fn clipboard_files_escape_special_characters_and_preserve_cut_intent() {
         assert_eq!(

@@ -2,14 +2,21 @@
 //! read those files. The index lock is only held to look up a batch of paths
 //! and to turn the matches back into IDs, never while reading files, so a long
 //! scan holds up neither watcher updates nor other queries.
+//!
+//! The daemon may hold capabilities that let it read any file. Files are only
+//! read on worker threads that have given those up, so a search finds nothing
+//! its user could not read, and never through a symbolic link below a root.
 
 use crate::session::client_gone;
 use crate::{IndexLock, IndexState, StreamCursor, prepare_query_ids, sort_params};
+use std::ffi::{CString, OsStr};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::sync::RwLockReadGuard;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
@@ -39,7 +46,8 @@ pub(crate) struct ContentMatches<'a> {
 /// Run a query that has `content:` filters, returning its matches in index order
 /// unless `apply_sort`. After each batch of files
 /// `progress` is given the first `preview_len` matches so far, in index order.
-/// Fails when `progress` does, or once `client` has hung up.
+/// Fails when `progress` does, once `client` has hung up, or if no thread
+/// without capabilities can be had to read files on.
 pub(crate) fn match_contents<'a>(
     index_lock: &'a IndexLock,
     query: &Query,
@@ -89,7 +97,7 @@ pub(crate) fn match_contents<'a>(
             if batch.is_empty() {
                 break;
             }
-            matched.extend(scan(batch, &matcher, client)?);
+            matched.extend(scan(batch, &index_lock.roots, &matcher, client)?);
         }
 
         let state = index_lock.read();
@@ -117,12 +125,20 @@ pub(crate) fn match_contents<'a>(
 /// The files among `paths` whose contents match, in the same order.
 fn scan(
     paths: Vec<String>,
+    roots: &[PathBuf],
     matcher: &ContentMatcher,
     client: Option<&UnixStream>,
 ) -> io::Result<Vec<String>> {
     let next = AtomicUsize::new(0);
     let cancelled = AtomicBool::new(false);
-    let work = || {
+    let work = || -> io::Result<Vec<usize>> {
+        if let Err(error) = drop_capabilities() {
+            cancelled.store(true, Ordering::Relaxed);
+            return Err(io::Error::new(
+                error.kind(),
+                format!("cannot drop privileges to read files: {error}"),
+            ));
+        }
         let mut found = Vec::new();
         let mut buffer = Vec::new();
         while !cancelled.load(Ordering::Relaxed) {
@@ -135,29 +151,35 @@ fn scan(
                 break;
             }
             // Files that cannot be read do not match.
-            if read_text(Path::new(path), &mut buffer).unwrap_or(false) && matcher.matches(&buffer)
+            if read_text(roots, Path::new(path), &mut buffer).unwrap_or(false)
+                && matcher.matches(&buffer)
             {
                 found.push(position);
             }
         }
-        found
+        Ok(found)
     };
     let workers = thread::available_parallelism()
         .map_or(1, std::num::NonZero::get)
         .min(MAX_WORKERS)
         .min(paths.len());
     let mut found = thread::scope(|scope| {
-        // This thread is one of the workers. If the system refuses more
-        // threads, the ones there are do all the work.
-        let others: Vec<_> = (1..workers)
-            .map_while(|_| thread::Builder::new().spawn_scoped(scope, work).ok())
-            .collect();
-        let mut found = work();
-        for other in others {
-            found.extend(other.join().expect("content worker panicked"));
+        // This thread keeps its capabilities, so it must not read files itself.
+        // If the system refuses more threads, the ones there are do all the work.
+        let mut threads = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            match thread::Builder::new().spawn_scoped(scope, work) {
+                Ok(thread) => threads.push(thread),
+                Err(error) if threads.is_empty() => return Err(error),
+                Err(_) => break,
+            }
         }
-        found
-    });
+        let mut found = Vec::new();
+        for thread in threads {
+            found.extend(thread.join().expect("content worker panicked")?);
+        }
+        Ok(found)
+    })?;
     if cancelled.into_inner() {
         return Err(io::Error::other("superseded"));
     }
@@ -169,20 +191,59 @@ fn scan(
         .collect())
 }
 
+/// Give up all capabilities of the calling thread, for good. Linux tracks them
+/// per thread, so the watcher and other threads keep theirs.
+fn drop_capabilities() -> io::Result<()> {
+    /// `_LINUX_CAPABILITY_VERSION_3`: 64-bit sets, as two [`Data`] halves.
+    const VERSION_3: u32 = 0x2008_0522;
+    #[repr(C)]
+    struct Header {
+        version: u32,
+        pid: libc::c_int,
+    }
+    #[repr(C)]
+    struct Data {
+        effective: u32,
+        permitted: u32,
+        inheritable: u32,
+    }
+    // PID 0 is the calling thread.
+    let mut header = Header {
+        version: VERSION_3,
+        pid: 0,
+    };
+    let data = [const {
+        Data {
+            effective: 0,
+            permitted: 0,
+            inheritable: 0,
+        }
+    }; 2];
+    // SAFETY: both pointers are to live values laid out as the kernel's
+    // `__user_cap_header_struct` and, for version 3, two `__user_cap_data_struct`.
+    let result = unsafe { libc::syscall(libc::SYS_capset, &raw mut header, data.as_ptr()) };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
 /// Read the file at `path` into `buffer`. Returns false if it should not be
 /// searched: anything but a regular file, too large, or binary. Symbolic links
-/// are not followed, so a scan never leaves the indexed folders; a target
-/// inside them is indexed itself.
-fn read_text(path: &Path, buffer: &mut Vec<u8>) -> io::Result<bool> {
+/// are not followed, so a scan never leaves `roots`; a target inside them is
+/// indexed itself.
+fn read_text(roots: &[PathBuf], path: &Path, buffer: &mut Vec<u8>) -> io::Result<bool> {
     buffer.clear();
     let searchable =
         |metadata: &fs::Metadata| metadata.is_file() && metadata.len() <= MAX_FILE_SIZE;
+    let (dir, name) = open_parent(roots, path)?;
     // Checked before opening, since opening a device can have side effects, and
     // on the open file, in case it was replaced in between.
-    if !searchable(&fs::symlink_metadata(path)?) {
+    if !searchable(&open_at(&dir, name, libc::O_PATH)?.metadata()?) {
         return Ok(false);
     }
-    let file = open(path)?;
+    let file = open_file(&dir, name)?;
     if !searchable(&file.metadata()?) {
         return Ok(false);
     }
@@ -197,22 +258,63 @@ fn read_text(path: &Path, buffer: &mut Vec<u8>) -> io::Result<bool> {
     Ok(true)
 }
 
-fn open(path: &Path) -> io::Result<File> {
-    let open = |flags| {
-        OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | flags)
-            .open(path)
-    };
+/// Open the directory holding `path`, one component at a time from the innermost
+/// of `roots` above it, and return it with the file's name. Only the root itself
+/// may be reached through symbolic links, as it is what the user configured.
+fn open_parent<'a>(roots: &[PathBuf], path: &'a Path) -> io::Result<(File, &'a OsStr)> {
+    let outside = || io::Error::new(io::ErrorKind::InvalidInput, "not below an indexed folder");
+    let (root, below) = roots
+        .iter()
+        .filter_map(|root| Some((root, path.strip_prefix(root).ok()?)))
+        .min_by_key(|(_, below)| below.components().count())
+        .ok_or_else(outside)?;
+    let mut names = below.components().map(|component| match component {
+        Component::Normal(name) => Ok(name),
+        _ => Err(outside()),
+    });
+    let mut name = names.next().ok_or_else(outside)??;
+    // `O_PATH` asks for no more than the search permission a plain open needs.
+    let mut dir = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_DIRECTORY)
+        .open(root)?;
+    for next in names {
+        dir = open_at(&dir, name, libc::O_PATH | libc::O_DIRECTORY)?;
+        name = next?;
+    }
+    Ok((dir, name))
+}
+
+fn open_file(dir: &File, name: &OsStr) -> io::Result<File> {
+    let flags = libc::O_RDONLY | libc::O_NONBLOCK;
     // Searching should not make every file look recently used to `da:`. Only a
     // file's owner may ask for that.
-    open(libc::O_NOATIME).or_else(|error| {
+    open_at(dir, name, flags | libc::O_NOATIME).or_else(|error| {
         if error.raw_os_error() == Some(libc::EPERM) {
-            open(0)
+            open_at(dir, name, flags)
         } else {
             Err(error)
         }
     })
+}
+
+/// Open `name`, a single path component, in `dir` without following it if it is
+/// a symbolic link.
+fn open_at(dir: &File, name: &OsStr, flags: libc::c_int) -> io::Result<File> {
+    let name = CString::new(name.as_bytes())?;
+    let flags = flags | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    loop {
+        // SAFETY: `dir` is an open descriptor and `name` a NUL-terminated string.
+        let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags) };
+        if fd >= 0 {
+            // SAFETY: `openat` returned a new descriptor that nothing else owns.
+            return Ok(unsafe { File::from_raw_fd(fd) });
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
 }
 
 #[cfg(test)]

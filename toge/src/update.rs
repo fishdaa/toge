@@ -88,6 +88,7 @@ struct Outcome {
 impl Outcome {
     fn new(current: &str, response: &str) -> Result<Self, String> {
         let tag = top_level_string(response, "tag_name")
+            .map_err(|Malformed| "GitHub's response is incomplete or malformed")?
             .ok_or("GitHub's response names no release version")?;
         // Parsing also vouches for the characters of a tag printed below.
         let latest = Version::parse(tag)
@@ -184,49 +185,168 @@ impl Version {
     }
 }
 
+/// Text that is not one complete JSON document.
+#[derive(Debug, PartialEq, Eq)]
+struct Malformed;
+
 /// The value of string field `key` of a JSON object, ignoring nested objects and
 /// text that merely looks like a field. Escapes are left as they are written.
-fn top_level_string<'a>(json: &'a str, key: &str) -> Option<&'a str> {
-    let mut depth = 0usize;
-    let mut previous = None;
-    let mut rest = json;
-    while let Some(at) = rest.find(['"', '{', '}', '[', ']', ',']) {
-        let token = rest.as_bytes()[at];
-        let between = rest[..at].trim();
-        rest = &rest[at + 1..];
-        match token {
-            b'"' => {
-                let end = string_end(rest)?;
-                let text = &rest[..end];
-                rest = &rest[end + 1..];
-                if depth == 1 && between == ":" && previous == Some(key) {
-                    return Some(text);
-                }
-                // Only a string that starts a member can be its key.
-                previous = between.is_empty().then_some(text);
+/// The whole document is checked first, so a truncated one yields nothing.
+fn top_level_string<'a>(json: &'a str, key: &str) -> Result<Option<&'a str>, Malformed> {
+    let mut parser = JsonParser { rest: json };
+    let mut found = None;
+    parser.space();
+    if parser.rest.starts_with('{') {
+        parser.object(0, |name, value| {
+            if name == key {
+                found = value;
             }
-            b'{' | b'[' => {
-                depth += 1;
-                previous = None;
-            }
-            b',' => previous = None,
-            _ => {
-                depth = depth.checked_sub(1)?;
-                previous = None;
-            }
-        }
+        })?;
+    } else {
+        parser.value(0)?;
     }
-    None
+    parser.space();
+    if parser.rest.is_empty() {
+        Ok(found)
+    } else {
+        Err(Malformed)
+    }
 }
 
-/// Where the closing quote of a JSON string is.
-fn string_end(text: &str) -> Option<usize> {
-    let mut escaped = false;
-    text.bytes().position(|byte| {
-        let end = byte == b'"' && !escaped;
-        escaped = byte == b'\\' && !escaped;
-        end
-    })
+/// Deeper nesting is refused rather than risking the stack.
+const MAX_JSON_DEPTH: usize = 128;
+
+/// Checks JSON syntax, keeping nothing but what is still to be read.
+struct JsonParser<'a> {
+    rest: &'a str,
+}
+
+impl<'a> JsonParser<'a> {
+    fn space(&mut self) {
+        self.rest = self.rest.trim_start_matches([' ', '\t', '\n', '\r']);
+    }
+
+    /// Skip `token` if it comes next.
+    fn eat(&mut self, token: &str) -> bool {
+        let rest = self.rest.strip_prefix(token);
+        self.rest = rest.unwrap_or(self.rest);
+        rest.is_some()
+    }
+
+    fn expect(&mut self, token: &str) -> Result<(), Malformed> {
+        self.eat(token).then_some(()).ok_or(Malformed)
+    }
+
+    /// Read a value inside `depth` others, returning its text if it is a string.
+    fn value(&mut self, depth: usize) -> Result<Option<&'a str>, Malformed> {
+        match self.rest.bytes().next() {
+            Some(b'"') => return self.string().map(Some),
+            Some(b'{') => self.object(depth, |_, _| {})?,
+            Some(b'[') => self.array(depth)?,
+            Some(b'-' | b'0'..=b'9') => self.number()?,
+            _ if self.eat("true") || self.eat("false") || self.eat("null") => {}
+            _ => return Err(Malformed),
+        }
+        Ok(None)
+    }
+
+    /// Read an object, passing each member's name and, for strings, its value.
+    fn object(
+        &mut self,
+        depth: usize,
+        mut member: impl FnMut(&'a str, Option<&'a str>),
+    ) -> Result<(), Malformed> {
+        self.items(depth, "{", "}", |parser| {
+            let name = parser.string()?;
+            parser.space();
+            parser.expect(":")?;
+            parser.space();
+            member(name, parser.value(depth + 1)?);
+            Ok(())
+        })
+    }
+
+    fn array(&mut self, depth: usize) -> Result<(), Malformed> {
+        self.items(depth, "[", "]", |parser| parser.value(depth + 1).map(drop))
+    }
+
+    /// Read comma-separated items between `open` and `close`.
+    fn items(
+        &mut self,
+        depth: usize,
+        open: &str,
+        close: &str,
+        mut item: impl FnMut(&mut Self) -> Result<(), Malformed>,
+    ) -> Result<(), Malformed> {
+        if depth >= MAX_JSON_DEPTH {
+            return Err(Malformed);
+        }
+        self.expect(open)?;
+        self.space();
+        if self.eat(close) {
+            return Ok(());
+        }
+        loop {
+            item(self)?;
+            self.space();
+            if self.eat(close) {
+                return Ok(());
+            }
+            self.expect(",")?;
+            self.space();
+        }
+    }
+
+    fn string(&mut self) -> Result<&'a str, Malformed> {
+        self.expect("\"")?;
+        let text = self.rest;
+        let mut bytes = text.bytes().enumerate();
+        while let Some((at, byte)) = bytes.next() {
+            match byte {
+                b'"' => {
+                    self.rest = &text[at + 1..];
+                    return Ok(&text[..at]);
+                }
+                b'\\' => match bytes.next() {
+                    Some((_, b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't')) => {}
+                    Some((_, b'u')) => {
+                        for _ in 0..4 {
+                            if !bytes.next().is_some_and(|(_, b)| b.is_ascii_hexdigit()) {
+                                return Err(Malformed);
+                            }
+                        }
+                    }
+                    _ => return Err(Malformed),
+                },
+                0..=0x1f => return Err(Malformed),
+                _ => {}
+            }
+        }
+        Err(Malformed)
+    }
+
+    fn number(&mut self) -> Result<(), Malformed> {
+        self.eat("-");
+        if !self.eat("0") {
+            self.digits()?;
+        }
+        if self.eat(".") {
+            self.digits()?;
+        }
+        if self.eat("e") || self.eat("E") {
+            let _ = self.eat("+") || self.eat("-");
+            self.digits()?;
+        }
+        Ok(())
+    }
+
+    /// Skip one or more digits.
+    fn digits(&mut self) -> Result<(), Malformed> {
+        let rest = self.rest.trim_start_matches(|c: char| c.is_ascii_digit());
+        let any = rest.len() < self.rest.len();
+        self.rest = rest;
+        any.then_some(()).ok_or(Malformed)
+    }
 }
 
 #[cfg(test)]

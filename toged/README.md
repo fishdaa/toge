@@ -104,8 +104,9 @@ are read, by up to eight threads. Narrow large searches this way, for example
 
 Skipped are folders, symbolic links (the index does not hold them, and following one
 could leave the indexed folders), other special files, files larger than 10 MiB, files
-with a NUL byte in their first 8 KiB, which are taken to be binary, and files `toged`
-may not read. Reading does not change access times of files the user owns.
+with a NUL byte in their first 8 KiB, which are taken to be binary, and files the user
+may not read: the threads that read files first give up the capabilities `toged` may
+have been granted for `fanotify`. Reading does not change access times of files the user owns.
 
 The index is not locked while files are read, so other queries and live updates go on.
 Sessions send previews as matches are found, while plain and streaming queries answer

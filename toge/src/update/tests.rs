@@ -98,19 +98,61 @@ fn only_a_top_level_field_counts() {
         "name": "tag_name", "id": 5, "draft": false,
         "tag_name" : "v1.0.0"
     }"#;
-    assert_eq!(top_level_string(json, "tag_name"), Some("v1.0.0"));
-    assert_eq!(top_level_string(json, "missing"), None);
-    assert_eq!(
-        top_level_string("{\"tag_name\":null,\"a\":\"b\"}", "tag_name"),
-        None
-    );
-    for broken in [
-        "",
-        "}",
-        "{\"tag_name",
-        "{\"tag_name\":\"v1",
-        "{\"tag_name\"",
+    assert_eq!(top_level_string(json, "tag_name"), Ok(Some("v1.0.0")));
+    assert_eq!(top_level_string(json, "missing"), Ok(None));
+    for other in [
+        "{\"tag_name\":null,\"a\":\"b\"}",
+        "[\"tag_name\"]",
+        "{}",
+        "1",
     ] {
-        assert_eq!(top_level_string(broken, "tag_name"), None, "{broken}");
+        assert_eq!(top_level_string(other, "tag_name"), Ok(None), "{other}");
     }
+}
+
+#[test]
+fn truncated_responses_are_rejected() {
+    let json = r#"{"tag_name":"v9.9.9","name":"a \u00e9\n","assets":[{"id":-1.5e+3},[],{}],"draft":false}"#;
+    assert!(Outcome::new("0.3.0", json).unwrap().update_available);
+    for end in 0..json.len() {
+        let truncated = &json[..end];
+        assert_eq!(
+            Outcome::new("0.3.0", truncated),
+            Err("GitHub's response is incomplete or malformed".into()),
+            "{truncated}"
+        );
+    }
+}
+
+#[test]
+fn malformed_json_is_rejected() {
+    for rest in [
+        "",
+        ",}",
+        "}}",
+        "} x",
+        "]",
+        ",\"a\"}",
+        ",\"a\":}",
+        ",\"a\":[1,]}",
+        ",\"a\":[1 2]}",
+        ",\"a\":01}",
+        ",\"a\":1.}",
+        ",\"a\":-}",
+        ",\"a\":nul}",
+        ",\"a\":\"\\x\"}",
+        ",\"a\":\"\\u12g4\"}",
+        ",\"a\":\"\n\"}",
+        ",a:1}",
+    ] {
+        let json = format!("{{\"tag_name\":\"v1.0.0\"{rest}");
+        assert_eq!(
+            top_level_string(&json, "tag_name"),
+            Err(Malformed),
+            "{json}"
+        );
+    }
+    let nested = |depth: usize| "[".repeat(depth) + &"]".repeat(depth);
+    assert_eq!(top_level_string(&nested(MAX_JSON_DEPTH), "a"), Ok(None));
+    assert_eq!(top_level_string(&nested(100_000), "a"), Err(Malformed));
 }

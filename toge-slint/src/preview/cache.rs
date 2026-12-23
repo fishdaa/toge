@@ -1,22 +1,42 @@
 //! Small in-memory cache of finished previews, so returning to a file is instant.
 use super::{Kind, Preview, Request, fs, is_themed, kind};
 use std::collections::VecDeque;
+use std::os::unix::fs::MetadataExt;
 use std::time::SystemTime;
 
 const MAX_ENTRIES: usize = 24;
 const MAX_BYTES: usize = 32 * 1024 * 1024;
 
+/// Identifies one version of a file. The inode and change time catch a file that
+/// was replaced by one with the same size and a preserved modification time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Stamp {
+pub(super) struct Stamp {
     modified: SystemTime,
     size: u64,
-    folder: bool,
+    device: u64,
+    inode: u64,
+    /// Seconds and nanoseconds.
+    changed: (i64, i64),
+}
+
+impl Stamp {
+    /// `None` when the filesystem records no modification time.
+    pub(super) fn new(metadata: &fs::Metadata) -> Option<Self> {
+        Some(Self {
+            modified: metadata.modified().ok()?,
+            size: metadata.len(),
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Key {
     path: String,
     stamp: Stamp,
+    folder: bool,
     page: u32,
     width: u32,
     dark: bool,
@@ -33,11 +53,8 @@ impl Key {
         let paged = !folder && kind(&request.path) == Kind::Pdf;
         Some(Self {
             path: request.path.clone(),
-            stamp: Stamp {
-                modified: metadata.modified().ok()?,
-                size: metadata.len(),
-                folder,
-            },
+            stamp: Stamp::new(&metadata)?,
+            folder,
             // Ignore inputs that do not change the result, so that resizing the
             // pane or switching themes keeps images, folders and archives cached.
             page: if paged { request.page } else { 1 },
@@ -47,7 +64,7 @@ impl Key {
     }
 
     pub(super) fn is_folder(&self) -> bool {
-        self.stamp.folder
+        self.folder
     }
 }
 
@@ -175,6 +192,33 @@ mod tests {
 
         store(&mut cache);
         fs::remove_file(&path).unwrap();
+        assert!(!find(&mut cache, &request));
+        assert!(cache.entries.is_empty());
+    }
+
+    #[test]
+    fn an_atomic_replacement_with_the_same_size_and_time_misses() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("photo.png");
+        fs::write(&path, b"old").unwrap();
+        let request = request(&path);
+        let mut cache = PreviewCache::default();
+        cache.insert(Key::new(&request).unwrap(), image(2, 2));
+        assert!(find(&mut cache, &request));
+
+        let before = fs::metadata(&path).unwrap();
+        let replacement = dir.path().join("replacement");
+        fs::write(&replacement, b"new").unwrap();
+        let file = fs::File::options().write(true).open(&replacement).unwrap();
+        file.set_modified(before.modified().unwrap()).unwrap();
+        fs::rename(&replacement, &path).unwrap();
+        let after = fs::metadata(&path).unwrap();
+        assert_eq!(
+            (after.len(), after.modified().unwrap()),
+            (before.len(), before.modified().unwrap())
+        );
+        // The PDF page cache compares the same stamps.
+        assert_ne!(Stamp::new(&before), Stamp::new(&after));
         assert!(!find(&mut cache, &request));
         assert!(cache.entries.is_empty());
     }

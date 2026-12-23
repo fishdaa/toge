@@ -188,8 +188,9 @@ to the excluded folders in `config.toml` and restarts `toged`; undo it in Option
 Folders. It refuses folders that contain an indexed folder or your home folder.
 
 **Export…** in the status bar saves all results, in the order shown, as CSV, TSV or
-JSON. The desktop's file chooser (the FileChooser portal) asks where to save. Without
-a file chooser, or when it is cancelled or left open for five minutes, the file goes
+JSON. The desktop's file chooser (the FileChooser portal) asks where to save.
+Cancelling or closing it, or leaving it open for five minutes, cancels the export and
+writes nothing. Only when the desktop has no reachable file chooser does the file go
 to `toge-export-<time>` in your Downloads folder (`XDG_DOWNLOAD_DIR`, or the home
 folder without one). Only you can read the file. Sizes are in bytes. Times are UTC in CSV and TSV, and
 Unix seconds in JSON.

@@ -39,10 +39,20 @@ def needs(*tools):
     return unittest.skipIf(missing, f"missing {', '.join(missing)}")
 
 
+class CommandError(subprocess.CalledProcessError):
+    def __str__(self):
+        return f"{super().__str__()}\nstdout:\n{self.stdout}\nstderr:\n{self.stderr}"
+
+
 def run(*args, **kwargs):
-    return subprocess.run(
-        [str(arg) for arg in args], check=True, capture_output=True, text=True, **kwargs
+    result = subprocess.run(
+        [str(arg) for arg in args], capture_output=True, text=True, **kwargs
     )
+    if result.returncode != 0:
+        raise CommandError(
+            result.returncode, [str(arg) for arg in args], result.stdout, result.stderr
+        )
+    return result
 
 
 def workspace_version():
@@ -122,9 +132,20 @@ class PackagingTest(unittest.TestCase):
         self.root = pathlib.Path(self.tmp.name)
         self.bin = self.root / "bin"
         self.bin.mkdir()
-        # Real ELF files, because dpkg-shlibdeps inspects them.
-        for name in ("toge", "toged", "toge-slint"):
-            shutil.copy(shutil.which("env"), self.bin / name)
+        # Real dynamically linked ELF binaries so dpkg-shlibdeps, rpmbuild
+        # %check (`--version`), and AppImage execution work regardless of
+        # whether the host's coreutils uses multicall argv[0] dispatch.
+        compiler = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+        if compiler:
+            src = self.root / "fixture.c"
+            src.write_text('#include <stdio.h>\nint main(void) { puts("toge-test-fixture"); return 0; }\n')
+            base = self.root / "fixture-bin"
+            run(compiler, src, "-o", base)
+            for name in ("toge", "toged", "toge-slint"):
+                shutil.copy(base, self.bin / name)
+        else:
+            for name in ("toge", "toged", "toge-slint"):
+                shutil.copy(shutil.which("env"), self.bin / name)
 
     def files_below(self, root):
         return {str(p.relative_to(root)) for p in root.rglob("*") if p.is_file()}
@@ -235,9 +256,12 @@ class PackagingTest(unittest.TestCase):
         run(PACKAGING / "appimage/build-appimage.sh", self.bin, out)
         (image,) = out.glob("*.AppImage")
         self.assertEqual(image.name, f"toge-{workspace_version()}-{os.uname().machine}.AppImage")
-        # The bundled binaries are copies of `env`, which prints its own version.
         env = {**os.environ, "APPIMAGE_EXTRACT_AND_RUN": "1"}
-        self.assertIn("coreutils", run(image, "--version", env=env).stdout)
+        out_text = run(image, "--version", env=env).stdout
+        self.assertTrue(
+            "toge-test-fixture" in out_text or "coreutils" in out_text,
+            f"unexpected --version output: {out_text!r}",
+        )
 
     def fake_repo(self, *names):
         """A checkout whose package builders are stubs writing one named file."""

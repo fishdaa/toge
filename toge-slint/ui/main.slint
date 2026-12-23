@@ -1406,26 +1406,60 @@ export component AppWindow inherits Window {
     in property <image> preview-pdf-next-image;
     in property <bool> preview-pdf-previous-ready: false;
     in property <bool> preview-pdf-next-ready: false;
+    // Scrolling to the match. A ListView knows the heights of the rows in view
+    // only, and estimates every other position from their average. So this seeks
+    // until the match's row exists, then places it by its real position. Every
+    // other tick asks the rows where the match is; the next one moves.
+    private property <int> match-ticks;
+    private property <int> match-placements;
+    // Changes to ask; the match's row answers with its position in the pane.
+    private property <int> match-probe;
+    private property <int> match-answer;
+    private property <length> match-row-y;
     public function jump-to-preview-match() {
         if (root.preview-match-line <= 0) {
             return;
         }
+        root.match-ticks = 0;
+        root.match-placements = 0;
         match-scroll.running = true;
         match-scroll.restart();
+    }
+    function move-to-preview-match() {
+        let screen = text-scroll.visible-height;
+        if (root.match-answer == root.match-probe) {
+            let offset = root.match-row-y - screen / 3;
+            // Rows at either end of the text cannot get closer. The first
+            // answer may come from a row of the previous text.
+            if (root.match-ticks > 2 && (abs(offset / 1px) <= 1 || root.match-placements >= 3)) {
+                match-scroll.stop();
+                return;
+            }
+            root.match-placements += 1;
+            text-scroll.viewport-y = min(0px, text-scroll.viewport-y - offset);
+            return;
+        }
+        // A far target makes the ListView start at exactly that row. The small
+        // extra keeps rounding from selecting the row before it.
+        let row-height = text-scroll.viewport-height / max(1, root.preview-text.length);
+        let distance = row-height * (root.preview-match-line - 0.95) + text-scroll.viewport-y;
+        // Up close it scrolls past real rows instead, so go less than a screen
+        // at a time to not skip the match.
+        let near = distance < 0px && distance > -2 * screen;
+        text-scroll.viewport-y = min(0px, text-scroll.viewport-y - (near ? max(distance, -0.9 * screen) : distance));
     }
     match-scroll := Timer {
         interval: 16ms;
         running: false;
         triggered => {
-            if (root.preview-match-line <= 0 || text-scroll.visible-height <= 0px) {
+            root.match-ticks += 1;
+            if (root.preview-match-line <= 0 || text-scroll.visible-height <= 0px || root.match-ticks > 120) {
                 self.stop();
-                return;
+            } else if (mod(root.match-ticks, 2) == 1) {
+                root.match-probe += 1;
+            } else {
+                root.move-to-preview-match();
             }
-            let ratio = (root.preview-match-line - 1) / max(1, root.preview-text.length);
-            let target = text-scroll.viewport-height * ratio - text-scroll.visible-height / 3;
-            let max-scroll = max(0px, text-scroll.viewport-height - text-scroll.visible-height);
-            text-scroll.viewport-y = -clamp(target, 0px, max-scroll);
-            self.stop();
         }
     }
     in-out property <bool> preview-visible: true;
@@ -1499,6 +1533,8 @@ export component AppWindow inherits Window {
     callback delete-confirmed();
     // The Properties dialog is open while a path is set.
     in-out property <string> properties-path;
+    // Number of the latest request to show an item; answers to others are dropped.
+    in-out property <int> properties-request;
     in property <string> properties-name;
     in property <[DiagnosticRow]> properties-rows;
     in property <bool> properties-can-hash: false;
@@ -2582,6 +2618,13 @@ export component AppWindow inherits Window {
                                     viewport-width: root.preview-wrap ? self.visible-width
                                         : max(self.visible-width, 60px + root.preview-text-columns * glyph.preferred-width / 10);
                                     for line in root.preview-text: HorizontalLayout {
+                                        property <int> probe: root.match-probe;
+                                        changed probe => {
+                                            if (line.number > 0 && line.number == root.preview-match-line) {
+                                                root.match-row-y = self.y + text-scroll.viewport-y;
+                                                root.match-answer = self.probe;
+                                            }
+                                        }
                                         spacing: 0px;
                                         width: root.preview-wrap ? text-scroll.visible-width : max(text-scroll.visible-width, 60px + root.preview-text-columns * glyph.preferred-width / 10);
                                         height: root.preview-wrap ? max(22px, plain.height + 4px) : 22px;
@@ -2834,7 +2877,7 @@ export component AppWindow inherits Window {
                 }
                 Text {
                     text: (root.rows.length == 1 ? "Saves the result" : "Saves all " + root.rows.length + " results")
-                        + ", in the order shown. If you choose no location, the file goes to your Downloads folder.";
+                        + ", in the order shown. Without a file chooser on this desktop, the file goes to your Downloads folder.";
                     wrap: word-wrap;
                     font-size: 12px; color: Palette.foreground; opacity: 0.75;
                 }

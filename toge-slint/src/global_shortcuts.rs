@@ -49,10 +49,26 @@ enum Command {
 }
 
 /// A `Response` signal: request path, response code and results.
+#[derive(Debug)]
 pub struct Response {
     path: String,
-    code: u32,
-    results: Options,
+    /// 0 for success, 1 when the user cancelled, 2 when it ended in some other way.
+    pub code: u32,
+    pub results: Options,
+}
+
+impl Response {
+    /// The results, or an error unless the request succeeded.
+    fn accepted(self) -> io::Result<Options> {
+        if self.code == 0 {
+            Ok(self.results)
+        } else {
+            Err(io::Error::other(format!(
+                "the desktop declined the request (code {})",
+                self.code
+            )))
+        }
+    }
 }
 
 pub fn status() -> String {
@@ -324,7 +340,7 @@ impl Worker {
         if matches!(&result, Err(error) if error.kind() == io::ErrorKind::TimedOut) {
             self.close(handle.as_str(), REQUEST_INTERFACE);
         }
-        Ok(result?)
+        Ok(result?.accepted()?)
     }
 }
 
@@ -441,12 +457,12 @@ pub fn portal_signals(
 }
 
 /// Waits for the response to the request at `path`, discarding late responses
-/// to requests that were already given up on.
+/// to requests that were already given up on. Any response code is returned.
 pub fn wait_for_response(
     responses: &mpsc::Receiver<Response>,
     path: &str,
     timeout: Duration,
-) -> io::Result<Options> {
+) -> io::Result<Response> {
     let deadline = Instant::now() + timeout;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -461,16 +477,9 @@ pub fn wait_for_response(
                     io::Error::other("the desktop portal connection closed")
                 }
             })?;
-        if response.path != path {
-            continue;
+        if response.path == path {
+            return Ok(response);
         }
-        if response.code != 0 {
-            return Err(io::Error::other(format!(
-                "the desktop declined the request (code {})",
-                response.code
-            )));
-        }
-        return Ok(response.results);
     }
 }
 
@@ -631,7 +640,8 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         tx.send(response("/stale", 1)).unwrap();
         tx.send(response("/current", 0)).unwrap();
-        let results = wait_for_response(&rx, "/current", TIMEOUT).unwrap();
+        let response = wait_for_response(&rx, "/current", TIMEOUT).unwrap();
+        let results = response.accepted().unwrap();
         assert_eq!(<&str>::try_from(&results["path"]).unwrap(), "/current");
     }
 
@@ -639,7 +649,9 @@ mod tests {
     fn waiting_reports_declined_dropped_and_disconnected_requests() {
         let (tx, rx) = mpsc::channel();
         tx.send(response("/current", 1)).unwrap();
-        let declined = wait_for_response(&rx, "/current", TIMEOUT).unwrap_err();
+        let declined = wait_for_response(&rx, "/current", TIMEOUT).unwrap();
+        assert_eq!(declined.code, 1);
+        let declined = declined.accepted().unwrap_err();
         assert!(declined.to_string().contains("code 1"));
 
         let dropped = wait_for_response(&rx, "/current", Duration::from_millis(10)).unwrap_err();

@@ -359,33 +359,51 @@ fn sha256(
     Ok(Some(text))
 }
 
+/// Start a request for the dialog, which outdates all earlier ones.
+fn begin_request(ui: &crate::AppWindow) -> i32 {
+    let request = ui.get_properties_request().wrapping_add(1);
+    ui.set_properties_request(request);
+    request
+}
+
 /// Open the dialog for `path` once its metadata has been read.
 pub fn show(ui: &crate::AppWindow, path: PathBuf) {
+    let request = begin_request(ui);
     let weak = ui.as_weak();
     // Reading metadata may be slow on network filesystems.
     std::thread::spawn(move || {
         let details = collect(&path);
-        let _ = weak.upgrade_in_event_loop(move |ui| match details {
-            Ok(details) => {
-                let rows: Vec<_> = details
-                    .rows
-                    .into_iter()
-                    .map(|row| crate::DiagnosticRow {
-                        label: row.label.into(),
-                        value: row.value.into(),
-                        warning: row.warning,
-                    })
-                    .collect();
-                ui.set_properties_rows(slint::ModelRc::from(Rc::new(slint::VecModel::from(rows))));
-                ui.set_properties_name(details.name.into());
-                ui.set_properties_can_hash(details.can_hash);
-                ui.invoke_open_properties(path.to_string_lossy().into_owned().into());
-            }
-            Err(error) => {
-                ui.invoke_show_notice(format!("Could not read properties: {error}").into());
-            }
-        });
+        let _ = weak.upgrade_in_event_loop(move |ui| present(&ui, request, &path, details));
     });
+}
+
+/// Show the answer to `request`, unless a newer request was made or a dialog
+/// opened meanwhile. Nothing is changed then, because an open Properties dialog
+/// must keep showing the file that it would hash.
+fn present(ui: &crate::AppWindow, request: i32, path: &Path, details: io::Result<Details>) {
+    if ui.get_properties_request() != request || ui.get_modal_open() {
+        return;
+    }
+    let details = match details {
+        Ok(details) => details,
+        Err(error) => {
+            ui.invoke_show_notice(format!("Could not read properties: {error}").into());
+            return;
+        }
+    };
+    let rows: Vec<_> = details
+        .rows
+        .into_iter()
+        .map(|row| crate::DiagnosticRow {
+            label: row.label.into(),
+            value: row.value.into(),
+            warning: row.warning,
+        })
+        .collect();
+    ui.set_properties_rows(slint::ModelRc::from(Rc::new(slint::VecModel::from(rows))));
+    ui.set_properties_name(details.name.into());
+    ui.set_properties_can_hash(details.can_hash);
+    ui.invoke_open_properties(path.to_string_lossy().into_owned().into());
 }
 
 /// Stops a running hash when the dialog closes or its window goes away.
@@ -551,6 +569,54 @@ mod tests {
         let details = collect(&link).unwrap();
         assert!(!details.can_hash && value(&details, "Link target").contains("not reachable"));
         assert!(collect(&file).is_err());
+    }
+
+    #[test]
+    fn late_answers_do_not_replace_a_newer_request_or_an_open_dialog() {
+        use slint::Model;
+        crate::preview::headless_window(900, 580);
+        let ui = crate::AppWindow::new().unwrap();
+        connect(&ui);
+        let answer = |request, name: &str, can_hash| {
+            let details = Details {
+                name: name.into(),
+                rows: vec![Row {
+                    label: "Name",
+                    value: name.into(),
+                    warning: false,
+                }],
+                can_hash,
+            };
+            present(&ui, request, &Path::new("/r").join(name), Ok(details));
+        };
+        let assert_shown = |name: &str| {
+            assert_eq!(ui.get_properties_path(), format!("/r/{name}"));
+            assert_eq!(ui.get_properties_name(), name);
+            assert_eq!(ui.get_properties_rows().row_data(0).unwrap().value, name);
+            assert!(ui.get_properties_can_hash());
+        };
+        let slow = begin_request(&ui);
+        let fast = begin_request(&ui);
+        // The older answer arrives first: the dialog waits for the newer one.
+        answer(slow, "old", false);
+        assert_eq!(ui.get_properties_path(), "");
+        assert_eq!(ui.get_properties_name(), "");
+        answer(fast, "new", true);
+        assert_shown("new");
+        // It arrives last, or fails.
+        answer(slow, "old", false);
+        let failed = Err(io::Error::other("gone"));
+        present(&ui, slow, Path::new("/r/old"), failed);
+        assert_shown("new");
+        assert_eq!(ui.get_notice(), "");
+        // Even the newest answer leaves an open dialog alone.
+        let newest = begin_request(&ui);
+        answer(newest, "newest", false);
+        assert_shown("new");
+        ui.invoke_close_properties();
+        let next = begin_request(&ui);
+        answer(next, "next", true);
+        assert_shown("next");
     }
 
     #[test]

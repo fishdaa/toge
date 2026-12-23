@@ -74,6 +74,14 @@ impl Daemon {
         }
     }
 
+    /// Let `content:` searches read files below `roots`, as configured and as
+    /// resolved. Without this they read none.
+    fn with_roots(mut self, roots: &[PathBuf]) -> Self {
+        let roots: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
+        self.index.roots = with_resolved(&roots);
+        self
+    }
+
     fn status(&self) -> MutexGuard<'_, StatusState> {
         self.status.lock().unwrap()
     }
@@ -99,6 +107,8 @@ struct IndexState {
 struct IndexLock {
     state: RwLock<IndexState>,
     count: AtomicUsize,
+    /// The directories `content:` searches may read below.
+    roots: Vec<PathBuf>,
 }
 
 /// Exclusive access to the index; publishes the entry count when dropped.
@@ -137,6 +147,7 @@ impl IndexLock {
                 orders: Mutex::new(OrderCache::default()),
                 generation: 0,
             }),
+            roots: Vec::new(),
         }
     }
 
@@ -1713,18 +1724,6 @@ fn main() {
         let _ = fs::remove_file(state_dir.join("index.bin"));
     }
 
-    let daemon = Arc::new(Daemon::new(
-        Index::new(),
-        DaemonStatus::Starting,
-        "Initializing daemon",
-    ));
-
-    {
-        let mut st = daemon.status();
-        st.status = DaemonStatus::LoadingConfig;
-        st.status_message = "Loading configuration".to_string();
-    }
-
     let mut config = config_path
         .as_deref()
         .map_or_else(
@@ -1735,11 +1734,12 @@ fn main() {
     // Folder sizes are sums of file sizes, so they need those indexed.
     config.index_size |= config.index_folder_sizes;
 
-    {
-        let mut st = daemon.status();
-        st.status = DaemonStatus::LoadingIndex;
-        st.status_message = "Checking for cached index".to_string();
-    }
+    let daemon = Daemon::new(
+        Index::new(),
+        DaemonStatus::LoadingIndex,
+        "Checking for cached index",
+    );
+    let daemon = Arc::new(daemon.with_roots(&discover_roots(&config)));
 
     let socket = socket_path.unwrap_or_else(|| state_dir.join("toged.sock"));
 
@@ -1807,20 +1807,22 @@ struct WatchScope {
     own_dirs: Vec<PathBuf>,
 }
 
+/// `dirs` as given, and as resolved where that differs.
+fn with_resolved(dirs: &[&Path]) -> Vec<PathBuf> {
+    let mut all = Vec::new();
+    for dir in dirs {
+        all.push(dir.to_path_buf());
+        if let Ok(resolved) = fs::canonicalize(dir)
+            && resolved != *dir
+        {
+            all.push(resolved);
+        }
+    }
+    all
+}
+
 impl WatchScope {
     fn new(roots: &[PathBuf], excludes: Excludes, state_dir: &Path, config_dir: &Path) -> Self {
-        let with_resolved = |dirs: &[&Path]| {
-            let mut all = Vec::new();
-            for dir in dirs {
-                all.push(dir.to_path_buf());
-                if let Ok(resolved) = fs::canonicalize(dir)
-                    && resolved != *dir
-                {
-                    all.push(resolved);
-                }
-            }
-            all
-        };
         let roots: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
         Self {
             roots: with_resolved(&roots),

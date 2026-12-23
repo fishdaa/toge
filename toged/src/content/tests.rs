@@ -21,11 +21,9 @@ impl Files {
             .prefix("toged-content-")
             .tempdir()
             .unwrap();
-        Self {
-            dir,
-            daemon: Daemon::new(Index::new(), DaemonStatus::Ready, ""),
-        }
-        .with(files)
+        let daemon = Daemon::new(Index::new(), DaemonStatus::Ready, "")
+            .with_roots(&[dir.path().to_path_buf()]);
+        Self { dir, daemon }.with(files)
     }
 
     fn with(self, files: &[(&str, &[u8])]) -> Self {
@@ -165,6 +163,92 @@ fn unsearchable_files_are_skipped() {
         files.query("content:needle"),
         ["largest", "late-nul", "latin1", "straddling"]
     );
+}
+
+/// The calling thread's `CapInh`, `CapPrm`, `CapEff` and `CapAmb` masks.
+fn capabilities() -> Vec<(String, u64)> {
+    let status = fs::read_to_string("/proc/thread-self/status").unwrap();
+    let masks: Vec<_> = status
+        .lines()
+        .filter_map(|line| line.split_once(":\t"))
+        .filter(|(name, _)| ["CapInh", "CapPrm", "CapEff", "CapAmb"].contains(name))
+        .map(|(name, mask)| (name.to_string(), u64::from_str_radix(mask, 16).unwrap()))
+        .collect();
+    assert_eq!(masks.len(), 4);
+    masks
+}
+
+#[test]
+fn dropping_capabilities_clears_only_the_calling_thread() {
+    let before = capabilities();
+    let dropped = thread::spawn(|| {
+        drop_capabilities().unwrap();
+        capabilities()
+    });
+    for (name, mask) in dropped.join().unwrap() {
+        assert_eq!(mask, 0, "{name}");
+    }
+    assert_eq!(capabilities(), before);
+}
+
+/// Only telling when run with capabilities, such as under `unshare -r`.
+#[test]
+fn scans_do_not_use_the_daemons_capabilities() {
+    use std::os::unix::fs::PermissionsExt;
+    let files = Files::new(&[("open.txt", b"needle"), ("secret.txt", b"needle")]);
+    let none = fs::Permissions::from_mode(0o000);
+    fs::set_permissions(files.path("secret.txt"), none).unwrap();
+    let before = capabilities();
+    assert_eq!(files.query("content:needle"), ["open.txt"]);
+    assert_eq!(capabilities(), before);
+}
+
+#[test]
+fn folders_replaced_by_links_are_not_followed() {
+    let files = Files::new(&[
+        ("kept/a.txt", b"needle"),
+        ("sub/a.txt", b"needle"),
+        ("sub/deep/b.txt", b"needle"),
+    ]);
+    assert_eq!(files.query("content:needle").len(), 3);
+    let outside = tempfile::tempdir().unwrap();
+    fs::create_dir(outside.path().join("deep")).unwrap();
+    fs::write(outside.path().join("a.txt"), b"needle").unwrap();
+    fs::write(outside.path().join("deep/b.txt"), b"needle").unwrap();
+    fs::remove_dir_all(files.path("sub")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), files.path("sub")).unwrap();
+    // The link does lead to the text.
+    assert_eq!(fs::read(files.path("sub/deep/b.txt")).unwrap(), b"needle");
+    assert!(files.query("content:needle path:sub").is_empty());
+    assert_eq!(files.query("content:needle"), ["kept/a.txt"]);
+}
+
+#[test]
+fn only_files_below_a_root_are_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("real");
+    fs::create_dir(&real).unwrap();
+    fs::write(real.join("a.txt"), b"needle").unwrap();
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let matches = |roots: &[PathBuf], path: PathBuf| {
+        let mut index = Index::new();
+        index.insert(path.to_str().unwrap(), false);
+        let daemon = Daemon::new(index, DaemonStatus::Ready, "").with_roots(roots);
+        match handle_query(&daemon.index, &request("content:needle"), true, None) {
+            Response::Results(results) => results.total_count,
+            other => panic!("unexpected {other:?}"),
+        }
+    };
+    // A root may itself be a link, and events then name its target.
+    assert_eq!(matches(std::slice::from_ref(&link), link.join("a.txt")), 1);
+    assert_eq!(matches(std::slice::from_ref(&link), real.join("a.txt")), 1);
+    assert_eq!(matches(&["/".into()], real.join("a.txt")), 1);
+    assert_eq!(matches(&[], real.join("a.txt")), 0);
+    let other = dir.path().join("rea");
+    assert_eq!(matches(&[other], real.join("a.txt")), 0);
+    let escape = link.join("../real/a.txt");
+    assert_eq!(matches(&[link], escape), 0);
 }
 
 #[test]

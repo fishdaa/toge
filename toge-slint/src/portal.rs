@@ -102,23 +102,38 @@ fn choose_app_on(connection: &Connection, file: &File) -> zbus::Result<Choice> {
     Ok(Choice::Failed)
 }
 
-/// Ask where to save a file, starting in `folder` with the file name `name`.
-/// The desktop confirms replacing an existing file. An error means that nothing
-/// was chosen: there is no file chooser, it was cancelled, or it stayed open
-/// for [`CHOOSER_TIMEOUT`].
-pub fn choose_save_path(name: &str, folder: &Path) -> PortalResult<PathBuf> {
-    let connection = connect()?;
-    let result = choose_save_path_on(&connection, name, folder);
-    // Also ends the thread that listens for responses.
-    let _ = connection.close();
-    result
+/// How asking for a save location ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SaveOutcome {
+    Chosen(PathBuf),
+    /// The file chooser was shown but ended without a usable location, so
+    /// nothing may be written.
+    Cancelled,
+    /// The desktop has no file chooser, or it could not be reached.
+    Unavailable(String),
 }
 
+/// Ask where to save a file, starting in `folder` with the file name `name`.
+/// The desktop confirms replacing an existing file. The dialog is closed, and
+/// counts as cancelled, after [`CHOOSER_TIMEOUT`].
+pub fn choose_save_path(name: &str, folder: &Path) -> SaveOutcome {
+    let connection = match connect() {
+        Ok(connection) => connection,
+        Err(error) => return SaveOutcome::Unavailable(error.to_string()),
+    };
+    let outcome = choose_save_path_on(&connection, name, folder)
+        .unwrap_or_else(|error| SaveOutcome::Unavailable(error.to_string()));
+    // Also ends the thread that listens for responses.
+    let _ = connection.close();
+    outcome
+}
+
+/// An error means that the chooser could not be reached.
 fn choose_save_path_on(
     connection: &Connection,
     name: &str,
     folder: &Path,
-) -> PortalResult<PathBuf> {
+) -> PortalResult<SaveOutcome> {
     // Subscribe first so that a fast answer is not missed.
     let responses = listen_responses(connection)?;
     let token = format!("toge_save_{}", next_token());
@@ -133,17 +148,40 @@ fn choose_save_path_on(
         )?
         .body()
         .deserialize()?;
-    let response = wait_for_response(&responses, handle.as_str(), CHOOSER_TIMEOUT);
-    if matches!(&response, Err(error) if error.kind() == io::ErrorKind::TimedOut) {
-        let _ = connection.call_method(
-            Some(DEST),
-            handle.as_str(),
-            Some(REQUEST_INTERFACE),
-            "Close",
-            &(),
-        );
+    match wait_for_response(&responses, handle.as_str(), CHOOSER_TIMEOUT) {
+        Ok(response) => Ok(save_outcome(response.code, &response.results)),
+        Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+            let _ = connection.call_method(
+                Some(DEST),
+                handle.as_str(),
+                Some(REQUEST_INTERFACE),
+                "Close",
+                &(),
+            );
+            Ok(SaveOutcome::Cancelled)
+        }
+        Err(error) => Err(error.into()),
     }
-    chosen_path(&response?).ok_or_else(|| "the desktop did not return a local file".into())
+}
+
+/// What the file chooser's response means. Every answer proves that there is a
+/// chooser, so none of them is `Unavailable`.
+fn save_outcome(code: u32, results: &Options) -> SaveOutcome {
+    match code {
+        0 => chosen_path(results).map_or_else(
+            || {
+                eprintln!("The file chooser did not return a local file");
+                SaveOutcome::Cancelled
+            },
+            SaveOutcome::Chosen,
+        ),
+        1 => SaveOutcome::Cancelled,
+        // Some desktops answer 2 when the dialog's window is closed.
+        _ => {
+            eprintln!("The file chooser closed without an answer (code {code})");
+            SaveOutcome::Cancelled
+        }
+    }
 }
 
 fn save_options<'a>(name: &'a str, folder: &Path, token: &'a str) -> HashMap<&'a str, Value<'a>> {
@@ -193,6 +231,23 @@ mod tests {
             assert_eq!(chosen_path(&results(uris)), None, "{uris:?}");
         }
         assert_eq!(chosen_path(&Options::new()), None);
+    }
+
+    #[test]
+    fn only_a_chosen_local_file_is_saved_to() {
+        let chosen = results(&["file:///srv/a.csv"]);
+        assert_eq!(
+            save_outcome(0, &chosen),
+            SaveOutcome::Chosen("/srv/a.csv".into())
+        );
+        for code in [1, 2] {
+            assert_eq!(save_outcome(code, &chosen), SaveOutcome::Cancelled);
+            assert_eq!(save_outcome(code, &Options::new()), SaveOutcome::Cancelled);
+        }
+        assert_eq!(
+            save_outcome(0, &results(&["https://example.com/a.csv"])),
+            SaveOutcome::Cancelled
+        );
     }
 
     #[test]

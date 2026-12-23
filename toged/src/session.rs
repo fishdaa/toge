@@ -108,7 +108,12 @@ impl Session {
         }
         let query = parse_query(&open.raw, index_size)?;
         let mut session = Self::unbuilt(query, open.sort, client);
-        session.build(&daemon.index, index_size);
+        if session.query.filters_content() {
+            let built = session.build_contents(&daemon.index, index_size, &mut |_, _| Ok(()));
+            drop(built.map_err(|error| error.to_string())?);
+        } else {
+            session.build(&daemon.index, index_size);
+        }
         Ok(session)
     }
 
@@ -303,10 +308,15 @@ impl Session {
             if let Ok(state) = self.build_contents(index_lock, index_size, &mut |_, _| Ok(())) {
                 return state;
             }
-            // Only a client that hung up stops a scan, so nobody will see this.
+            // Either the client hung up, or files could not be read safely. The
+            // old IDs may be invalid, so show nothing until a later sync succeeds.
             let state = index_lock.read();
             self.ids.clear();
+            self.total_size = 0;
             self.epoch = state.index.epoch();
+            self.revision = u64::MAX;
+            self.generation += 1;
+            self.built_at = Instant::now();
             return state;
         }
         let started = Instant::now();

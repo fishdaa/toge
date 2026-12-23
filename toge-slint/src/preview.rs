@@ -674,7 +674,7 @@ type PdfPage = Pixels;
 #[derive(Default)]
 struct PdfCache {
     path: PathBuf,
-    stamp: Option<(u64, std::time::SystemTime)>,
+    stamp: Option<cache::Stamp>,
     width: u32,
     pages: u32,
     images: BTreeMap<u32, PdfPage>,
@@ -1341,10 +1341,7 @@ fn stream_pdf_preview(
     if !metadata.is_file() || metadata.len() > MAX_PDF_BYTES {
         return Err("PDF too large to preview");
     }
-    let stamp = metadata
-        .modified()
-        .ok()
-        .map(|mtime| (metadata.len(), mtime));
+    let stamp = cache::Stamp::new(&metadata);
     let changed = cache.path != path || cache.stamp != stamp || stamp.is_none();
     if changed || cache.width != request.width {
         if changed {
@@ -2060,6 +2057,24 @@ fn load_text(path: &Path) -> Result<String, &'static str> {
     Ok(text)
 }
 
+/// Give this test thread its own offscreen window of this size.
+#[cfg(test)]
+pub fn headless_window(width: u32, height: u32) {
+    use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+    use slint::platform::{Platform, PlatformError, WindowAdapter};
+    use std::rc::Rc;
+    thread_local! { static WINDOW: Rc<MinimalSoftwareWindow> = MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer); }
+    struct TestPlatform;
+    impl Platform for TestPlatform {
+        fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
+            Ok(WINDOW.with(Rc::clone))
+        }
+    }
+    // Tests share one process-wide platform; each test thread gets its own window.
+    let _ = slint::platform::set_platform(Box::new(TestPlatform));
+    WINDOW.with(|window| window.set_size(slint::PhysicalSize::new(width, height)));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2473,22 +2488,6 @@ with zipfile.ZipFile(sys.argv[1], 'w') as archive: archive.writestr('word/docume
         );
     }
 
-    fn headless_window(width: u32, height: u32) {
-        use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
-        use slint::platform::{Platform, PlatformError, WindowAdapter};
-        use std::rc::Rc;
-        thread_local! { static WINDOW: Rc<MinimalSoftwareWindow> = MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer); }
-        struct TestPlatform;
-        impl Platform for TestPlatform {
-            fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
-                Ok(WINDOW.with(Rc::clone))
-            }
-        }
-        // Tests share one process-wide platform; each test thread gets its own window.
-        let _ = slint::platform::set_platform(Box::new(TestPlatform));
-        WINDOW.with(|window| window.set_size(slint::PhysicalSize::new(width, height)));
-    }
-
     fn preview_row(name: &str, folder: &str) -> slint::ModelRc<slint::StandardListViewItem> {
         let item = |text: &str| {
             let mut item = slint::StandardListViewItem::default();
@@ -2611,8 +2610,9 @@ with zipfile.ZipFile(sys.argv[1], 'w') as archive: archive.writestr('word/docume
         );
     }
 
-    #[test]
-    fn content_match_is_scrolled_into_view_between_wrapped_lines() {
+    /// Show `lines`, search for the text of the line numbered `matching`, and
+    /// check that it ends up in view.
+    fn assert_match_is_scrolled_into_view(lines: &[String], matching: i32) {
         headless_window(900, 580);
         let ui = crate::AppWindow::new().unwrap();
         connect(&ui);
@@ -2622,14 +2622,7 @@ with zipfile.ZipFile(sys.argv[1], 'w') as archive: archive.writestr('word/docume
         ui.set_selected(0);
         ui.show().unwrap();
         let _ = ui.window().take_snapshot().unwrap();
-        // Paragraphs of very different heights around the match.
-        let contents = (1..=300)
-            .map(|line| match line {
-                200 => "the needle".to_string(),
-                _ => "some words ".repeat(line * 7 % 40),
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
+        let contents = lines.join("\n");
         let text = text::prepare(
             &contents,
             Path::new("notes.txt"),
@@ -2645,11 +2638,13 @@ with zipfile.ZipFile(sys.argv[1], 'w') as archive: archive.writestr('word/docume
             // The match's tint is the only yellow area of the preview pane.
             shot.as_slice()
                 .chunks(900)
-                .skip(120)
                 .map(|row| &row[620..880])
-                .any(|row| row.iter().filter(|p| p.r > p.b.saturating_add(25)).count() > 100)
+                .enumerate()
+                .skip(120)
+                .find(|(_, row)| row.iter().filter(|p| p.r > p.b.saturating_add(25)).count() > 100)
+                .map(|(y, _)| y)
         };
-        assert!(!tinted(&ui));
+        assert_eq!(tinted(&ui), None);
         // Editing the query is enough; the file stays selected.
         ui.set_query_text("content:needle".into());
         for _ in 0..30 {
@@ -2657,15 +2652,49 @@ with zipfile.ZipFile(sys.argv[1], 'w') as archive: archive.writestr('word/docume
             let _ = ui.window().take_snapshot().unwrap();
             std::thread::sleep(Duration::from_millis(15));
         }
-        assert_eq!(ui.get_preview_match_line(), 200);
+        assert_eq!(ui.get_preview_match_line(), matching);
+        // A third of the way down the pane, unless the text ends before that.
+        let wanted = if lines.len() - usize::try_from(matching).unwrap() < 50 {
+            147..541
+        } else {
+            270..290
+        };
         assert!(
-            tinted(&ui),
-            "scrolled to {}",
+            tinted(&ui).is_some_and(|y| wanted.contains(&y)),
+            "line {matching} is misplaced after scrolling to {}",
             ui.get_preview_text_scroll_y()
         );
         ui.set_query_text("notes".into());
         slint::platform::update_timers_and_animations();
         assert_eq!(ui.get_preview_match_line(), 0);
+    }
+
+    #[test]
+    fn content_match_is_scrolled_into_view_between_wrapped_lines() {
+        // Paragraphs of very different heights around the match.
+        let lines: Vec<_> = (1..=300)
+            .map(|line| match line {
+                200 => "the needle".to_string(),
+                _ => "some words ".repeat(line * 7 % 40),
+            })
+            .collect();
+        assert_match_is_scrolled_into_view(&lines, 200);
+    }
+
+    #[test]
+    fn content_match_is_scrolled_into_view_after_clustered_long_lines() {
+        // The average row height says little about where the match is: short
+        // lines, then paragraphs about as tall as the pane right before it.
+        for (matching, total) in [(200, 300), (200, 200), (8, 300)] {
+            let lines: Vec<_> = (1..=total)
+                .map(|line| match matching - line {
+                    0 => "the needle".to_string(),
+                    1..=6 => "some words ".repeat(90),
+                    _ => "short".to_string(),
+                })
+                .collect();
+            assert_match_is_scrolled_into_view(&lines, matching);
+        }
     }
 
     #[test]
