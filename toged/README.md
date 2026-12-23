@@ -95,6 +95,24 @@ not the helper; from an extracted archive, use
 
 For the overall architecture, see the repository root [README.md](../README.md).
 
+## Content search
+
+A `content:` query is answered from the index first: every other filter (`ext:`,
+`path:`, `size:`, `dm:`, name terms and so on) selects candidates, and only those files
+are read, by up to eight threads. Narrow large searches this way, for example
+`ext:rs path:src content:"todo"`; `content:` alone reads every indexed file.
+
+Skipped are folders, symbolic links (the index does not hold them, and following one
+could leave the indexed folders), other special files, files larger than 10 MiB, files
+with a NUL byte in their first 8 KiB, which are taken to be binary, and files `toged`
+may not read. Reading does not change access times of files the user owns.
+
+The index is not locked while files are read, so other queries and live updates go on.
+Sessions send previews as matches are found, while plain and streaming queries answer
+when all files have been read. Closing the connection stops the scan. An open session
+reads the files again after index changes, but at most every ten seconds and with
+pauses of 20 times the last scan's duration; removed files leave its results at once.
+
 ## Streaming results
 
 The daemon accepts `Request::StreamQuery` on one connection and emits bounded
@@ -114,7 +132,8 @@ toge --stream --get-result-count ext:rs
 `--stream` uses index order unless a sort is requested (`--sort`, `-s`, `/o…`,
 or an inline `sort:` modifier), in which case it streams sorted results.
 Index-order streams never buffer or sort matches (except for `dupe:` and
-`sizedupe:`, which compare all of them), but selective queries (`ext:`
+`sizedupe:`, which compare all of them, and `content:`, which reads all candidate
+files first), but selective queries (`ext:`
 filters or substrings of three or more characters) first collect candidate IDs
 from the posting lists. Sorted streams collect all matching IDs before emitting
 results.

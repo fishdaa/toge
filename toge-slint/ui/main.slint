@@ -31,6 +31,12 @@ export struct PreviewLine {
     text: string,
     tokens: [PreviewToken],
 }
+// One child of a previewed folder or archive.
+export struct PreviewEntry {
+    name: string,
+    detail: string,
+    folder: bool,
+}
 
 export struct ShortcutEntry {
     id: string,
@@ -60,6 +66,16 @@ export struct ContextMenuHints {
     rename: string,
     delete: string,
     delete-permanently: string,
+    properties: string,
+}
+
+// One line of the batch rename preview.
+export struct BatchRenameEntry {
+    before: string,
+    after: string,
+    changed: bool,
+    // Why this item cannot be renamed; empty when it can.
+    problem: string,
 }
 
 // A matched part of a cell, and the cell's text up to the end of that part.
@@ -154,6 +170,7 @@ component ToolbarButton {
         clicked => { root.clicked(); }
     }
 }
+
 
 component BookmarkRow {
     in property <BookmarkEntry> bookmark;
@@ -453,6 +470,262 @@ component ContextMenuItem {
         width: 100%; height: 100%;
         mouse-cursor: pointer;
         clicked => { root.activated(); }
+    }
+}
+
+// A dialog centered over the dimmed window. Keys it does not use stay inside.
+component ModalDialog {
+    in property <string> title;
+    in property <length> widest: 560px;
+    // Height the content would like; the dialog never outgrows the window.
+    in property <length> content-height;
+    callback key(string, bool) -> bool;
+    callback closed();
+    width: 100%; height: 100%;
+    forward-focus: scope;
+    Rectangle {
+        background: #00000060;
+        // Swallow clicks so the table cannot change underneath the dialog.
+        TouchArea { width: 100%; height: 100%; }
+        scope := FocusScope {
+            width: 100%; height: 100%;
+            capture-key-pressed(event) => {
+                // Tab must not reach the controls behind the dialog.
+                if ((event.text == Key.Tab || event.text == Key.Backtab) && root.key(event.text, event.modifiers.shift)) { return accept; }
+                return reject;
+            }
+            key-pressed(event) => {
+                if (event.text == Key.Escape) { root.closed(); } else { root.key(event.text, event.modifiers.shift); }
+                return accept;
+            }
+            Rectangle {
+                width: min(root.widest, parent.width - 32px);
+                height: min(root.content-height, parent.height - 32px);
+                background: Palette.background;
+                border-width: 1px; border-color: Palette.border;
+                border-radius: 6px;
+                drop-shadow-blur: 16px; drop-shadow-color: #50000000;
+                accessible-role: groupbox;
+                accessible-label: root.title;
+                @children
+            }
+        }
+    }
+}
+
+component PropertiesDialog inherits ModalDialog {
+    in property <string> name;
+    in property <[DiagnosticRow]> rows;
+    in property <bool> can-hash;
+    in property <string> hash;
+    in property <string> hash-status;
+    in property <bool> hashing;
+    private property <bool> copied: false;
+    callback hash-started();
+    callback hash-stopped();
+    changed hash => { root.copied = false; }
+    title: "Properties";
+    content-height: heading.preferred-height + row-list.preferred-height + footer.preferred-height + 72px;
+    function hash-pressed() {
+        if (root.hashing) {
+            root.hash-stopped();
+        } else if (root.hash == "") {
+            root.hash-started();
+        } else {
+            hash-text.select-all();
+            hash-text.copy();
+            hash-text.clear-selection();
+            root.copied = true;
+        }
+    }
+    key(text, shift) => {
+        if (text == Key.Return) { root.closed(); return true; }
+        if (text == Key.Tab || text == Key.Backtab) {
+            if (hash-button.has-focus || !root.can-hash) { close-button.focus(); } else { hash-button.focus(); }
+            return true;
+        }
+        return false;
+    }
+    VerticalLayout {
+        padding: 20px; spacing: 16px;
+        heading := Text {
+            text: "Properties of “" + root.name + "”";
+            font-size: 16px; font-weight: 700;
+            overflow: elide; color: Palette.foreground;
+        }
+        ScrollView {
+            vertical-stretch: 1;
+            min-height: 60px;
+            viewport-width: self.visible-width;
+            viewport-height: row-list.preferred-height;
+            row-list := VerticalLayout {
+                spacing: 7px; padding-right: 14px;
+                for row in root.rows: DiagnosticLine { entry: row; }
+            }
+        }
+        footer := VerticalLayout {
+            spacing: 12px;
+            if root.can-hash: Rectangle { height: 1px; background: Palette.foreground; opacity: 0.12; }
+            HorizontalLayout {
+                visible: root.can-hash;
+                height: root.can-hash ? 34px : 0px;
+                spacing: 8px;
+                Text {
+                    text: "SHA-256"; width: 62px;
+                    vertical-alignment: center;
+                    color: Palette.foreground; opacity: 0.65;
+                }
+                Rectangle {
+                    horizontal-stretch: 1;
+                    hash-text := TextInput {
+                        width: 100%; height: 100%;
+                        visible: root.hash != "";
+                        text: root.hash;
+                        read-only: true; single-line: false; wrap: char-wrap;
+                        font-family: "DejaVu Sans Mono"; font-size: 11px;
+                        vertical-alignment: center;
+                        accessible-label: "SHA-256";
+                        color: Palette.foreground;
+                        selection-background-color: Palette.selection-background;
+                        selection-foreground-color: Palette.selection-foreground;
+                    }
+                    Text {
+                        width: 100%; height: 100%;
+                        visible: root.hash == "";
+                        text: root.hash-status != "" ? root.hash-status : "Not computed";
+                        wrap: word-wrap; overflow: elide; font-size: 12px;
+                        vertical-alignment: center;
+                        color: Palette.foreground; opacity: 0.75;
+                    }
+                }
+                hash-button := Button {
+                    text: root.hashing ? "Cancel" : root.hash == "" ? "Compute SHA-256"
+                        : root.copied ? "Copied" : "Copy SHA-256";
+                    width: 148px;
+                    enabled: root.can-hash;
+                    clicked => { root.hash-pressed(); }
+                }
+            }
+            HorizontalLayout {
+                height: 32px;
+                alignment: end;
+                close-button := Button { text: "Close"; clicked => { root.closed(); } }
+            }
+        }
+    }
+}
+
+component BatchRenameDialog inherits ModalDialog {
+    in-out property <string> find <=> find-field.text;
+    in-out property <string> replacement <=> replace-field.text;
+    in property <[BatchRenameEntry]> entries;
+    in property <string> summary;
+    in property <string> error;
+    in property <bool> ready;
+    in property <bool> working;
+    callback edited();
+    callback commit();
+    forward-focus: find-field;
+    title: "Batch rename";
+    widest: 680px;
+    content-height: 470px;
+    key(text, shift) => {
+        if (text == Key.Tab || text == Key.Backtab) {
+            if (find-field.has-focus) { replace-field.focus(); } else { find-field.focus(); }
+            return true;
+        }
+        return false;
+    }
+    VerticalLayout {
+        padding: 20px; spacing: 12px;
+        Text {
+            text: "Batch rename " + root.entries.length + " items";
+            font-size: 16px; font-weight: 700; color: Palette.foreground;
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            Text { text: "Find"; vertical-alignment: center; color: Palette.foreground; }
+            find-field := LineEdit {
+                horizontal-stretch: 1;
+                accessible-label: "Find";
+                enabled: !root.working;
+                edited => { root.edited(); }
+                accepted => { root.commit(); }
+            }
+            Text { text: "Replace"; vertical-alignment: center; color: Palette.foreground; }
+            replace-field := LineEdit {
+                horizontal-stretch: 1;
+                accessible-label: "Replace";
+                enabled: !root.working;
+                edited => { root.edited(); }
+                accepted => { root.commit(); }
+            }
+        }
+        Rectangle {
+            vertical-stretch: 1;
+            min-height: 60px;
+            background: Palette.alternate-background;
+            border-radius: 4px;
+            clip: true;
+            ListView {
+                width: parent.width; height: parent.height;
+                for entry in root.entries: Rectangle {
+                    height: entry.problem == "" ? 26px : 42px;
+                    HorizontalLayout {
+                        x: 10px; y: 0px;
+                        width: parent.width - 24px; height: 26px;
+                        spacing: 8px;
+                        Text {
+                            text: entry.before;
+                            width: (parent.width - 32px) / 2;
+                            overflow: elide; vertical-alignment: center; font-size: 12px;
+                            color: Palette.foreground; opacity: entry.changed ? 0.75 : 0.5;
+                        }
+                        Text {
+                            text: "→"; width: 16px;
+                            horizontal-alignment: center; vertical-alignment: center;
+                            color: Palette.foreground; opacity: entry.changed ? 0.75 : 0.3;
+                        }
+                        Text {
+                            text: entry.after == "" ? "(empty)" : entry.after;
+                            width: (parent.width - 32px) / 2;
+                            overflow: elide; vertical-alignment: center; font-size: 12px;
+                            font-weight: entry.changed ? 600 : 400;
+                            color: entry.problem != "" ? (Theme.is-dark ? #ff8a80 : #b93535) : Palette.foreground;
+                            opacity: entry.changed ? 1 : 0.5;
+                        }
+                    }
+                    if entry.problem != "": Text {
+                        x: 10px; y: 23px;
+                        width: parent.width - 24px; height: 16px;
+                        horizontal-alignment: right;
+                        text: entry.problem;
+                        overflow: elide; font-size: 11px;
+                        color: Theme.is-dark ? #ff8a80 : #b93535;
+                    }
+                }
+            }
+        }
+        if root.error != "": Text {
+            text: root.error;
+            wrap: word-wrap; font-size: 12px;
+            color: Theme.is-dark ? #ff8a80 : #b93535;
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            Text {
+                text: root.working ? "Renaming…" : root.summary;
+                horizontal-stretch: 1;
+                overflow: elide; font-size: 12px; vertical-alignment: center;
+                color: Palette.foreground; opacity: 0.75;
+            }
+            Button { text: "Cancel"; enabled: !root.working; clicked => { root.closed(); } }
+            Button {
+                text: "Rename"; primary: true;
+                enabled: root.ready && !root.working;
+                clicked => { root.commit(); }
+            }
+        }
     }
 }
 
@@ -1095,6 +1368,11 @@ export component AppWindow inherits Window {
     in property <image> preview-image;
     in property <bool> preview-ready: false;
     in property <bool> preview-text-ready: false;
+    // Folder or archive contents, summarized by preview-details.
+    in property <bool> preview-listing-ready: false;
+    in property <[PreviewEntry]> preview-entries;
+    // Image and video facts, such as "1920 × 1080 · PNG · 2.4 MB".
+    in property <string> preview-details;
     in property <bool> preview-video-active: false;
     in property <int> preview-video-frame: 0;
     in property <[PreviewLine]> preview-text;
@@ -1102,6 +1380,10 @@ export component AppWindow inherits Window {
     in property <string> preview-text-label;
     in property <string> preview-font-family: "DejaVu Sans Mono";
     in property <string> preview-copy-text;
+    // First line of the text that the query's content: filter matches; 0 for none.
+    in property <int> preview-match-line: 0;
+    callback preview-query-changed();
+    changed query-text => { root.preview-query-changed(); }
     out property <float> preview-text-scroll-y: text-scroll.viewport-y / 1px;
     out property <float> preview-text-content-width: text-scroll.viewport-width / 1px;
     out property <float> preview-character-width: glyph.preferred-width / 10px;
@@ -1124,6 +1406,28 @@ export component AppWindow inherits Window {
     in property <image> preview-pdf-next-image;
     in property <bool> preview-pdf-previous-ready: false;
     in property <bool> preview-pdf-next-ready: false;
+    public function jump-to-preview-match() {
+        if (root.preview-match-line <= 0) {
+            return;
+        }
+        match-scroll.running = true;
+        match-scroll.restart();
+    }
+    match-scroll := Timer {
+        interval: 16ms;
+        running: false;
+        triggered => {
+            if (root.preview-match-line <= 0 || text-scroll.visible-height <= 0px) {
+                self.stop();
+                return;
+            }
+            let ratio = (root.preview-match-line - 1) / max(1, root.preview-text.length);
+            let target = text-scroll.viewport-height * ratio - text-scroll.visible-height / 3;
+            let max-scroll = max(0px, text-scroll.viewport-height - text-scroll.visible-height);
+            text-scroll.viewport-y = -clamp(target, 0px, max-scroll);
+            self.stop();
+        }
+    }
     in-out property <bool> preview-visible: true;
     in-out property <bool> help-open: false;
     // Which parts of a cell matched the query; the last argument picks the Path column.
@@ -1167,6 +1471,8 @@ export component AppWindow inherits Window {
     private property <string> selected-preview-path: root.selected-details-visible
         ? root.rows[root.selected][1].text + "/" + root.rows[root.selected][0].text : "";
     changed selected-preview-path => {
+        match-scroll.stop();
+        entry-list.viewport-y = 0px;
         pdf-scroll.viewport-y = 0px;
         pdf-scroll.viewport-x = 0px;
         text-scroll.viewport-y = 0px;
@@ -1191,6 +1497,74 @@ export component AppWindow inherits Window {
     in-out property <string> delete-name;
     in-out property <int> delete-count;
     callback delete-confirmed();
+    // The Properties dialog is open while a path is set.
+    in-out property <string> properties-path;
+    in property <string> properties-name;
+    in property <[DiagnosticRow]> properties-rows;
+    in property <bool> properties-can-hash: false;
+    in-out property <string> properties-hash;
+    // Progress, or why hashing failed.
+    in property <string> properties-hash-status;
+    in property <bool> properties-hashing: false;
+    callback properties-hash-started();
+    callback properties-hash-stopped();
+    public function open-properties(path: string) {
+        if (root.modal-open) { return; }
+        root.close-overlays();
+        root.properties-hash = "";
+        root.properties-path = path;
+        properties-focus.start();
+    }
+    public function close-properties() {
+        root.properties-hash-stopped();
+        root.properties-path = "";
+        table.focus();
+    }
+    properties-focus := Timer {
+        interval: 1ms;
+        running: false;
+        triggered => { self.stop(); if (root.properties-path != "") { properties-dialog.focus(); } }
+    }
+    in-out property <bool> batch-open: false;
+    in property <[string]> batch-paths;
+    in-out property <string> batch-find <=> batch-dialog.find;
+    in-out property <string> batch-replace <=> batch-dialog.replacement;
+    in property <[BatchRenameEntry]> batch-entries;
+    in property <string> batch-summary;
+    in-out property <string> batch-error;
+    in-out property <bool> batch-ready: false;
+    in-out property <bool> batch-working: false;
+    // The Find or Replace text changed.
+    callback batch-edited();
+    callback batch-commit();
+    public function open-batch-rename() {
+        if (root.modal-open) { return; }
+        root.close-overlays();
+        root.batch-find = "";
+        root.batch-replace = "";
+        root.batch-error = "";
+        root.batch-open = true;
+        root.batch-edited();
+        batch-focus.start();
+    }
+    public function close-batch-rename() {
+        if (root.batch-working) { return; }
+        root.batch-open = false;
+        table.focus();
+    }
+    batch-focus := Timer {
+        interval: 1ms;
+        running: false;
+        triggered => { self.stop(); if (root.batch-open) { batch-dialog.focus(); } }
+    }
+    out property <bool> modal-open: root.delete-path != "" || root.properties-path != "" || root.batch-open;
+    function close-overlays() {
+        root.cancel-rename(false);
+        root.context-menu-open = false;
+        root.help-open = false;
+        root.bookmarks-open = false;
+        root.export-open = false;
+    }
     callback column-widths-changed(float, float, float);
     callback rename-commit(string);
     callback query-edited(string);
@@ -1426,7 +1800,7 @@ export component AppWindow inherits Window {
         // window, including the search field, without moving keyboard focus.
         // Window actions are captured too: a text field would type the P of Alt+P.
         capture-key-pressed(event) => {
-            if (root.rename-row >= 0 || root.delete-path != "") { return reject; }
+            if (root.rename-row >= 0 || root.modal-open) { return reject; }
             if (root.completion-key(event)) { return accept; }
             let action = root.shortcut-action(event.text, event.modifiers.control, event.modifiers.alt, event.modifiers.shift, event.modifiers.meta);
             if (search.has-focus && !root.help-open && (action == "history-previous" || action == "history-next")) {
@@ -1442,11 +1816,16 @@ export component AppWindow inherits Window {
                 if (root.selected > 0) { root.move-to(root.selected - 1, event.modifiers.shift); }
                 return accept;
             }
+            // Also from the search field, where Enter would submit the search.
+            if (action == "properties" && root.selected >= 0 && !root.preview-text-has-focus) {
+                root.action("properties");
+                return accept;
+            }
             if (root.window-action(action)) { return accept; }
             return reject;
         }
         key-pressed(event) => {
-            if (root.delete-path != "") { return reject; }
+            if (root.modal-open) { return reject; }
             if (event.text == Key.Escape) {
                 if (root.help-open) {
                     root.help-open = false;
@@ -1546,7 +1925,7 @@ export component AppWindow inherits Window {
                     }
                     ComboBox {
                         width: 136px;
-                        model: ["Everything", "Files", "Folders", "Audio", "Documents", "Pictures", "Video", "Archives", "Custom"];
+                        model: ["Everything", "Files", "Folders", "Audio", "Documents", "Pictures", "Video", "Archives", "Code", "Custom"];
                         current-index <=> root.filter-preset;
                         accessible-label: "File type filter";
                         enabled: !root.rename-working;
@@ -1751,8 +2130,12 @@ export component AppWindow inherits Window {
                         if (event.kind == PointerEventKind.move) { root.hovered-row = index; }
                         if (event.kind == PointerEventKind.down) { root.cancel-rename(false); }
                         if (event.kind == PointerEventKind.down && event.button == PointerEventButton.right) {
-                            if (!root.has-range || index < root.range-start || index > root.range-end) { root.selection-anchor = -1; }
-                            root.selected = index;
+                            // The range ends at the current row, so moving that row
+                            // to the pointer would shrink the range.
+                            if (!root.has-range || index < root.range-start || index > root.range-end) {
+                                root.selection-anchor = -1;
+                                root.selected = index;
+                            }
                             table.focus();
                             root.context-menu-x = position.x;
                             root.context-menu-y = position.y;
@@ -1976,6 +2359,10 @@ export component AppWindow inherits Window {
                         ContextMenuItem { label: "Cut"; shortcut: root.context-menu-hints.cut; activated => { root.context-menu-open = false; root.action("cut"); } }
                         ContextMenuItem { label: "Copy"; shortcut: root.context-menu-hints.copy; activated => { root.context-menu-open = false; root.action("copy"); } }
                         ContextMenuItem { label: "Rename"; shortcut: root.context-menu-hints.rename; activated => { root.context-menu-open = false; root.action("rename"); } }
+                        if root.has-range: ContextMenuItem {
+                            label: "Batch rename…";
+                            activated => { root.context-menu-open = false; root.action("batch-rename"); }
+                        }
                         ContextMenuItem { label: "Delete"; shortcut: root.context-menu-hints.delete; activated => { root.context-menu-open = false; root.action("delete"); } }
                         ContextMenuItem { label: "Delete permanently…"; shortcut: root.context-menu-hints.delete-permanently; activated => { root.context-menu-open = false; root.action("delete-permanently"); } }
                         Rectangle {
@@ -1986,6 +2373,16 @@ export component AppWindow inherits Window {
                         ContextMenuItem {
                             label: "Exclude folder from index";
                             activated => { root.context-menu-open = false; root.action("exclude"); }
+                        }
+                        Rectangle {
+                            height: 1px;
+                            background: Palette.foreground;
+                            opacity: 0.12;
+                        }
+                        ContextMenuItem {
+                            label: "Properties";
+                            shortcut: root.context-menu-hints.properties;
+                            activated => { root.context-menu-open = false; root.action("properties"); }
                         }
                       }
                     }
@@ -2031,15 +2428,25 @@ export component AppWindow inherits Window {
                         }
                         if root.preview-pdf-active: Text {
                             text: root.preview-pdf-pages > 0
-                                ? "Page " + root.preview-pdf-page + " of " + root.preview-pdf-pages
+                                ? "Page " + root.preview-pdf-page + " / " + root.preview-pdf-pages
                                 : "PDF preview";
                             font-size: 12px;
+                            overflow: elide;
                             color: Palette.foreground;
                             opacity: 0.65;
                         }
+                        if root.preview-listing-ready: Text {
+                            text: root.preview-details;
+                            font-size: 12px;
+                            color: Palette.foreground;
+                            opacity: 0.75;
+                            wrap: word-wrap;
+                        }
                         if root.preview-text-ready: HorizontalLayout {
                             Text {
-                                text: root.preview-text-label;
+                                text: root.preview-match-line > 0
+                                    ? "Match on line " + root.preview-match-line + " · " + root.preview-text-label
+                                    : root.preview-text-label;
                                 horizontal-stretch: 1;
                                 font-size: 12px;
                                 color: Palette.foreground;
@@ -2090,7 +2497,7 @@ export component AppWindow inherits Window {
                                 viewport-height: max(self.visible-height,
                                     self.page-height * max(1, root.preview-pdf-pages));
                                 scrolled() => {
-                                    root.preview-pdf-scrolled(root.selected-preview-path,
+                                                                root.preview-pdf-scrolled(root.selected-preview-path,
                                         -self.viewport-y / max(1px, self.page-height));
                                 }
                                 Image {
@@ -2181,6 +2588,8 @@ export component AppWindow inherits Window {
                                         Rectangle {
                                             // ListView uses the row layout's minimum width for horizontal scrolling.
                                             min-width: root.preview-wrap ? 0px : 60px + root.preview-text-columns * glyph.preferred-width / 10;
+                                            background: line.number > 0 && line.number == root.preview-match-line
+                                                ? (Theme.is-dark ? #ffc83d38 : #f0a00030) : transparent;
                                             Text {
                                                 x: 4px; width: 40px; height: parent.height;
                                                 text: line.number > 0 ? line.number : "";
@@ -2213,7 +2622,34 @@ export component AppWindow inherits Window {
                                     }
                                 }
                             }
-                            if !root.preview-ready && !root.preview-text-ready && !root.preview-pdf-active: Text {
+                            entry-list := ListView {
+                                width: parent.width; height: parent.height;
+                                visible: root.preview-listing-ready;
+                                for entry in root.preview-entries: Rectangle {
+                                    height: 24px;
+                                    HorizontalLayout {
+                                        padding-left: 10px; padding-right: 14px;
+                                        spacing: 10px;
+                                        Text {
+                                            text: entry.name;
+                                            horizontal-stretch: 1;
+                                            font-size: 12px;
+                                            font-weight: entry.folder ? 600 : 400;
+                                            color: Palette.foreground;
+                                            overflow: elide;
+                                            vertical-alignment: center;
+                                        }
+                                        Text {
+                                            text: entry.detail;
+                                            font-size: 12px;
+                                            color: Palette.foreground; opacity: 0.65;
+                                            horizontal-alignment: right;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+                            }
+                            if !root.preview-ready && !root.preview-text-ready && !root.preview-listing-ready && !root.preview-pdf-active: Text {
                                 x: 16px; y: 16px;
                                 width: parent.width - 32px; height: parent.height - 32px;
                                 text: root.preview-message;
@@ -2222,6 +2658,13 @@ export component AppWindow inherits Window {
                                 vertical-alignment: center;
                                 wrap: word-wrap;
                             }
+                        }
+                        if root.preview-ready && !root.preview-pdf-active && root.preview-details != "": Text {
+                            text: root.preview-details;
+                            font-size: 12px;
+                            color: Palette.foreground;
+                            opacity: 0.75;
+                            overflow: elide;
                         }
                     }
                 }
@@ -2391,7 +2834,7 @@ export component AppWindow inherits Window {
                 }
                 Text {
                     text: (root.rows.length == 1 ? "Saves the result" : "Saves all " + root.rows.length + " results")
-                        + " to your Downloads folder, in the order shown.";
+                        + ", in the order shown. If you choose no location, the file goes to your Downloads folder.";
                     wrap: word-wrap;
                     font-size: 12px; color: Palette.foreground; opacity: 0.75;
                 }
@@ -2531,7 +2974,9 @@ export component AppWindow inherits Window {
                     SyntaxHelpRow { syntax: "folder:"; description: "Match folders only (use file: for files)"; }
                     SyntaxHelpRow { syntax: "path:src"; description: "Match paths containing src"; }
                     SyntaxHelpRow { syntax: "parent:dir"; description: "Direct children of a folder named dir"; }
-                    SyntaxHelpRow { syntax: "dm:today"; description: "Modified date (today, yesterday, thisweek)"; }
+                    SyntaxHelpRow { syntax: "dm:today"; description: "Modified date (today, yesterday, 2026-12)"; }
+                    SyntaxHelpRow { syntax: "dm:thisweek"; description: "Modified period (lastweek, thismonth, lastmonth)"; }
+                    SyntaxHelpRow { syntax: "content:todo"; description: "Text inside files; add ext: or path: to search fewer"; }
                     SyntaxHelpRow { syntax: "size:>10mb"; description: "File size (<1kb, >10mb, 1mb..50mb)"; }
                     SyntaxHelpRow { syntax: "!exclude"; description: "Exclude matching terms"; }
                     SyntaxHelpRow { syntax: "\"exact\""; description: "Match an exact phrase with spaces"; }
@@ -2587,6 +3032,29 @@ export component AppWindow inherits Window {
                     }
                 }
             }
+        }
+        properties-dialog := PropertiesDialog {
+            visible: root.properties-path != "";
+            name: root.properties-name;
+            rows: root.properties-rows;
+            can-hash: root.properties-can-hash;
+            hash: root.properties-hash;
+            hash-status: root.properties-hash-status;
+            hashing: root.properties-hashing;
+            hash-started => { root.properties-hash-started(); }
+            hash-stopped => { root.properties-hash-stopped(); }
+            closed => { root.close-properties(); }
+        }
+        batch-dialog := BatchRenameDialog {
+            visible: root.batch-open;
+            entries: root.batch-entries;
+            summary: root.batch-summary;
+            error: root.batch-error;
+            ready: root.batch-ready;
+            working: root.batch-working;
+            edited => { root.batch-error = ""; root.batch-edited(); }
+            commit => { root.batch-commit(); }
+            closed => { root.close-batch-rename(); }
         }
     }
 }

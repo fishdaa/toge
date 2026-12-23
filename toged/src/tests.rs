@@ -5,7 +5,7 @@ use crate::{
     is_ignored_path, is_own_path, is_within_roots, mark_watcher_enospc, mark_watcher_ready,
     mark_watcher_unavailable, metadata_snapshot, read_request, reconcile_served_index,
     remove_deleted_path, replace_index, resolve_events, status_response, stream_results,
-    term_needles, write_stream_event,
+    write_stream_event,
 };
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use std::{fs, io, thread};
 
 use toge_core::config::Config;
+use toge_core::highlight::Highlighter;
 use toge_core::index::Index;
 use toge_core::ipc::{
     DaemonStatus, OutputFormat, QueryRequest, Request, Response, StreamOrder, StreamQueryRequest,
@@ -152,6 +153,7 @@ fn query_before_ready_returns_not_ready_error() {
         &temp,
         &Config::default_config(),
         &state,
+        None,
     );
 
     assert_eq!(resp, Response::Error("daemon not ready".into()));
@@ -181,6 +183,7 @@ fn modified_sort_refreshes_timestamps_when_metadata_indexing_is_disabled() {
             highlight: false,
         },
         false,
+        None,
     );
 
     let Response::Results(results) = response else {
@@ -232,21 +235,16 @@ fn highlight_path_marks_multiple_terms() {
         date_created: None,
         date_accessed: None,
         attributes: None,
+        content: Vec::new(),
         offset: 0,
         max_results: usize::MAX,
         sort: Sort::NameAsc,
     };
 
     assert_eq!(
-        highlight_path("/tmp/foo_bar.txt", &query),
+        highlight_path("/tmp/foo_bar.txt", &Highlighter::new(&query)),
         "/tmp/*foo*_*bar*.txt"
     );
-}
-
-#[test]
-fn term_needles_ignores_negated_terms() {
-    let needles = term_needles(&TextTerm::Not(Box::new(TextTerm::Substring("foo".into()))));
-    assert!(needles.is_empty());
 }
 
 #[test]
@@ -272,13 +270,14 @@ fn highlight_path_leaves_non_matching_name_unchanged() {
         date_created: None,
         date_accessed: None,
         attributes: None,
+        content: Vec::new(),
         offset: 0,
         max_results: usize::MAX,
         sort: Sort::NameAsc,
     };
 
     assert_eq!(
-        highlight_path("/tmp/foo_bar.txt", &query),
+        highlight_path("/tmp/foo_bar.txt", &Highlighter::new(&query)),
         "/tmp/foo_bar.txt"
     );
 }
@@ -450,6 +449,7 @@ fn unlimited_query_returns_every_match_and_handles_nonzero_offsets() {
                 highlight: false,
             },
             false,
+            None,
         ) else {
             panic!("expected results")
         };
@@ -783,7 +783,7 @@ fn status_polls_and_queries_do_not_wait_for_each_other() {
     let slow_reader = daemon.index.read();
     thread::scope(|scope| {
         let other = scope.spawn(|| {
-            let Response::Results(results) = handle_request(query(), &temp, &config, &daemon)
+            let Response::Results(results) = handle_request(query(), &temp, &config, &daemon, None)
             else {
                 panic!("expected results");
             };
@@ -791,7 +791,8 @@ fn status_polls_and_queries_do_not_wait_for_each_other() {
         });
         assert_eq!(other.join().unwrap(), 100);
     });
-    let Response::Status(status) = handle_request(Request::Status, &temp, &config, &daemon) else {
+    let Response::Status(status) = handle_request(Request::Status, &temp, &config, &daemon, None)
+    else {
         panic!("expected status");
     };
     assert_eq!(status.indexed_count, 100);
@@ -802,7 +803,7 @@ fn status_polls_and_queries_do_not_wait_for_each_other() {
     let mut writer = daemon.index.write();
     writer.index.insert("/r/new.txt", false);
     thread::scope(|scope| {
-        let poll = scope.spawn(|| handle_request(Request::Status, &temp, &config, &daemon));
+        let poll = scope.spawn(|| handle_request(Request::Status, &temp, &config, &daemon, None));
         let Response::Status(status) = poll.join().unwrap() else {
             panic!("expected status");
         };
@@ -998,6 +999,7 @@ fn mid_run_enospc_marks_watcher_unhealthy_while_keeping_queries_ready() {
         &std::env::temp_dir(),
         &Config::default_config(),
         &daemon,
+        None,
     );
     let Response::Results(results) = resp else {
         panic!("expected query results while watcher is ENOSPC-degraded, got {resp:?}");
@@ -1014,7 +1016,7 @@ fn query_paths(index: &IndexLock, raw: &str) -> Result<(Vec<String>, u64), Strin
         format: OutputFormat::Default,
         highlight: false,
     };
-    match handle_query(index, &request, true) {
+    match handle_query(index, &request, true, None) {
         Response::Results(results) => Ok((results.paths(), results.total_size)),
         Response::Error(error) => Err(error),
         other => panic!("unexpected {other:?}"),
@@ -1153,6 +1155,17 @@ fn index_excludes_routes_absolute_folders_to_paths() {
 #[test]
 fn highlight_path_handles_unicode_case_folding_without_panicking() {
     let query = Query::parse("fuzzy:i").unwrap();
-    let highlighted = highlight_path("/tmp/İ.txt", &query);
+    let highlighted = highlight_path("/tmp/İ.txt", &Highlighter::new(&query));
     assert_eq!(highlighted, "/tmp/*İ*.txt");
+}
+
+#[test]
+fn highlight_path_marks_regex_matches_and_path_filters() {
+    let highlight = |raw: &str| {
+        let query = Query::parse(raw).unwrap();
+        highlight_path("/tmp/a12.txt", &Highlighter::new(&query))
+    };
+    assert_eq!(highlight(r"regex:\d+"), "/tmp/a*12*.txt");
+    assert_eq!(highlight("path:tmp"), "/*tmp*/a12.txt");
+    assert_eq!(highlight("tmp"), "/tmp/a12.txt");
 }

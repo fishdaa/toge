@@ -36,6 +36,7 @@ pub enum Command {
     },
     /// Write every result to a file.
     Export {
+        destination: crate::export::Destination,
         format: crate::export::Format,
         size_indexed: bool,
     },

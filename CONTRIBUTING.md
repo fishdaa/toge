@@ -16,12 +16,14 @@ Branch naming conventions:
 - `release/x.y` for beta stabilization
 - `hotfix/<slug>` for urgent patches from the latest stable tag
 
-Recommended local checks:
+Recommended local checks (clippy covers the examples; testing them with
+`--all-targets` repeats the desktop client's suite once per example):
 
 ```bash
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace --all-targets
+cargo test --workspace --lib --bins --tests
+cargo test --workspace --doc
 python3 -m unittest discover -s scripts/tests
 ```
 
@@ -70,7 +72,7 @@ The canonical version lives in the workspace root `Cargo.toml`.
 1. Merge releasable pull requests into `main` with the correct release labels.
 2. Let the `Release PR` workflow open or refresh the automated release PR.
 3. Review and merge the release PR once the version bump and changelog look correct.
-4. Merging the release PR to `main` creates the stable `vX.Y.Z` tag automatically, which triggers artifact packaging and stable publishing.
+4. Merging the release PR to `main` creates the stable `vX.Y.Z` tag automatically, which triggers artifact packaging (binary archives, `.deb`, `.rpm`, and `.AppImage`, each with a SHA-256 checksum) and stable publishing.
 5. Create `release/x.y` from the stable release commit when you want a beta lane.
 6. Push fixes to `release/x.y`; each push publishes a new `vX.Y.Z-beta.N` prerelease.
 7. When the beta line is approved, run the `Promote Stable` workflow for that `release/x.y` branch if you need to publish directly from the beta branch.

@@ -13,8 +13,8 @@ use zbus::blocking::{Connection, MessageIterator, Proxy, connection};
 use zbus::message::Type;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Str};
 
-type PortalResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
-type Options = HashMap<String, OwnedValue>;
+pub type PortalResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+pub type Options = HashMap<String, OwnedValue>;
 /// Shortcut ids with their properties, D-Bus type `a(sa{sv})`.
 type PortalShortcuts = Vec<(String, Options)>;
 /// Shortcut id, label and preferred trigger.
@@ -49,7 +49,7 @@ enum Command {
 }
 
 /// A `Response` signal: request path, response code and results.
-struct Response {
+pub struct Response {
     path: String,
     code: u32,
     results: Options,
@@ -399,7 +399,7 @@ fn listen_closed(connection: &Connection, commands: mpsc::Sender<Command>) -> Po
 
 /// Forwards every `Response` signal to a channel. Subscribing once, before any
 /// request, avoids missing a fast reply and lets the worker wait with a timeout.
-fn listen_responses(connection: &Connection) -> PortalResult<mpsc::Receiver<Response>> {
+pub fn listen_responses(connection: &Connection) -> PortalResult<mpsc::Receiver<Response>> {
     let messages = portal_signals(connection, REQUEST_INTERFACE, "Response")?;
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
@@ -442,7 +442,7 @@ pub fn portal_signals(
 
 /// Waits for the response to the request at `path`, discarding late responses
 /// to requests that were already given up on.
-fn wait_for_response(
+pub fn wait_for_response(
     responses: &mpsc::Receiver<Response>,
     path: &str,
     timeout: Duration,
@@ -455,7 +455,7 @@ fn wait_for_response(
             .map_err(|error| match error {
                 mpsc::RecvTimeoutError::Timeout => io::Error::new(
                     io::ErrorKind::TimedOut,
-                    "the desktop did not answer the shortcut request in time",
+                    "the desktop did not answer the request in time",
                 ),
                 mpsc::RecvTimeoutError::Disconnected => {
                     io::Error::other("the desktop portal connection closed")
@@ -466,7 +466,7 @@ fn wait_for_response(
         }
         if response.code != 0 {
             return Err(io::Error::other(format!(
-                "desktop declined shortcut request (code {})",
+                "the desktop declined the request (code {})",
                 response.code
             )));
         }

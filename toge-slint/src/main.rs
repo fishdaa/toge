@@ -16,6 +16,8 @@ mod model;
 mod portal;
 mod preferences;
 mod preview;
+mod properties;
+mod rename;
 mod search_assist;
 mod search_controls;
 mod settings;

@@ -93,6 +93,7 @@ fn substring_query(text: &str) -> Query {
         date_created: None,
         date_accessed: None,
         attributes: None,
+        content: Vec::new(),
         offset: 0,
         max_results: usize::MAX,
         sort: crate::query::Sort::NameAsc,
@@ -285,6 +286,7 @@ fn test_all_terms_must_match_for_and_query() {
         date_created: None,
         date_accessed: None,
         attributes: None,
+        content: Vec::new(),
         offset: 0,
         max_results: usize::MAX,
         sort: crate::query::Sort::NameAsc,
@@ -840,4 +842,27 @@ fn duplicate_filters_compare_the_matches_of_the_other_filters() {
 #[test]
 fn size_duplicates_are_empty_without_indexed_sizes() {
     assert!(matching(&named(&["a", "b"]), "sizedupe:").is_empty());
+}
+
+#[test]
+fn content_matcher_ignores_case_unless_asked_and_takes_text_literally() {
+    let matches = |raw: &str, contents: &[u8]| {
+        super::ContentMatcher::new(&Query::parse(raw).unwrap()).matches(contents)
+    };
+    assert!(matches("content:hello", b"Say HELLO there"));
+    assert!(!matches("case: content:hello", b"Say HELLO there"));
+    // `case:` applies wherever it stands.
+    assert!(!matches("content:hello case:", b"Say HELLO there"));
+    assert!(matches("content:\"two words\"", b"in Two Words."));
+    assert!(!matches("content:\"two words\"", b"two  words"));
+    assert!(matches("content:a.b*(", b"xa.b*("));
+    assert!(!matches("content:a.b", b"axb"));
+    assert!(matches("content:ÉTÉ", "en été".as_bytes()));
+    assert!(matches("content:one content:two", b"two one"));
+    assert!(!matches("content:one content:two", b"one"));
+    // Bytes that are not UTF-8 do not hide the text around them.
+    assert!(matches("content:caf", b"\xff caf\xe9"));
+    // The longest accepted text still compiles.
+    let long = "ß".repeat(512);
+    assert!(matches(&format!("content:{long}"), long.as_bytes()));
 }

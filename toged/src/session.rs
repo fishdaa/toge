@@ -1,6 +1,7 @@
 //! Result sessions: keep a query's matching IDs in the daemon and serve only
 //! the row ranges a client displays. See `toge_core::ipc::session`.
 
+use crate::content::{ContentMatches, match_contents};
 use crate::{
     Daemon, IndexLock, IndexState, NeedsMetadata, apply_metadata, discover_roots,
     index_created_path, index_excludes, is_ignored_path, is_within_roots, missing_query_dates,
@@ -28,6 +29,10 @@ use toge_core::walker::{Excludes, excluded_under_roots};
 const IDLE_TIMEOUT: Duration = Duration::from_mins(2);
 /// Live refreshes re-run the whole query, so pace them by its cost.
 const SYNC_MIN_INTERVAL: Duration = Duration::from_secs(1);
+/// The same for `content:` queries, which read every candidate file again, and
+/// how many times longer than their last run they pause.
+const CONTENT_SYNC_MIN_INTERVAL: Duration = Duration::from_secs(10);
+const CONTENT_SYNC_PAUSE_FACTOR: u32 = 20;
 /// Queries answered within this time skip provisional previews: the final page
 /// is about to arrive, so a preview would only flash.
 const PREVIEW_DELAY: Duration = Duration::from_millis(15);
@@ -66,6 +71,8 @@ pub(crate) struct Session {
     generation: u64,
     built_at: Instant,
     build_cost: Duration,
+    /// The connection to watch while reading files, for `content:` queries.
+    client: Option<UnixStream>,
 }
 
 fn query_sort(key: SortKey, ascending: bool) -> Sort {
@@ -88,14 +95,30 @@ fn query_sort(key: SortKey, ascending: bool) -> Sort {
 }
 
 impl Session {
-    pub fn open(daemon: &Daemon, open: &SessionOpen, index_size: bool) -> Result<Self, String> {
+    /// `client` is watched while files are read for `content:` filters, which
+    /// stops once it hangs up.
+    pub fn open(
+        daemon: &Daemon,
+        open: &SessionOpen,
+        index_size: bool,
+        client: Option<&UnixStream>,
+    ) -> Result<Self, String> {
         if !daemon.is_ready() {
             return Err("daemon not ready".into());
         }
         let query = parse_query(&open.raw, index_size)?;
-        let mut session = Self {
+        let mut session = Self::unbuilt(query, open.sort, client);
+        session.build(&daemon.index, index_size);
+        Ok(session)
+    }
+
+    fn unbuilt(query: Query, sort: Option<(SortKey, bool)>, client: Option<&UnixStream>) -> Self {
+        let client = client
+            .filter(|_| query.filters_content())
+            .and_then(|client| client.try_clone().ok());
+        Self {
             query,
-            sort: open.sort,
+            sort,
             ids: Vec::new(),
             total_size: 0,
             epoch: 0,
@@ -104,9 +127,8 @@ impl Session {
             generation: 0,
             built_at: Instant::now(),
             build_cost: Duration::ZERO,
-        };
-        session.build(&daemon.index, index_size);
-        Ok(session)
+            client,
+        }
     }
 
     /// Run the query, passing the first matches to `preview` once it has taken
@@ -116,6 +138,7 @@ impl Session {
         daemon: &Daemon,
         open: &SessionOpen,
         index_size: bool,
+        client: Option<&UnixStream>,
         preview_after: Duration,
         mut preview: impl FnMut(&Index, &[u32]) -> io::Result<()>,
     ) -> io::Result<Self> {
@@ -136,6 +159,17 @@ impl Session {
         let mut query = parse_query(&open.raw, index_size).map_err(io::Error::other)?;
         if let Some((key, ascending)) = open.sort {
             query.sort = query_sort(key, ascending);
+        }
+        if query.filters_content() {
+            // Which matches are duplicates is unknown until all are found.
+            let previewable = !query.filters_duplicates();
+            let mut session = Self::unbuilt(query, open.sort, client);
+            drop(
+                session.build_contents(index_lock, index_size, &mut |index, ids| {
+                    preview(index, if previewable { ids } else { &[] }, false)
+                })?,
+            );
+            return Ok(session);
         }
         let matcher = QueryMatcher::new(query.clone());
         let dates = query.date_modified.is_some()
@@ -218,7 +252,8 @@ impl Session {
         if !unchanged(&state.index) {
             // The index changed under the preview; finish like a plain open.
             drop(state);
-            let mut session = Self::open(daemon, open, index_size).map_err(io::Error::other)?;
+            let mut session =
+                Self::open(daemon, open, index_size, client).map_err(io::Error::other)?;
             session.generation = 1;
             return Ok(session);
         }
@@ -238,6 +273,7 @@ impl Session {
             generation: 1,
             built_at: Instant::now(),
             build_cost: started.elapsed(),
+            client: None,
         };
         session.recount(&state.index);
         Ok(session)
@@ -263,6 +299,16 @@ impl Session {
         index_lock: &'a IndexLock,
         index_size: bool,
     ) -> RwLockReadGuard<'a, IndexState> {
+        if self.query.filters_content() {
+            if let Ok(state) = self.build_contents(index_lock, index_size, &mut |_, _| Ok(())) {
+                return state;
+            }
+            // Only a client that hung up stops a scan, so nobody will see this.
+            let state = index_lock.read();
+            self.ids.clear();
+            self.epoch = state.index.epoch();
+            return state;
+        }
         let started = Instant::now();
         let mut query = self.query.clone();
         if let Some((key, ascending)) = self.sort {
@@ -284,6 +330,73 @@ impl Session {
         state
     }
 
+    /// [`Session::build_locked`] for queries that read files, which can fail
+    /// part-way; see [`match_contents`].
+    fn build_contents<'a>(
+        &mut self,
+        index_lock: &'a IndexLock,
+        index_size: bool,
+        progress: &mut dyn FnMut(&Index, &[u32]) -> io::Result<()>,
+    ) -> io::Result<RwLockReadGuard<'a, IndexState>> {
+        let started = Instant::now();
+        let mut query = self.query.clone();
+        if let Some((key, ascending)) = self.sort {
+            query.sort = query_sort(key, ascending);
+        }
+        let size_sorted = sort_params(query.sort).0 == SortKey::Size;
+        let ContentMatches {
+            state,
+            ids,
+            revision,
+            metadata_revision,
+        } = match_contents(
+            index_lock,
+            &query,
+            index_size && size_sorted,
+            true,
+            self.client.as_ref(),
+            SESSION_PREVIEW_ROWS,
+            progress,
+        )?;
+        self.ids = ids;
+        self.recount(&state.index);
+        self.epoch = state.index.epoch();
+        // Changes made during the scan are left for the next refresh.
+        self.revision = revision;
+        self.metadata_revision = metadata_revision;
+        self.generation += 1;
+        self.built_at = Instant::now();
+        self.build_cost = started.elapsed();
+        Ok(state)
+    }
+
+    /// Whether the retained IDs are valid for `index`. Results of a `content:`
+    /// query are too costly to find again after every removal, so their IDs are
+    /// brought up to date instead when possible.
+    fn follow_removals(&mut self, index: &Index) -> bool {
+        if self.epoch == index.epoch() {
+            return true;
+        }
+        if !self.query.filters_content() {
+            return false;
+        }
+        let Some(removals) = index.removals_since(self.epoch) else {
+            return false;
+        };
+        let count = self.ids.iter().max().map_or(0, |&id| id + 1);
+        let remap = Index::renumbering(removals, count);
+        let before = self.ids.len();
+        self.ids = (self.ids.iter())
+            .filter_map(|&id| remap.get(&id).copied().unwrap_or(Some(id)))
+            .collect();
+        self.epoch = index.epoch();
+        if self.ids.len() != before {
+            self.recount(index);
+            self.generation += 1;
+        }
+        true
+    }
+
     /// Whether a size or timestamp change can alter which rows match or
     /// their order.
     fn depends_on_metadata(&self) -> bool {
@@ -291,6 +404,8 @@ impl Session {
         let (key, _) = self.sort.unwrap_or_else(|| sort_params(query.sort));
         query.size.is_some()
             || query.duplicate_sizes
+            // A new modification time means new contents.
+            || query.filters_content()
             || query.date_modified.is_some()
             || query.date_created.is_some()
             || query.date_accessed.is_some()
@@ -316,7 +431,7 @@ impl Session {
         index_size: bool,
     ) -> RwLockReadGuard<'a, IndexState> {
         let state = index_lock.read();
-        if self.epoch == state.index.epoch() {
+        if self.follow_removals(&state.index) {
             return state;
         }
         drop(state);
@@ -326,7 +441,7 @@ impl Session {
     fn resort(&mut self, index_lock: &IndexLock, sort: Option<(SortKey, bool)>, index_size: bool) {
         self.sort = sort;
         let state = index_lock.read();
-        if self.epoch != state.index.epoch() {
+        if !self.follow_removals(&state.index) {
             drop(state);
             self.build(index_lock, index_size);
             return;
@@ -346,7 +461,7 @@ impl Session {
         let state = match needs {
             Some(needs) => {
                 let state = refresh_metadata(index_lock, state, Some(&self.ids), &needs);
-                if self.epoch != state.index.epoch() {
+                if !self.follow_removals(&state.index) {
                     drop(state);
                     self.build(index_lock, index_size);
                     return;
@@ -426,11 +541,17 @@ impl Session {
             SessionRequest::Sync => {
                 let state = index_lock.read();
                 let index = &state.index;
-                let due = self.built_at.elapsed() >= SYNC_MIN_INTERVAL.max(self.build_cost * 4);
+                let valid = self.follow_removals(index);
+                let pause = if self.query.filters_content() {
+                    CONTENT_SYNC_MIN_INTERVAL.max(self.build_cost * CONTENT_SYNC_PAUSE_FACTOR)
+                } else {
+                    SYNC_MIN_INTERVAL.max(self.build_cost * 4)
+                };
+                let due = self.built_at.elapsed() >= pause;
                 let metadata_changed = self.metadata_revision != index.metadata_revision();
                 let stale = self.revision != index.revision()
                     || (metadata_changed && self.depends_on_metadata());
-                if self.epoch != index.epoch() || (stale && due) {
+                if !valid || (stale && due) {
                     drop(state);
                     self.build(index_lock, index_size);
                 } else if metadata_changed && !self.depends_on_metadata() {
@@ -474,7 +595,7 @@ fn reconcile_path(index: &mut Index, path: &str, env: &SessionEnv) {
 /// True when the client has already hung up, e.g. because a newer keystroke
 /// superseded this query. Such queries are skipped instead of queueing behind
 /// the index lock ahead of the query the user is waiting for.
-fn client_gone(stream: &UnixStream) -> bool {
+pub(crate) fn client_gone(stream: &UnixStream) -> bool {
     use std::os::fd::AsRawFd;
     let mut byte = 0u8;
     // SAFETY: a one-byte peek into a valid local buffer on an owned socket.
@@ -537,8 +658,13 @@ fn open_progressively(
     std::thread::scope(|scope| {
         let mut writer = None;
         let mut sent = 0;
-        let opened =
-            Session::open_preview(daemon, open, index_size, preview_after, |index, ids| {
+        let opened = Session::open_preview(
+            daemon,
+            open,
+            index_size,
+            Some(stream),
+            preview_after,
+            |index, ids| {
                 if client_gone(stream) {
                     return Err(io::Error::other("superseded"));
                 }
@@ -587,8 +713,9 @@ fn open_progressively(
                     }
                     _ => Ok(()),
                 }
-            })
-            .map_err(|error| error.to_string());
+            },
+        )
+        .map_err(|error| error.to_string());
         // The index lock is released before waiting for the preview writer.
         // Joining also keeps the completion frame after all previews.
         if let Some((sender, handle)) = writer {
@@ -617,7 +744,7 @@ fn serve(
     let index_size = env.config.index_size;
     let opened = match preview_after {
         Some(delay) => open_progressively(stream, open, index_size, daemon, delay)?,
-        None => Session::open(daemon, open, index_size),
+        None => Session::open(daemon, open, index_size, Some(stream)),
     };
     let mut session = match opened {
         Ok(session) => session,

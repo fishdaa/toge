@@ -178,7 +178,8 @@ jobs:
         run: |
           cargo fmt --all -- --check
           cargo clippy --workspace --all-targets -- -D warnings
-          cargo test --workspace --all-targets
+          cargo test --workspace --lib --bins --tests
+          cargo test --workspace --doc
 
       - name: Create release pull request
         if: steps.plan.outputs.should_release == 'true'
@@ -197,7 +198,8 @@ jobs:
 
             - [x] `cargo fmt --all -- --check`
             - [x] `cargo clippy --workspace --all-targets -- -D warnings`
-            - [x] `cargo test --workspace --all-targets`
+            - [x] `cargo test --workspace --lib --bins --tests`
+            - [x] `cargo test --workspace --doc`
           labels: |
             release:none
           delete-branch: true

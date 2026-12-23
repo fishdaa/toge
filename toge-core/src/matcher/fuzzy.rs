@@ -31,6 +31,21 @@ fn char_bit(c: char) -> u128 {
     1 << (u32::from(c) & 127)
 }
 
+/// Typos allowed in a term of `len` characters.
+pub(crate) fn max_edits(len: usize) -> usize {
+    match len {
+        0..=3 => 0,
+        4..=7 => 1,
+        _ => 2,
+    }
+}
+
+/// Longest stretch of text the characters of a term of `len` may be spread
+/// over, or 0 when they must not be.
+pub(crate) fn max_spread(len: usize) -> usize {
+    if len < 3 { 0 } else { len * 2 + 2 }
+}
+
 impl FuzzyNeedle {
     /// `needle` must already be lowercase when matching ignores case.
     pub(super) fn new(needle: &str) -> Self {
@@ -43,12 +58,8 @@ impl FuzzyNeedle {
         }
         Self {
             ascii_positions,
-            max_edits: match len {
-                0..=3 => 0,
-                4..=7 => 1,
-                _ => 2,
-            },
-            max_spread: if len < 3 { 0 } else { len * 2 + 2 },
+            max_edits: max_edits(len),
+            max_spread: max_spread(len),
             chars,
         }
     }

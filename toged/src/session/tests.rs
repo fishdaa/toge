@@ -28,6 +28,7 @@ fn open(st: &Daemon, raw: &str, sort: Option<(SortKey, bool)>) -> Session {
             sort,
         },
         false,
+        None,
     )
     .unwrap()
 }
@@ -370,7 +371,8 @@ fn opening_before_ready_reports_an_error() {
                 raw: String::new(),
                 sort: None
             },
-            false
+            false,
+            None,
         )
         .is_err()
     );
@@ -412,14 +414,15 @@ fn progressive_open_previews_before_sort_and_keeps_exact_final_results() {
         sort: Some((SortKey::Name, true)),
     };
     let mut previews = Vec::new();
-    let session = Session::open_preview(&st, &request, false, Duration::ZERO, |index, ids| {
-        assert!(ids.len() <= SESSION_PREVIEW_ROWS);
-        if !ids.is_empty() {
-            previews.push(index.entry(ids[0]).path());
-        }
-        Ok(())
-    })
-    .unwrap();
+    let session =
+        Session::open_preview(&st, &request, false, None, Duration::ZERO, |index, ids| {
+            assert!(ids.len() <= SESSION_PREVIEW_ROWS);
+            if !ids.is_empty() {
+                previews.push(index.entry(ids[0]).path());
+            }
+            Ok(())
+        })
+        .unwrap();
     assert_eq!(previews[0], "/r/0599.txt");
     assert_eq!(session.state().total_count, 600);
     assert_eq!(session.state().total_size, (0..600u64).sum());
@@ -429,7 +432,7 @@ fn progressive_open_previews_before_sort_and_keeps_exact_final_results() {
     );
     assert_eq!(session.ids, open(&st, "txt", request.sort).ids);
     let mut calls = 0;
-    let error = Session::open_preview(&st, &request, false, Duration::ZERO, |_, _| {
+    let error = Session::open_preview(&st, &request, false, None, Duration::ZERO, |_, _| {
         calls += 1;
         Err(io::Error::other("cancelled"))
     })
@@ -527,6 +530,7 @@ fn date_sessions_use_indexed_metadata_and_sync_watcher_changes() {
             sort: Some((SortKey::Modified, true)),
         },
         true,
+        None,
         Duration::ZERO,
         |_, _| Ok(()),
     )
@@ -620,14 +624,15 @@ fn open_preview_rematches_when_an_insert_lands_during_preview_handoff() {
             st.index.insert(&b_path, false);
         });
         let mut tx = Some(tx);
-        let session = Session::open_preview(&daemon, &open, false, Duration::ZERO, move |_, _| {
-            if let Some(tx) = tx.take() {
-                tx.send(()).unwrap();
-                std::thread::sleep(Duration::from_millis(30));
-            }
-            Ok(())
-        })
-        .unwrap();
+        let session =
+            Session::open_preview(&daemon, &open, false, None, Duration::ZERO, move |_, _| {
+                if let Some(tx) = tx.take() {
+                    tx.send(()).unwrap();
+                    std::thread::sleep(Duration::from_millis(30));
+                }
+                Ok(())
+            })
+            .unwrap();
         writer.join().unwrap();
         session
     });
@@ -740,7 +745,7 @@ fn previews_wait_for_the_delay_or_for_slow_metadata_reads() {
             raw: "txt".into(),
             sort: Some((sort, true)),
         };
-        let session = Session::open_preview(&st, &request, index_size, delay, |_, ids| {
+        let session = Session::open_preview(&st, &request, index_size, None, delay, |_, ids| {
             checks += 1;
             rows = rows.max(ids.len());
             Ok(())
@@ -770,7 +775,7 @@ fn duplicate_sessions_skip_previews_and_follow_size_changes() {
             sort: None,
         };
         let mut most = 0;
-        let session = Session::open_preview(&st, &open, true, Duration::ZERO, |_, ids| {
+        let session = Session::open_preview(&st, &open, true, None, Duration::ZERO, |_, ids| {
             most = most.max(ids.len());
             Ok(())
         })
@@ -784,8 +789,8 @@ fn duplicate_sessions_skip_previews_and_follow_size_changes() {
         raw: "sizedupe:".into(),
         sort: None,
     };
-    let session = Session::open(&st, &open_sized, true).unwrap();
+    let session = Session::open(&st, &open_sized, true, None).unwrap();
     assert!(session.depends_on_metadata());
-    let error = Session::open(&st, &open_sized, false).err().unwrap();
+    let error = Session::open(&st, &open_sized, false, None).err().unwrap();
     assert!(error.contains("sizedupe:"), "{error}");
 }

@@ -72,3 +72,19 @@ jobs:
             dist/toge-*.tar.gz \
             dist/toge-*.sha256 \
             --clobber
+
+      # Stable only: distribution packages track stable versions, and the rolling
+      # nightly release would accumulate them. Runs after the archive is attached,
+      # so a packaging failure does not hold it back.
+      - name: Package .deb, .rpm, and .AppImage
+        if: inputs.channel == 'stable'
+        run: |
+          sudo apt-get install -y desktop-file-utils dpkg-dev file rpm
+          scripts/release/package-native.sh "$PWD/target/release" "$PWD/dist/native"
+
+      - name: Attach native packages to GitHub release
+        if: inputs.channel == 'stable'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag_name }}
+        run: gh release upload "$RELEASE_TAG" dist/native/* --clobber

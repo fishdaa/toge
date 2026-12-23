@@ -12,6 +12,9 @@ pub enum SearchMode {
 /// Longest `fuzzy:` term in characters; the matcher's scratch rows are this long.
 pub const MAX_FUZZY_TERM_LEN: usize = 64;
 
+/// Longest `content:` text in bytes.
+const MAX_CONTENT_LEN: usize = 1024;
+
 const MAX_REGEX_PATTERN_LEN: usize = 512;
 const MAX_REGEX_GROUP_DEPTH: usize = 8;
 const MAX_REGEX_ALTERNATIONS: usize = 32;
@@ -45,6 +48,11 @@ pub struct Query {
     pub date_created: Option<RangeFilter<i64>>,
     pub date_accessed: Option<RangeFilter<i64>>,
     pub attributes: Option<AttributeFilter>,
+    /// `content:` texts, all of which a file must contain. The index holds no
+    /// file contents, so [`crate::matcher`] ignores this field: callers read
+    /// the matching files and test them with a
+    /// [`ContentMatcher`](crate::matcher::ContentMatcher).
+    pub content: Vec<String>,
     pub offset: usize,
     pub max_results: usize,
     pub sort: Sort,
@@ -116,6 +124,7 @@ impl Default for Query {
             date_created: None,
             date_accessed: None,
             attributes: None,
+            content: Vec::new(),
             offset: 0,
             max_results: usize::MAX,
             sort: Sort::NameAsc,
@@ -149,6 +158,12 @@ impl Query {
     /// See [`crate::matcher::retain_duplicates`].
     pub fn filters_duplicates(&self) -> bool {
         self.duplicate_names || self.duplicate_sizes
+    }
+
+    /// Whether matches depend on what files contain (`content:`), which the
+    /// index cannot answer.
+    pub fn filters_content(&self) -> bool {
+        !self.content.is_empty()
     }
 }
 
@@ -271,6 +286,7 @@ fn is_function(name: &str) -> bool {
             | "parents"
             | "empty"
             | "sort"
+            | "content"
     )
 }
 
@@ -352,6 +368,19 @@ fn apply_function(query: &mut Query, name: &str, value: &str) -> Result<(), Pars
         "da" => query.date_accessed = Some(parse_date(value)?),
         "attrib" => query.attributes = Some(parse_attributes(value)?),
         "sort" => query.sort = parse_sort(value)?,
+        "content" => {
+            if value.is_empty() {
+                return Err(ParseError("content: requires text to look for".into()));
+            }
+            if value.len() > MAX_CONTENT_LEN {
+                return Err(ParseError(format!(
+                    "content: text is limited to {MAX_CONTENT_LEN} bytes"
+                )));
+            }
+            query.content.push(value.to_string());
+            // Only files have contents.
+            query.require_file = true;
+        }
         _ => return Err(ParseError(format!("unsupported search filter: {name}:"))),
     }
     Ok(())
@@ -548,15 +577,53 @@ fn parse_date(value: &str) -> Result<RangeFilter<i64>, ParseError> {
         .unwrap_or_default()
         .as_secs()
         .cast_signed();
-    let (start, end) = match trimmed.to_lowercase().as_str() {
-        "today" => (start_of_day(now), end_of_day(now)),
-        "yesterday" => (start_of_day(now - 86400), end_of_day(now - 86400)),
-        _ => parse_explicit_date(trimmed)?,
+    let (start, end) = match date_keyword(&trimmed.to_lowercase(), now) {
+        Some(range) => range,
+        None => parse_explicit_date(trimmed)?,
     };
     Ok(RangeFilter {
         min: Some(start),
         max: Some(end),
     })
+}
+
+/// The first and last second of the period `keyword` names at time `now`. Days
+/// are UTC, weeks start on Monday, and the current week and month include the
+/// days still to come.
+fn date_keyword(keyword: &str, now: i64) -> Option<(i64, i64)> {
+    let today = now.div_euclid(86400);
+    // Day 0, 1970-01-01, was a Thursday.
+    let monday = today - (today + 3).rem_euclid(7);
+    let month_start = today - i64::from(day_of_month(today)) + 1;
+    // First day, and the first day after.
+    let (first, next) = match keyword {
+        "today" => (today, today + 1),
+        "yesterday" => (today - 1, today),
+        "thisweek" => (monday, monday + 7),
+        "lastweek" => (monday - 7, monday),
+        "thismonth" => {
+            // Day 32 of any month falls in the next one.
+            let later = month_start + 31;
+            (month_start, later - i64::from(day_of_month(later)) + 1)
+        }
+        "lastmonth" => {
+            let last = month_start - 1;
+            (last - i64::from(day_of_month(last)) + 1, month_start)
+        }
+        _ => return None,
+    };
+    Some((first * 86400, next * 86400 - 1))
+}
+
+/// Day of the month (from 1) of a day counted from 1970-01-01, by the
+/// same 400-year-era arithmetic as [`days_since_unix_epoch`].
+fn day_of_month(days: i64) -> u32 {
+    let days = days + 719_468;
+    let doe = days.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let month = (5 * doy + 2) / 153;
+    u32::try_from(doy - (153 * month + 2) / 5 + 1).unwrap_or(1)
 }
 
 fn parse_explicit_date(value: &str) -> Result<(i64, i64), ParseError> {
@@ -618,14 +685,6 @@ fn days_in_month(year: i32, month: u32) -> u32 {
 
 fn is_leap_year(year: i32) -> bool {
     (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
-}
-
-fn start_of_day(ts: i64) -> i64 {
-    (ts / 86400) * 86400
-}
-
-fn end_of_day(ts: i64) -> i64 {
-    start_of_day(ts) + 86400 - 1
 }
 
 fn parse_depth(value: &str) -> Result<RangeFilter<u64>, ParseError> {

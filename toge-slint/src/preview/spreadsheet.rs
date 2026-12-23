@@ -1,6 +1,6 @@
 use super::{
     AtomicU64, Command, DOCUMENT_TIMEOUT, MAX_DOCUMENT_BYTES, MAX_TEXT_BYTES, Ordering, Path,
-    Preview, ScratchDir, fs, render_document_page, run_stdout,
+    Preview, ScratchDir, fs, path_details, render_document_page, run_stdout,
 };
 
 // Standard-library reader: bounded sheet data without another format crate.
@@ -34,7 +34,10 @@ pub(super) fn load(path: &Path, request: u64, serial: &AtomicU64) -> Result<Prev
         return Err("Preview cancelled");
     }
     if let Some(pixels) = render_document_page(path, request, serial) {
-        return Ok(Preview::Image(pixels));
+        return Ok(Preview::Image {
+            pixels,
+            details: path_details(path),
+        });
     }
     Err("Cannot preview spreadsheet; install Python 3 or LibreOffice and Poppler")
 }

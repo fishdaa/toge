@@ -16,6 +16,8 @@ This guide describes the current checkout. JSON Lines output, `--no-wait`, and
 - plain text, CSV, TSV, TXT, and EFU-style output modes
 - optional ANSI highlighting for matches
 - status, save, and reindex commands
+- search inside files with `content:`
+- a check for newer releases (`toge update --check`)
 - streamed results for large result sets (`--stream`)
 
 ## CLI
@@ -23,6 +25,7 @@ This guide describes the current checkout. JSON Lines output, `--no-wait`, and
 ```text
 toge [options] <search text>
 toge doctor [--json]
+toge update --check [--json]
 
 Search options:
   -r, -regex <search>   Regex search
@@ -35,6 +38,8 @@ Search options:
 
 Search text may contain filters, for example:
   fuzzy:reprot          Names close to a word, allowing typos and abbreviations
+  content:todo          Files containing a text (read after all other filters)
+  dm:thisweek           Modified this week; also lastweek, thismonth, lastmonth
   dupe:                 Matches that share their name with another match
   sizedupe:             Files that share their size with another match
 
@@ -49,6 +54,8 @@ Info:
   -reindex              Force daemon to rebuild index
   doctor [--json]       Check the daemon, index, watcher, config and desktop portal
                         (search for the word itself with: toge -- doctor)
+  update --check [--json]
+                        Ask GitHub whether a newer release is available
   -h, -help             Show this help
   -v, -version          Show version
 ```
@@ -138,6 +145,28 @@ object, with `null` for anything that could not be determined.
 
 Only `doctor` on its own (or with `--json`) is the command: `toge doctor who` is still
 a search, and `toge -- doctor` searches for the word.
+
+### Searching file contents
+
+`toge 'content:"exact phrase"' ext:md` finds files containing a text. The shell must
+pass the inner quotes on, hence the outer ones. The daemon reads every file the other
+filters leave, so add `ext:`, `path:` or a name to keep it quick; Ctrl+C stops it. See
+[Content search](../toged/README.md#content-search) for the files it skips.
+
+### Checking for updates
+
+`toge update --check` asks GitHub for the latest release and prints whether it is newer
+than this version, with a link to it. It only reports: nothing is downloaded or
+installed, and it is the only command that uses the network. It needs `curl`, gives up
+after five seconds, and exits with code 1 when the check fails and 0 otherwise, also
+when there is an update. With `--json` it prints one object:
+
+```json
+{"current":"0.2.5","latest":"0.3.0","update_available":true,"url":"https://github.com/fishdaa/toge/releases/tag/v0.3.0"}
+```
+
+Only `update` with `--check` is the command: `toge update` and `toge -- update` search
+for the word.
 
 ## Relationship To Other Crates
 

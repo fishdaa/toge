@@ -382,3 +382,65 @@ fn duplicate_filters_parse_alone_and_with_a_term() {
     assert_eq!(query.terms, vec![TextTerm::Substring("holiday".into())]);
     assert!(!Query::parse("dupe").unwrap().filters_duplicates());
 }
+
+#[test]
+fn date_keywords_name_whole_utc_periods() {
+    let day = |text: &str| parse_explicit_date(text).unwrap();
+    let range = |keyword: &str, today: &str| {
+        let (start, end) = day(today);
+        // The time of day makes no difference.
+        assert_eq!(date_keyword(keyword, start), date_keyword(keyword, end));
+        date_keyword(keyword, start).unwrap()
+    };
+    for (keyword, today, first, last) in [
+        ("today", "2025-03-01", "2025-03-01", "2025-03-01"),
+        ("yesterday", "2025-03-01", "2025-02-28", "2025-02-28"),
+        // 2025-01-01 was a Wednesday; weeks run from Monday across the year end.
+        ("thisweek", "2025-01-01", "2024-12-30", "2025-01-05"),
+        ("thisweek", "2024-12-30", "2024-12-30", "2025-01-05"),
+        ("thisweek", "2025-01-05", "2024-12-30", "2025-01-05"),
+        ("lastweek", "2025-01-05", "2024-12-23", "2024-12-29"),
+        ("lastweek", "2025-01-06", "2024-12-30", "2025-01-05"),
+        ("thismonth", "2024-02-10", "2024-02-01", "2024-02-29"),
+        ("thismonth", "2025-12-31", "2025-12-01", "2025-12-31"),
+        ("thismonth", "2025-01-01", "2025-01-01", "2025-01-31"),
+        ("lastmonth", "2025-01-31", "2024-12-01", "2024-12-31"),
+        ("lastmonth", "2025-03-31", "2025-02-01", "2025-02-28"),
+        ("lastmonth", "2000-03-01", "2000-02-01", "2000-02-29"),
+    ] {
+        assert_eq!(
+            range(keyword, today),
+            (day(first).0, day(last).1),
+            "{keyword} on {today}"
+        );
+    }
+    assert_eq!(date_keyword("nextweek", 0), None);
+}
+
+#[test]
+fn date_keywords_work_in_every_date_filter() {
+    for keyword in ["thisweek", "lastweek", "ThisMonth", "lastmonth"] {
+        let query = Query::parse(&format!("dm:{keyword} dc:{keyword} da:{keyword}")).unwrap();
+        let range = query.date_modified.clone().unwrap();
+        assert!(range.min < range.max);
+        assert_eq!(query.date_created, query.date_modified);
+        assert_eq!(query.date_accessed, query.date_modified);
+    }
+    assert!(Query::parse("dm:nextweek").is_err());
+}
+
+#[test]
+fn content_filters_parse_quoted_text_and_select_files() {
+    let query = Query::parse("content:todo ext:rs Content:\"Exact phrase: 1|2\" main").unwrap();
+    assert_eq!(query.content, ["todo", "Exact phrase: 1|2"]);
+    assert!(query.filters_content() && query.require_file);
+    assert_eq!(query.terms, vec![TextTerm::Substring("main".into())]);
+
+    let literal = Query::parse("\"content:todo\" content").unwrap();
+    assert!(!literal.filters_content());
+    assert_eq!(literal.terms.len(), 2);
+
+    assert!(Query::parse("content:").is_err());
+    assert!(Query::parse("content:\"open").is_err());
+    assert!(Query::parse(&format!("content:{}", "x".repeat(MAX_CONTENT_LEN + 1))).is_err());
+}

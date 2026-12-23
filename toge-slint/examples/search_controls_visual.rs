@@ -37,6 +37,10 @@ mod portal;
 mod preferences;
 #[path = "../src/preview.rs"]
 mod preview;
+#[path = "../src/properties.rs"]
+mod properties;
+#[path = "../src/rename.rs"]
+mod rename;
 #[path = "../src/search_assist.rs"]
 mod search_assist;
 #[path = "../src/search_controls.rs"]
@@ -140,7 +144,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             14 => { ready(&ui, 128); key(&ui, Key::Escape.into()); replace_query(&ui, "file: Nested"); }
             15 => { ready(&ui, 0); replace_query(&ui, "path: file: Nested"); }
             16 => { ready(&ui, 1); assert!(ui.get_match_path()); replace_query(&ui, &format!("parent:\"{root}\" ext:pdf")); }
-            17 => { ready(&ui, 513); assert_eq!(ui.get_filter_preset(), 8); replace_query(&ui, "attrib:H"); }
+            17 => { ready(&ui, 513); assert_eq!(ui.get_filter_preset(), 9); replace_query(&ui, "attrib:H"); }
             18 => { ready(&ui, 1); replace_query(&ui, "child:foo"); }
             19 => { assert!(ui.get_has_error()); assert!(ui.get_has_query_error()); assert!(ui.get_status().contains("unsupported search filter: child:")); assert!(!ui.get_status().contains("reconnect")); replace_query(&ui, "video:"); }
             20 => { ready(&ui, 128); assert_eq!(ui.get_filter_preset(), 6); replace_query(&ui, "regex:["); }

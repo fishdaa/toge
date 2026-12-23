@@ -2,12 +2,12 @@ use clipboard_rs::{Clipboard, ClipboardContent, ClipboardContext};
 use slint::ComponentHandle;
 use std::cell::RefCell;
 use std::collections::HashSet;
-use std::ffi::CString;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -90,42 +90,6 @@ fn write_clipboard(contents: Vec<ClipboardContent>) -> io::Result<()> {
         .unwrap()
         .set(contents)
         .map_err(io::Error::other)
-}
-
-unsafe extern "C" {
-    fn renameat2(
-        oldfd: i32,
-        old: *const std::ffi::c_char,
-        newfd: i32,
-        new: *const std::ffi::c_char,
-        flags: u32,
-    ) -> i32;
-}
-
-pub fn rename(path: &Path, name: &str) -> io::Result<PathBuf> {
-    if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\0') {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Enter a filename without slashes.",
-        ));
-    }
-    let parent = path
-        .parent()
-        .filter(|_| path.file_name().is_some())
-        .ok_or_else(|| io::Error::other("This location cannot be renamed."))?;
-    let target = parent.join(name);
-    if target == path {
-        return Ok(target);
-    }
-    let old = CString::new(path.as_os_str().as_bytes()).map_err(io::Error::other)?;
-    let new = CString::new(target.as_os_str().as_bytes()).map_err(io::Error::other)?;
-    // RENAME_NOREPLACE prevents overwriting a destination, including a dangling
-    // symlink, atomically rather than relying on a racy existence check.
-    let result = unsafe { renameat2(-100, old.as_ptr(), -100, new.as_ptr(), 1) };
-    if result != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(target)
 }
 
 fn trash_with(path: &Path, program: &Path) -> io::Result<()> {
@@ -329,6 +293,34 @@ pub fn item_count(count: usize) -> String {
     }
 }
 
+/// The paths that lie in no other listed folder. Removing a folder also removes
+/// what is inside it, so trying those items afterwards would only fail.
+fn outermost(paths: &[PathBuf]) -> Vec<&PathBuf> {
+    let listed: HashSet<&Path> = paths.iter().map(PathBuf::as_path).collect();
+    paths
+        .iter()
+        .filter(|path| !path.ancestors().skip(1).any(|above| listed.contains(above)))
+        .collect()
+}
+
+/// What became of `total` items, `done` of which were removed.
+fn removal_summary(
+    done: usize,
+    total: usize,
+    permanent: bool,
+    error: Option<&io::Error>,
+) -> String {
+    match (error, permanent) {
+        (None, true) if total == 1 => "Deleted permanently".into(),
+        (None, false) if total == 1 => "Moved to Trash".into(),
+        (None, true) => format!("Deleted {} permanently", item_count(total)),
+        (None, false) => format!("Moved {} to Trash", item_count(total)),
+        (Some(error), _) if total == 1 => error.to_string(),
+        (Some(error), true) => format!("Deleted {done} of {total} items permanently — {error}"),
+        (Some(error), false) => format!("Moved {done} of {total} items to Trash — {error}"),
+    }
+}
+
 /// Run a trash or permanent delete off the UI thread, then refresh the rows.
 fn remove(
     ui: &crate::AppWindow,
@@ -362,7 +354,7 @@ fn remove(
     std::thread::spawn(move || {
         let mut removed = Vec::new();
         let mut first_error = None;
-        for path in &paths {
+        for path in outermost(&paths) {
             let outcome = if permanent {
                 delete_permanently(path)
                     .map_err(|error| io::Error::other(format!("Could not delete: {error}")))
@@ -370,7 +362,12 @@ fn remove(
                 trash_with(path, Path::new("gio"))
             };
             match outcome {
-                Ok(()) => removed.push(path.to_string_lossy().into_owned()),
+                Ok(()) => removed.extend(
+                    paths
+                        .iter()
+                        .filter(|inside| inside.starts_with(path))
+                        .map(|inside| inside.to_string_lossy().into_owned()),
+                ),
                 Err(error) => {
                     first_error.get_or_insert(error);
                 }
@@ -389,14 +386,14 @@ fn remove(
                     select: None,
                 });
             }
-            ui.set_status(match first_error {
-                None if total == 1 && permanent => "Deleted permanently".into(),
-                None if total == 1 => "Moved to Trash".into(),
-                None if permanent => format!("Deleted {} permanently", item_count(total)).into(),
-                None => format!("Moved {} to Trash", item_count(total)).into(),
-                Some(error) if total == 1 => error.to_string().into(),
-                Some(error) => format!("{error} ({} of {total} failed)", total - done).into(),
-            });
+            let summary = removal_summary(done, total, permanent, first_error.as_ref());
+            if first_error.is_some() {
+                // The status beside a selected row is too narrow for this.
+                ui.set_status("".into());
+                ui.invoke_show_notice(summary.into());
+            } else {
+                ui.set_status(summary.into());
+            }
         });
     });
 }
@@ -412,7 +409,57 @@ fn delete_summary(paths: &[PathBuf]) -> String {
     summary
 }
 
+/// Ask the desktop where to save, then export there. Without an answer the file
+/// goes to the download folder. The session thread is not kept waiting, so the
+/// results stay usable while the file chooser is open.
+fn choose_export(ui: &crate::AppWindow, format: crate::export::Format, choosing: &Arc<AtomicBool>) {
+    if choosing.swap(true, Ordering::AcqRel) {
+        ui.invoke_show_notice("A file chooser for an export is already open".into());
+        return;
+    }
+    ui.invoke_show_notice("Choose where to save the export…".into());
+    let query = ui.get_query_text();
+    let choosing = choosing.clone();
+    let weak = ui.as_weak();
+    std::thread::spawn(move || {
+        let folder = crate::export::directory();
+        let destination = match crate::portal::choose_save_path(
+            &crate::export::suggested_name(format),
+            &folder,
+        ) {
+            Ok(path) => crate::export::Destination::File(path),
+            Err(error) => {
+                eprintln!("No file chosen for the export: {error}");
+                crate::export::Destination::Folder(folder)
+            }
+        };
+        choosing.store(false, Ordering::Release);
+        let _ = weak.upgrade_in_event_loop(move |ui| {
+            if ui.get_query_text() != query {
+                ui.invoke_show_notice("The search changed — export the results again".into());
+                return;
+            }
+            let results = crate::worker::results(&ui);
+            let sent = results.send(crate::model::Command::Export {
+                destination,
+                format,
+                size_indexed: results.size_indexed.get(),
+            });
+            ui.invoke_show_notice(
+                if sent {
+                    "Exporting…"
+                } else {
+                    "Results are not ready to export — try again when the search finishes"
+                }
+                .into(),
+            );
+        });
+    });
+}
+
 pub fn connect(ui: &crate::AppWindow) {
+    crate::properties::connect(ui);
+    crate::rename::connect(ui);
     let pending_deletes = Arc::new(Mutex::new(HashSet::<PathBuf>::new()));
     // Paths listed in the permanent-delete dialog.
     let confirming = Rc::new(RefCell::new(Vec::<PathBuf>::new()));
@@ -431,24 +478,11 @@ pub fn connect(ui: &crate::AppWindow) {
         }
     });
     let weak = ui.as_weak();
+    let choosing = Arc::new(AtomicBool::new(false));
     ui.on_export_results(move |format| {
-        let (Some(ui), Some(format)) = (weak.upgrade(), crate::export::Format::parse(&format))
-        else {
-            return;
-        };
-        let results = crate::worker::results(&ui);
-        let sent = results.send(crate::model::Command::Export {
-            format,
-            size_indexed: results.size_indexed.get(),
-        });
-        ui.invoke_show_notice(
-            if sent {
-                "Exporting…"
-            } else {
-                "Results are not ready to export — try again when the search finishes"
-            }
-            .into(),
-        );
+        if let (Some(ui), Some(format)) = (weak.upgrade(), crate::export::Format::parse(&format)) {
+            choose_export(&ui, format, &choosing);
+        }
     });
     let weak = ui.as_weak();
     ui.on_rename_commit(move |name| {
@@ -463,7 +497,7 @@ pub fn connect(ui: &crate::AppWindow) {
         ui.set_status("Renaming…".into());
         let weak = ui.as_weak();
         std::thread::spawn(move || {
-            let outcome = rename(&path, &name);
+            let outcome = crate::rename::rename(&path, &name);
             let _ = weak.upgrade_in_event_loop(move |ui| {
                 ui.set_rename_working(false);
                 match outcome {
@@ -535,6 +569,13 @@ pub fn connect(ui: &crate::AppWindow) {
             );
             return;
         }
+        if action == "properties" {
+            // Like Rename, this shows the current row of a highlighted range.
+            if let Some(path) = crate::worker::results(&ui).path(ui.get_selected()) {
+                crate::properties::show(&ui, PathBuf::from(path));
+            }
+            return;
+        }
         let Some((offset, len)) = selected_range(&ui) else {
             return;
         };
@@ -574,6 +615,10 @@ fn perform_action(
     ui.set_notice("".into());
     if action == "exclude" {
         crate::windows::exclude_from_index(ui, paths);
+        return;
+    }
+    if action == "batch-rename" {
+        crate::rename::show_batch(ui, &paths);
         return;
     }
     if action == "delete" {
@@ -693,6 +738,35 @@ mod tests {
         assert_eq!(joined_names(&paths), "a b.txt\nfolder\n/");
     }
     #[test]
+    fn copied_paths_are_listed_one_per_line_in_order() {
+        let paths = ["/srv/b.txt", "/srv/a b", "/a"].map(PathBuf::from);
+        assert_eq!(joined_paths(&paths), "/srv/b.txt\n/srv/a b\n/a");
+        assert_eq!(joined_paths(&paths[..1]), "/srv/b.txt");
+    }
+    #[test]
+    fn items_inside_a_removed_folder_are_not_removed_again() {
+        let paths = ["/a/b/c", "/a/b", "/a/bc", "/a/b/d/e"].map(PathBuf::from);
+        assert_eq!(outermost(&paths), [&paths[1], &paths[2]]);
+    }
+    #[test]
+    fn removal_summary_counts_successes_and_keeps_the_reason() {
+        let error = io::Error::other("Could not move to Trash: full");
+        assert_eq!(removal_summary(1, 1, false, None), "Moved to Trash");
+        assert_eq!(removal_summary(3, 3, false, None), "Moved 3 items to Trash");
+        assert_eq!(
+            removal_summary(2, 2, true, None),
+            "Deleted 2 items permanently"
+        );
+        assert_eq!(
+            removal_summary(2, 3, false, Some(&error)),
+            "Moved 2 of 3 items to Trash — Could not move to Trash: full"
+        );
+        assert_eq!(
+            removal_summary(0, 1, false, Some(&error)),
+            "Could not move to Trash: full"
+        );
+    }
+    #[test]
     fn shared_folders_are_opened_once() {
         let paths = ["/a/1", "/b/2", "/a/3"].map(PathBuf::from);
         assert_eq!(
@@ -726,41 +800,6 @@ mod tests {
             delete_summary(&paths),
             "/r/1\n/r/2\n/r/3\n/r/4\n/r/5\n…and 2 more"
         );
-    }
-    #[test]
-    fn rename_rejects_traversal_and_does_not_overwrite() {
-        let dir = tempfile::tempdir().unwrap();
-        let source = dir.path().join("source.txt");
-        let existing = dir.path().join("existing.txt");
-        std::fs::write(&source, "source").unwrap();
-        std::fs::write(&existing, "keep").unwrap();
-        for name in [
-            "",
-            ".",
-            "..",
-            "../escape.txt",
-            "/tmp/escape.txt",
-            "a/b",
-            "bad\0name",
-            "existing.txt",
-        ] {
-            assert!(rename(&source, name).is_err(), "{name:?}");
-        }
-        assert_eq!(std::fs::read_to_string(&source).unwrap(), "source");
-        assert_eq!(std::fs::read_to_string(&existing).unwrap(), "keep");
-        let target = rename(&source, "renamed.txt").unwrap();
-        assert!(!source.exists());
-        assert_eq!(std::fs::read_to_string(target).unwrap(), "source");
-    }
-    #[test]
-    fn rename_preserves_symlinks_and_rejects_dangling_destination() {
-        let dir = tempfile::tempdir().unwrap();
-        let source = dir.path().join("link");
-        std::os::unix::fs::symlink("missing", &source).unwrap();
-        std::os::unix::fs::symlink("also-missing", dir.path().join("taken")).unwrap();
-        assert!(rename(&source, "taken").is_err());
-        let target = rename(&source, "renamed").unwrap();
-        assert_eq!(std::fs::read_link(target).unwrap(), Path::new("missing"));
     }
     #[test]
     fn permanent_delete_removes_files_and_folders_but_not_symlink_targets() {

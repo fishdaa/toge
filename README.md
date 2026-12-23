@@ -97,8 +97,19 @@ their own. For zsh, add the directory to `fpath` before `compinit` in `~/.zshrc`
 fpath=("${XDG_DATA_HOME:-$HOME/.local/share}/zsh/site-functions" $fpath)
 ```
 
-RPM, Debian, Arch, and AppImage definitions are in
-[packaging/](packaging/README.md) for building native packages.
+Stable releases from `v0.3.0` also attach native packages for x86_64 and ARM64,
+each with a `.sha256` file. Download the one for your system from
+[GitHub Releases](https://github.com/fishdaa/toge/releases) and install it:
+
+```bash
+sudo apt install ./toge_*.deb       # Debian, Ubuntu
+sudo dnf install ./toge-*.rpm       # Fedora
+chmod +x toge-*.AppImage && ./toge-*.AppImage
+```
+
+The packages do not grant `fanotify` capabilities; see
+[Live Updates](#live-updates-hybrid-watcher). An Arch `PKGBUILD` and instructions
+for building every package are in [packaging/](packaging/README.md).
 
 ### Build From Source
 
@@ -150,6 +161,8 @@ Both `toge` and `toge-slint` share the same Everything-inspired query syntax:
 | `depth:` | Filter by directory depth (`n`, `min..max`, `>=n`) | `depth:2..4` |
 | `size:` | Filter by size (`>10mb`, `1kb..5mb`, `<=512b`) | `size:>100mb` |
 | `dm:` / `dc:` / `da:` | Date modified / created / accessed | `dm:today`, `dm:2026-01..2026-12` |
+| `dm:` periods | `today`, `yesterday`, `thisweek`, `lastweek`, `thismonth`, `lastmonth` (UTC; weeks start on Monday; also for `dc:` / `da:`) | `dm:lastweek`, `dm:thismonth` |
+| `content:` | Text inside files (up to 10 MB, binary files skipped); combine with other filters to search fewer files | `ext:rs content:todo` |
 | `attrib:` | Attributes (`D` directory, `H` hidden) | `attrib:DH` |
 | `case:` / `ww:` | Match case / whole word | `case:Makefile`, `ww:test` |
 | `regex:` | Regular expression search | `regex:^main\.rs$` |
@@ -182,7 +195,8 @@ directory for all development profiles.
 ```bash
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace --all-targets
+cargo test --workspace --lib --bins --tests
+cargo test --workspace --doc
 python3 -m unittest discover -s scripts/tests
 ```
 
@@ -241,10 +255,13 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the contribution workflow and release
 
 The next milestone is `v0.3.0`, focused on daily use:
 
-- search ergonomics in the desktop client
-- power queries and diagnostics
-- desktop actions and a faster launcher flow
-- native packaging, faster CI, and contributor docs
+- search ergonomics in the desktop client, including regex match highlighting
+- power queries: `fuzzy:`, `dupe:`, `content:`, and week and month date filters
+- faster, richer file previews
+- desktop actions: file properties, batch actions, and export through the desktop's
+  file chooser
+- diagnostics with `toge doctor` and `toge update --check`
+- `.deb`, `.rpm`, and `.AppImage` release packages, faster CI, and contributor docs
 
 See [ROADMAP.md](ROADMAP.md) for the plan, the path to `1.0`, and how `0.x`
 versions relate to the `release:*` pull request labels.

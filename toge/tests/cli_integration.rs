@@ -645,3 +645,79 @@ fn doctor_and_power_queries_work_against_a_running_daemon() {
 
     cleanup(&dir, &mut child);
 }
+
+#[test]
+fn update_check_reports_without_a_daemon_and_plain_words_still_search() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = test_dir("update");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    // A stand-in for curl, so the test needs no network.
+    let curl = dir.join("curl");
+    let run = |script: &str, args: &[&str]| {
+        fs::write(&curl, format!("#!/bin/sh\n{script}\n")).unwrap();
+        fs::set_permissions(&curl, fs::Permissions::from_mode(0o755)).unwrap();
+        Command::new(ndl_binary())
+            .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
+            .env("TOGE_SOCKET", dir.join("unused.sock"))
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let newer = r#"echo '{"html_url":"x","tag_name":"v999.0.0"}'"#;
+    let output = run(newer, &["update", "--check"]);
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success());
+    assert!(text.contains("Toge 999.0.0 is available"), "{text}");
+    assert!(text.contains("https://github.com/fishdaa/toge/releases/tag/v999.0.0"));
+    let output = run(newer, &["update", "--check", "--json"]);
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("\"update_available\":true"), "{text}");
+
+    let output = run(
+        "echo 'curl: (28) timed out' >&2; exit 28",
+        &["update", "--check"],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("timed out"));
+    assert!(!dir.join("unused.sock").exists(), "a daemon was started");
+    let _ = fs::remove_dir_all(&dir);
+
+    if !uds_available("update-search") {
+        return;
+    }
+    let (dir, state, cfg, root) = setup("update-search");
+    fs::write(root.join("update-notes.txt"), "Release Notes").unwrap();
+    fs::write(root.join("update.bin"), b"release notes\0").unwrap();
+    let sock = socket_path("update-search");
+    let mut child = spawn_needled(&[
+        "--socket",
+        sock.to_str().unwrap(),
+        "--config",
+        cfg.to_str().unwrap(),
+        "--state-dir",
+        state.to_str().unwrap(),
+        "--clean",
+    ]);
+    assert!(wait_for_ready(&sock, 10_000), "daemon not ready");
+    let search = |args: &[&str]| {
+        let output = run_ndl(&sock, args);
+        assert!(output.status.success(), "{args:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let notes = format!("{}\n", root.join("update-notes.txt").display());
+    assert_eq!(search(&["--", "update"]).lines().count(), 2);
+    assert_eq!(search(&["update"]).lines().count(), 2);
+    // Contents are searched through the plain and the streaming protocol.
+    assert_eq!(search(&["content:\"release notes\""]), notes);
+    assert_eq!(search(&["--stream", "content:\"release notes\""]), notes);
+    assert_eq!(search(&["-case", "content:release"]), "");
+    assert_eq!(search(&["content:notes", "ext:md"]), "");
+    let marked = search(&["-highlight", r"regex:up\w+"]);
+    assert!(
+        marked.contains("/\u{1b}[32mupdate\u{1b}[0m-notes.txt"),
+        "{marked:?}"
+    );
+    cleanup(&dir, &mut child);
+}

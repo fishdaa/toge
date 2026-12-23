@@ -19,10 +19,12 @@ use toge_core::ipc::{
 use toge_core::opts::{NdlOptions, OutputFormat};
 
 mod doctor;
+mod update;
 
 fn usage() {
     println!("toge [options] <search text>");
     println!("toge doctor [--json]");
+    println!("toge update --check [--json]");
     println!();
     println!("Search options:");
     println!("  -r, -regex <search>   Regex search");
@@ -35,6 +37,8 @@ fn usage() {
     println!();
     println!("Search text may contain filters, for example:");
     println!("  fuzzy:reprot          Names close to a word, allowing typos and abbreviations");
+    println!("  content:todo          Files containing a text (read after all other filters)");
+    println!("  dm:thisweek           Modified this week; also lastweek, thismonth, lastmonth");
     println!("  dupe:                 Matches that share their name with another match");
     println!("  sizedupe:             Files that share their size with another match");
     println!();
@@ -49,6 +53,8 @@ fn usage() {
     println!("  -reindex              Force daemon to rebuild index");
     println!("  doctor [--json]       Check the daemon, index, watcher, config and desktop portal");
     println!("                        (search for the word itself with: toge -- doctor)");
+    println!("  update --check [--json]");
+    println!("                        Ask GitHub whether a newer release is available");
     println!("  -h, -help             Show this help");
     println!("  -v, -version          Show version");
 }
@@ -414,6 +420,9 @@ fn main() {
     let args: Vec<String> = env::args().collect();
     if let Some(json) = doctor::requested(args.get(1..).unwrap_or_default()) {
         process::exit(doctor::run(&socket_path(), json));
+    }
+    if let Some(json) = update::requested(args.get(1..).unwrap_or_default()) {
+        process::exit(update::run(json));
     }
     let opts = match NdlOptions::parse(args) {
         Ok(o) => o,
