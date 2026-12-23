@@ -363,11 +363,31 @@ fn start_index(
     let Ok(cached) = Index::load(&state_dir.join("index.bin")) else {
         let (index, duration) = build_index(config, daemon);
         let _ = save_index(&index, state_dir);
-        replace_index(daemon, index);
-        let mut st = daemon.status();
-        st.build_duration_ms = duration;
-        st.last_updated_unix = current_unix_time();
-        hand_off_to_watcher(&mut st, watcher_failure);
+        let generation = replace_index(daemon, index);
+        {
+            let mut st = daemon.status();
+            st.build_duration_ms = duration;
+            st.last_updated_unix = current_unix_time();
+            hand_off_to_watcher(&mut st, watcher_failure);
+        }
+        // Wait for watcher installation, then catch up any files/dirs created
+        // after their parent was scanned during the cold build.
+        loop {
+            if daemon.status().status != DaemonStatus::StartingWatcher {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        if reconcile_served_index(config, daemon, generation) {
+            let reconciled_dirs = {
+                let state = daemon.index.read();
+                let _ = save_index(&state.index, state_dir);
+                reconciled_dirs_tx.map(|_| state.index.dir_paths())
+            };
+            if let (Some(tx), Some(dirs)) = (reconciled_dirs_tx, reconciled_dirs) {
+                let _ = tx.send(dirs);
+            }
+        }
         return;
     };
 
@@ -687,9 +707,9 @@ impl ActiveWatcher {
         }
     }
 
-    fn watch_known_dirs(&mut self, root: &Path, known_dirs: &[PathBuf]) -> io::Result<()> {
+    fn watch_known_dirs(&mut self, root: &Path, known_dirs: &[PathBuf]) -> io::Result<usize> {
         match self {
-            Self::Fanotify(watcher) => watcher.watch(root),
+            Self::Fanotify(watcher) => watcher.watch(root).map(|()| 0),
             Self::Inotify(watcher) => watcher.watch_known_dirs(root, known_dirs),
         }
     }
@@ -765,7 +785,7 @@ fn init_inotify_watcher(
         let result = if let Some(known) = known_dirs
             && has_known_for_root
         {
-            watcher.watch_known_dirs(dir, known)
+            watcher.watch_known_dirs(dir, known).map(|_| ())
         } else {
             watcher.watch(dir)
         };
@@ -2054,26 +2074,35 @@ fn start_watcher(
             mark_watcher_ready(&daemon, watcher_status, log_message);
 
             while !shutdown.load(AtomicOrdering::Acquire) {
+                let mut added_watches = 0usize;
                 while let Ok(reconciled_dirs) = reconciled_dirs_rx.try_recv() {
                     if matches!(watcher, ActiveWatcher::Inotify(_)) {
                         for root in &dirs {
-                            if let Err(err) = watcher.watch_known_dirs(root, &reconciled_dirs) {
-                                if is_watch_limit_error(&err) {
-                                    mark_watcher_enospc(
-                                        &daemon,
-                                        watcher.watch_count(),
-                                        watch_limit,
-                                        &format!("reconciled root {}", root.display()),
+                            match watcher.watch_known_dirs(root, &reconciled_dirs) {
+                                Ok(added) => added_watches += added,
+                                Err(err) => {
+                                    if is_watch_limit_error(&err) {
+                                        mark_watcher_enospc(
+                                            &daemon,
+                                            watcher.watch_count(),
+                                            watch_limit,
+                                            &format!("reconciled root {}", root.display()),
+                                        );
+                                        return;
+                                    }
+                                    eprintln!(
+                                        "Failed to sync inotify watches for {}: {err}",
+                                        root.display()
                                     );
-                                    return;
                                 }
-                                eprintln!(
-                                    "Failed to sync inotify watches for {}: {err}",
-                                    root.display()
-                                );
                             }
                         }
                     }
+                }
+                if added_watches > 0 {
+                    // Catch any files created in newly discovered directories between
+                    // the reconciliation walk and inotify watch installation.
+                    request_resync(&resync, &daemon, &config, &state_dir);
                 }
 
                 let events = match watcher.poll_events() {

@@ -55,11 +55,19 @@ pub fn daemon_busy_status(status: &toge_core::ipc::StatusResponse) -> String {
 }
 
 /// Whether the daemon reported an `inotify` watch-limit (`ENOSPC`) failure.
+fn mentions_watch_limit(text: &str) -> bool {
+    text.contains("ENOSPC") || text.contains("max_user_watches") || text.contains("watch limit")
+}
+
 pub fn watcher_hit_watch_limit(status: &toge_core::ipc::StatusResponse) -> bool {
     !status.watcher_healthy
-        && (status.status_message.contains("ENOSPC")
-            || status.status_message.contains("max_user_watches")
-            || status.status_message.contains("watch limit"))
+        && (mentions_watch_limit(&status.status_message)
+            || status
+                .watcher_log
+                .iter()
+                .rev()
+                .take(10)
+                .any(|line| mentions_watch_limit(line)))
 }
 
 /// Non-intrusive headroom note shown when `inotify` usage exceeds 80% of
@@ -462,5 +470,27 @@ mod tests {
             index_status(&enospc),
             "Live updates paused (watch limit) | 10,000 indexed"
         );
+    }
+
+    #[test]
+    fn watcher_hit_watch_limit_persists_in_watcher_log_after_reindex_message() {
+        let mut status = toge_core::ipc::StatusResponse {
+            indexed_count: 500,
+            status: toge_core::ipc::DaemonStatus::Ready,
+            status_message: "Indexed 500 entries".into(),
+            watcher_healthy: false,
+            watcher_backend: toge_core::ipc::WatcherBackend::Inotify,
+            watched_dir_count: 100,
+            watch_limit: Some(100),
+            watch_failure_count: 1,
+            watch_overflow_count: 0,
+            watcher_log: vec!["[1] ENOSPC: inotify watch limit exceeded".into()],
+            last_updated_unix: 0,
+            build_duration_ms: 0,
+        };
+        status.watcher_healthy = false;
+        status.status_message = "Indexed 500 entries".into();
+        status.watcher_log = vec!["[1] ENOSPC: inotify watch limit exceeded".into()];
+        assert!(watcher_hit_watch_limit(&status));
     }
 }

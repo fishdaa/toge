@@ -268,6 +268,17 @@ fn apply_config_to_options(ui: &OptionsWindow, config: &toge_core::config::Confi
     ui.set_excluded_folders(string_model(config.exclude_folders.clone()));
 }
 
+/// Keep an open Options window in sync with periodic daemon status polls.
+pub fn sync_options_watcher_status(status: &toge_core::ipc::StatusResponse) {
+    APP.with_borrow(|app| {
+        if let Some(options) = &app.options
+            && !options.get_live_updates_granting()
+        {
+            apply_live_updates_to_options(options, status);
+        }
+    });
+}
+
 fn apply_live_updates_to_options(ui: &OptionsWindow, status: &toge_core::ipc::StatusResponse) {
     let view = crate::format::live_updates_view(status, worker::watcher_degraded(status));
     ui.set_live_updates_status(view.status_text.into());
@@ -660,7 +671,9 @@ fn enable_live_updates() {
                             options.set_live_updates_degraded(degraded);
                             options.set_live_updates_can_upgrade(false);
                             options.set_live_updates_headroom_note("".into());
-                            options.set_live_updates_status("Live file updates are active.".into());
+                            options.set_live_updates_status(
+                                "Waiting for daemon status confirmation…".into(),
+                            );
                         }
                     }
                 }
@@ -696,6 +709,7 @@ fn wait_for_watcher_status(
                 DaemonStatus::Starting
                     | DaemonStatus::LoadingConfig
                     | DaemonStatus::LoadingIndex
+                    | DaemonStatus::Indexing
                     | DaemonStatus::StartingWatcher
             );
             last = Some(status);

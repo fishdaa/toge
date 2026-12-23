@@ -196,13 +196,35 @@ impl InotifyWatcher {
     ///
     /// Already-watched, hidden, excluded, or vanished directories are skipped;
     /// `ENOSPC` is propagated immediately.
-    pub fn watch_known_dirs(&mut self, root: &Path, known_dirs: &[PathBuf]) -> io::Result<()> {
-        if self.excludes.is_excluded(root) {
-            return Ok(());
+    /// Returns true if every relative ancestor from `root` down to `dir` is a
+    /// real (non-symlink) directory. Caches verified prefixes in `verified`.
+    fn has_no_symlink_ancestor(root: &Path, rel: &Path, verified: &mut HashSet<PathBuf>) -> bool {
+        let mut cur = root.to_path_buf();
+        for comp in rel.components() {
+            cur.push(comp);
+            if verified.contains(&cur) {
+                continue;
+            }
+            match fs::symlink_metadata(&cur) {
+                Ok(meta) if meta.file_type().is_dir() && !meta.file_type().is_symlink() => {
+                    verified.insert(cur.clone());
+                }
+                _ => return false,
+            }
         }
+        true
+    }
+
+    pub fn watch_known_dirs(&mut self, root: &Path, known_dirs: &[PathBuf]) -> io::Result<usize> {
+        if self.excludes.is_excluded(root) {
+            return Ok(0);
+        }
+        let mut added = 0;
         if !self.is_watched_path(root) {
             self.add_dir(root)?;
+            added += 1;
         }
+        let mut verified_ancestors: HashSet<PathBuf> = HashSet::new();
         for dir in known_dirs {
             let Ok(rel) = dir.strip_prefix(root) else {
                 continue;
@@ -215,8 +237,13 @@ impl InotifyWatcher {
             {
                 continue;
             }
+            if !Self::has_no_symlink_ancestor(root, rel, &mut verified_ancestors) {
+                continue;
+            }
             match self.add_dir(dir) {
-                Ok(()) => {}
+                Ok(()) => {
+                    added += 1;
+                }
                 Err(err) if is_watch_limit_error(&err) => return Err(err),
                 Err(err)
                     if matches!(
@@ -226,7 +253,7 @@ impl InotifyWatcher {
                 Err(err) => return Err(err),
             }
         }
-        Ok(())
+        Ok(added)
     }
 
     fn add_tree(&mut self, root: &Path) -> io::Result<()> {
@@ -287,15 +314,19 @@ impl InotifyWatcher {
         }
     }
 
-    fn rewrite_watch_prefix(&mut self, from: &Path, to: &Path) -> usize {
+    /// Rewrite watched paths under `from` to `to`. Returns `(rewritten_count, collided)`
+    /// where `collided` is true if any destination path already belonged to another watch
+    /// (for example during `renameat2(RENAME_EXCHANGE)`).
+    fn rewrite_watch_prefix(&mut self, from: &Path, to: &Path) -> (usize, bool) {
         let entries = self.subtree_entries(from);
         let count = entries.len();
         if count == 0 {
-            return 0;
+            return (0, false);
         }
         for (old_path, _) in &entries {
             self.path_to_wd.remove(old_path);
         }
+        let mut collided = false;
         for (old_path, wd) in entries {
             let new_path = match old_path.strip_prefix(from) {
                 Ok(rest) if rest.as_os_str().is_empty() => to.to_path_buf(),
@@ -306,10 +337,11 @@ impl InotifyWatcher {
             if let Some(old_wd) = self.path_to_wd.insert(new_path, wd)
                 && old_wd != wd
             {
+                collided = true;
                 self.watches.remove(&old_wd);
             }
         }
-        count
+        (count, collided)
     }
 
     fn parse_events(&mut self, raw_len: usize) -> io::Result<Vec<WatchEvent>> {
@@ -317,6 +349,7 @@ impl InotifyWatcher {
         let mut out = Vec::new();
         // cookie -> (index in `out`, source path, is_dir)
         let mut pending_moves: HashMap<u32, (usize, PathBuf, bool)> = HashMap::new();
+        let mut collided_subtrees: Vec<PathBuf> = Vec::new();
         let mut off = 0;
 
         while off + head <= raw_len {
@@ -411,8 +444,11 @@ impl InotifyWatcher {
                                 let _ = self.unwatch(&from_path);
                             } else {
                                 let was_watched = self.is_watched_path(&from_path);
-                                self.rewrite_watch_prefix(&from_path, &path);
-                                if !was_watched {
+                                let (_, collided) = self.rewrite_watch_prefix(&from_path, &path);
+                                if collided {
+                                    collided_subtrees.push(from_path.clone());
+                                    collided_subtrees.push(path.clone());
+                                } else if !was_watched {
                                     self.try_watch_subdir(&path)?;
                                 }
                             }
@@ -454,6 +490,19 @@ impl InotifyWatcher {
         for (_, (_, from_path, is_dir)) in pending_moves {
             if is_dir {
                 let _ = self.unwatch(&from_path);
+            }
+        }
+
+        // Rebuild both subtrees on rename collisions (e.g. RENAME_EXCHANGE) so
+        // descriptor mappings stay exact for subsequent events under both paths.
+        if !collided_subtrees.is_empty() {
+            collided_subtrees.sort();
+            collided_subtrees.dedup();
+            for dir in &collided_subtrees {
+                let _ = self.unwatch(dir);
+            }
+            for dir in &collided_subtrees {
+                self.try_watch_subdir(dir)?;
             }
         }
 
@@ -861,7 +910,7 @@ mod tests {
         // Rewrite `/root/dir` -> `/root/renamed`: siblings sharing string prefix must stay untouched.
         let rewritten =
             watcher.rewrite_watch_prefix(Path::new("/root/dir"), Path::new("/root/renamed"));
-        assert_eq!(rewritten, 3);
+        assert_eq!(rewritten, (3, false));
         assert_maps_in_sync(&watcher);
         assert!(watcher.is_watched_path(Path::new("/root/renamed")));
         assert!(watcher.is_watched_path(Path::new("/root/renamed/a")));
@@ -1227,5 +1276,84 @@ mod tests {
                 .count();
         }
         println!("AFTER burst IN_MODIFY (1,000 writes to 5 files): {modify_count} Modify events");
+    }
+
+    #[test]
+    fn watch_known_dirs_skips_symlinked_ancestors_outside_root() {
+        use std::os::unix::fs::symlink;
+
+        let root_dir = tempfile::tempdir().unwrap();
+        let outside_dir = tempfile::tempdir().unwrap();
+        let outside_b = outside_dir.path().join("b");
+        fs::create_dir(&outside_b).unwrap();
+
+        // Replace root/a with a symlink pointing outside root, while cached
+        // known_dirs still lists root/a/b.
+        let link_a = root_dir.path().join("a");
+        symlink(outside_dir.path(), &link_a).unwrap();
+        let cached_b = link_a.join("b");
+
+        let mut watcher = InotifyWatcher::new(Excludes::new()).unwrap();
+        let added = watcher
+            .watch_known_dirs(root_dir.path(), std::slice::from_ref(&cached_b))
+            .unwrap();
+        assert_eq!(added, 1, "only root itself should be watched");
+        assert!(!watcher.is_watched_path(&cached_b));
+
+        // Writing into outside_dir/b must not produce any event.
+        fs::write(outside_b.join("secret.txt"), b"outside").unwrap();
+        let events = watcher.poll_events().unwrap();
+        assert!(events.is_empty(), "unexpected outside events: {events:?}");
+    }
+
+    #[test]
+    fn rename_exchange_keeps_both_exchanged_directories_watched_under_new_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        fs::create_dir(&a).unwrap();
+        fs::create_dir(&b).unwrap();
+
+        let mut watcher = InotifyWatcher::new(Excludes::new()).unwrap();
+        watcher.watch(dir.path()).unwrap();
+        let _ = watcher.poll_events().unwrap();
+
+        let c_a = CString::new(a.as_os_str().as_encoded_bytes()).unwrap();
+        let c_b = CString::new(b.as_os_str().as_encoded_bytes()).unwrap();
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                libc::AT_FDCWD,
+                c_a.as_ptr(),
+                libc::AT_FDCWD,
+                c_b.as_ptr(),
+                libc::RENAME_EXCHANGE,
+            )
+        };
+        if rc != 0 {
+            // Filesystem does not support RENAME_EXCHANGE; skip gracefully.
+            return;
+        }
+        let _ = watcher.poll_events().unwrap();
+
+        let fa = a.join("under_a.txt");
+        let fb = b.join("under_b.txt");
+        fs::write(&fa, b"1").unwrap();
+        fs::write(&fb, b"2").unwrap();
+        let events = watcher.poll_events().unwrap();
+        let fa_s = fa.to_string_lossy().into_owned();
+        let fb_s = fb.to_string_lossy().into_owned();
+        assert!(
+            events.iter().any(
+                |ev| matches!(ev, WatchEvent::Create { path, is_dir: false } if *path == fa_s)
+            ),
+            "missing create under exchanged a: {events:?}"
+        );
+        assert!(
+            events.iter().any(
+                |ev| matches!(ev, WatchEvent::Create { path, is_dir: false } if *path == fb_s)
+            ),
+            "missing create under exchanged b: {events:?}"
+        );
     }
 }

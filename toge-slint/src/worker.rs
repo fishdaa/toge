@@ -626,12 +626,13 @@ fn poll_index_status(
 ) {
     let mut shown: Option<(String, Option<WatcherBannerState>)> = None;
     while !mailbox.closed() {
-        let next = match crate::client::status(socket) {
-            Ok(status) => {
-                let degraded = watcher_degraded(&status);
-                let (text, action_label) = crate::format::watcher_banner_copy(&status);
+        let raw_status = crate::client::status(socket).ok();
+        let next = match &raw_status {
+            Some(status) => {
+                let degraded = watcher_degraded(status);
+                let (text, action_label) = crate::format::watcher_banner_copy(status);
                 (
-                    crate::format::index_status(&status),
+                    crate::format::index_status(status),
                     Some(WatcherBannerState {
                         degraded,
                         text,
@@ -639,11 +640,12 @@ fn poll_index_status(
                     }),
                 )
             }
-            Err(_) => ("Index unavailable".to_string(), None),
+            None => ("Index unavailable".to_string(), None),
         };
         if shown.as_ref() != Some(&next) {
             shown = Some(next.clone());
             let (text, watcher_state) = next;
+            let raw_for_options = raw_status;
             let posted = ui.clone().upgrade_in_event_loop(move |ui| {
                 ui.set_index_status(text.into());
                 if let Some(banner) = watcher_state
@@ -656,6 +658,9 @@ fn poll_index_status(
                     } else {
                         ui.set_watcher_error("".into());
                     }
+                }
+                if let Some(ref status) = raw_for_options {
+                    crate::windows::sync_options_watcher_status(status);
                 }
             });
             if posted.is_err() {
