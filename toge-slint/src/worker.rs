@@ -188,12 +188,18 @@ fn wait_until_ready(
         if status.status == toge_core::ipc::DaemonStatus::Ready {
             return Ok(());
         }
-        let message = format!("{:?}: {}", status.status, status.status_message);
+        let message = crate::format::daemon_busy_status(&status);
+        let summary = crate::format::index_status(&status);
+        let degraded = watcher_degraded(&status);
         let m = mailbox.clone();
         let id = q.id;
         let _ = ui.upgrade_in_event_loop(move |ui| {
             if m.current(id) {
                 ui.set_status(message.into());
+                ui.set_index_status(summary.into());
+                if !ui.get_watcher_granting() {
+                    ui.set_watcher_degraded(degraded);
+                }
             }
         });
         std::thread::sleep(Duration::from_millis(200));
@@ -588,8 +594,17 @@ fn set_search_status(ui: &crate::AppWindow, state: SessionState, size_indexed: b
     ui.set_status(text.into());
 }
 
-/// Keep the status bar's index summary current, checking every 3s and waking
-/// the UI only when the summary changed.
+/// Whether the daemon's filesystem watcher has failed or is degraded.
+/// During initial startup/indexing before the watcher initializes, `watcher_healthy`
+/// is still false with zero failures, so we only flag degradation once the daemon is
+/// ready or has recorded a watch failure.
+pub fn watcher_degraded(status: &toge_core::ipc::StatusResponse) -> bool {
+    !status.watcher_healthy
+        && (status.watch_failure_count > 0 || status.status == toge_core::ipc::DaemonStatus::Ready)
+}
+
+/// Keep the status bar's index summary and watcher health current, checking
+/// every 3s and waking the UI only when something changed.
 /// Only reads daemon status; searches are what start the daemon. Stops when
 /// the window closes.
 fn poll_index_status(
@@ -597,17 +612,29 @@ fn poll_index_status(
     socket: &std::path::Path,
     mailbox: &Mailbox,
 ) {
-    let mut shown = None;
+    let mut shown: Option<(String, Option<bool>)> = None;
     while !mailbox.closed() {
-        let text = match crate::client::status(socket) {
-            Ok(status) => crate::format::index_status(&status),
-            Err(_) => "Index unavailable".to_string(),
+        let next = match crate::client::status(socket) {
+            Ok(status) => (
+                crate::format::index_status(&status),
+                Some(watcher_degraded(&status)),
+            ),
+            Err(_) => ("Index unavailable".to_string(), None),
         };
-        if shown.as_ref() != Some(&text) {
-            shown = Some(text.clone());
-            let posted = ui
-                .clone()
-                .upgrade_in_event_loop(move |ui| ui.set_index_status(text.into()));
+        if shown.as_ref() != Some(&next) {
+            shown = Some(next.clone());
+            let (text, degraded) = next;
+            let posted = ui.clone().upgrade_in_event_loop(move |ui| {
+                ui.set_index_status(text.into());
+                if let Some(degraded) = degraded
+                    && !ui.get_watcher_granting()
+                {
+                    ui.set_watcher_degraded(degraded);
+                    if !degraded {
+                        ui.set_watcher_error("".into());
+                    }
+                }
+            });
             if posted.is_err() {
                 return;
             }
@@ -1033,6 +1060,40 @@ mod tests {
         assert_eq!(m.sort(), None);
         m.set_sort(Some((2, false)));
         assert_eq!(m.sort(), Some((2, false)));
+    }
+
+    #[test]
+    fn watcher_degraded_ignores_startup_and_flags_failed_or_unhealthy_ready() {
+        let mut status = toge_core::ipc::StatusResponse {
+            indexed_count: 0,
+            status: toge_core::ipc::DaemonStatus::Starting,
+            status_message: String::new(),
+            watcher_healthy: false,
+            watched_dir_count: 0,
+            watch_failure_count: 0,
+            watch_overflow_count: 0,
+            watcher_log: Vec::new(),
+            last_updated_unix: 0,
+            build_duration_ms: 0,
+        };
+        for starting in [
+            toge_core::ipc::DaemonStatus::Starting,
+            toge_core::ipc::DaemonStatus::LoadingConfig,
+            toge_core::ipc::DaemonStatus::LoadingIndex,
+            toge_core::ipc::DaemonStatus::Indexing,
+            toge_core::ipc::DaemonStatus::StartingWatcher,
+        ] {
+            status.status = starting;
+            assert!(!watcher_degraded(&status));
+        }
+        status.status = toge_core::ipc::DaemonStatus::Ready;
+        assert!(watcher_degraded(&status));
+        status.watcher_healthy = true;
+        assert!(!watcher_degraded(&status));
+        status.watcher_healthy = false;
+        status.status = toge_core::ipc::DaemonStatus::Indexing;
+        status.watch_failure_count = 1;
+        assert!(watcher_degraded(&status));
     }
 }
 

@@ -54,6 +54,31 @@ fn grant(binary: &Path, pkexec: &Path, setcap: &Path, getcap: &Path) -> io::Resu
     }
 }
 
+fn grant_if_needed(
+    binary: &Path,
+    getcap: &Path,
+    pkexec: impl FnOnce() -> io::Result<PathBuf>,
+    setcap: impl FnOnce() -> io::Result<PathBuf>,
+) -> io::Result<()> {
+    if has_capabilities(binary, getcap)? {
+        return Ok(());
+    }
+    grant(binary, &pkexec()?, &setcap()?, getcap)
+}
+
+/// Grant fanotify capabilities to `binary` via Polkit (`pkexec setcap`) and
+/// verify them with `getcap`. Succeeds immediately if already granted.
+pub fn grant_live_updates(binary: &Path) -> io::Result<()> {
+    let binary = binary.canonicalize()?;
+    let getcap = system_tool("getcap")?;
+    grant_if_needed(
+        &binary,
+        &getcap,
+        || system_tool("pkexec"),
+        || system_tool("setcap"),
+    )
+}
+
 pub fn request(binary: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let binary = binary.canonicalize()?;
     let getcap = system_tool("getcap")?;
@@ -211,5 +236,25 @@ mod tests {
                 .to_string()
                 .contains("could not be verified")
         );
+    }
+
+    #[test]
+    fn grant_if_needed_skips_pkexec_when_capabilities_already_present() {
+        let _guard = exec_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("toged");
+        let pkexec = tool(dir.path(), "pkexec", "exit 127");
+        let getcap = tool(
+            dir.path(),
+            "getcap",
+            "printf '%s cap_dac_read_search,cap_sys_admin=ep\\n' \"$1\"",
+        );
+        grant_if_needed(
+            &binary,
+            &getcap,
+            || Ok(pkexec.clone()),
+            || Ok(PathBuf::from("setcap")),
+        )
+        .unwrap();
     }
 }

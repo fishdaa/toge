@@ -12,7 +12,9 @@ This guide describes the current checkout; see
 stable tag.
 
 For live filesystem updates, grant the extracted daemon's capabilities using
-the libcap tools: `sudo setcap cap_sys_admin,cap_dac_read_search+ep ./toged`.
+the libcap tools: `sudo setcap cap_sys_admin,cap_dac_read_search+ep ./toged`, or
+click **Enable live updates** in the in-app banner when `toge-slint` detects that
+live updates are unavailable (uses Polkit `pkexec` and restarts `toged`).
 Rebuilding or replacing the daemon removes these capabilities. See the
 [daemon guide](../toged/README.md#capabilities) for source-checkout setup.
 
@@ -68,9 +70,13 @@ toge-slint                # show the current window
 toge-slint --new-window   # open another search window
 toge-slint --toggle       # hide the current window, or show it again
 toge-slint --hide         # hide the current window
+toge-slint --background   # start in the tray/background without opening a window
 ```
 
-With no GUI running, show, new-window, and toggle start one; hide has no effect.
+With no GUI running, show, new-window, and toggle start one; hide has no effect;
+`--background` starts `toged` and keeps `toge-slint` running hidden in the tray with
+global shortcuts registered, without flashing a window on login (if a GUI instance is
+already running, `--background` leaves it unchanged).
 The commands can also be bound in a compositor (for example niri `spawn`). Ctrl+N
 opens a new window from inside the app. Each window has its own query, results, selection and
 daemon session; table sort and column widths are shared. Toggle acts on the most

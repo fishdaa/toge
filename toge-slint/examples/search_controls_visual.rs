@@ -5,6 +5,8 @@
     reason = "reuse the real app modules without launching its tray or portal integration"
 )]
 
+#[path = "../src/access.rs"]
+mod access;
 #[path = "../src/actions.rs"]
 mod actions;
 #[path = "../src/client.rs"]
