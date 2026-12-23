@@ -11,8 +11,10 @@ socket, persists index state, and keeps watch over indexed directories.
 - build or restore the on-disk index
 - answer query, streaming query, result session, status, save, reindex, and
   shutdown requests
-- watch indexed filesystems through fanotify, skipping its own state and config
-  directories and configured excludes
+- watch indexed directories using a hybrid watcher: `FanotifyWatcher` when
+  capabilities are available, automatically falling back to unprivileged
+  `InotifyWatcher` otherwise, skipping its own state and config directories and
+  configured excludes
 
 ## CLI
 
@@ -50,9 +52,21 @@ whose UID differs from its own.
 
 ### Capabilities
 
-Filesystem-wide fanotify marks need `cap_sys_admin` and `cap_dac_read_search`.
+`toged` automatically selects the best available Linux watcher at startup:
+
+1. **`FanotifyWatcher` (privileged auto-upgrade):** Preferred when `toged` has
+   `cap_sys_admin` and `cap_dac_read_search`. Uses `FAN_MARK_FILESYSTEM` (one
+   mark per filesystem) and a `DirHandleCache` to resolve parent directory
+   handles efficiently during event bursts.
+2. **`InotifyWatcher` (unprivileged default):** When `fanotify` returns
+   `EPERM`/`EACCES`, `toged` automatically falls back to recursive `inotify`
+   watches on configured roots (skipping hidden and excluded directories) and
+   marks the watcher healthy with zero extra privileges. If `inotify` hits the
+   kernel watch limit (`ENOSPC` / `fs.inotify.max_user_watches`), `toged`
+   reports the watcher as degraded and recommends enabling `fanotify`.
+
 Rebuilding the binary with Cargo drops file capabilities, so grant them again
-after each build:
+after each build when using `fanotify`:
 
 ```bash
 ./scripts/setcap-toged.sh target/debug/toged
@@ -109,12 +123,21 @@ Every response carries the session generation and totals. Fetches return at most
 1,024 rows, previews at most 256, and one reconcile at most 256 paths. The Slint
 client uses sessions for paging and sorting.
 
-Streams hold the index mutex to keep IDs, ordering, and totals consistent without
-copying the index. Other queries and watcher updates wait until the stream ends.
-Writes have a five-second stall timeout and a 60-second deadline checked during
-scanning and writing; sorted preparation may run before the next deadline check.
-Drop the connection to cancel. A transport error or deadline closes the stream;
-clients must receive the final summary before treating output as complete.
+## Concurrency and Locking
+
+The in-memory index sits behind an `RwLock` (`IndexLock`) with an atomic entry
+count and a separate status mutex:
+
+- Queries, streaming queries, result sessions, and index saves take shared read
+  locks and run concurrently without blocking each other or status polls.
+- Watcher updates, reconciliation batches, and metadata refreshes take brief
+  exclusive write locks.
+- Streams release the shared read lock between batches while writing to the
+  socket and follow concurrent removals via index epoch renumbering, so a slow
+  reader never stalls other queries or watcher updates. Writes have a 60-second
+  lock budget checked during scanning; drop the connection to cancel, and
+  clients must receive the final `StreamEvent::Done` summary before treating
+  output as complete.
 
 CLI output is written/flushed one batch at a time. Streamed exports use a temporary
 file and replace the destination only after successful completion.

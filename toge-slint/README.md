@@ -11,11 +11,15 @@ This guide describes the current checkout; see
 [Unreleased](../CHANGELOG.md#unreleased) for features added after the latest
 stable tag.
 
-For live filesystem updates, grant the extracted daemon's capabilities using
-the libcap tools: `sudo setcap cap_sys_admin,cap_dac_read_search+ep ./toged`, or
-click **Enable live updates** in the in-app banner when `toge-slint` detects that
-live updates are unavailable (uses Polkit `pkexec` and restarts `toged`).
-Rebuilding or replacing the daemon removes these capabilities. See the
+`toged` provides live filesystem updates out of the box via unprivileged
+`inotify` watches for normal user trees. For whole-filesystem (`/`) indexing or
+very large trees that exceed `fs.inotify.max_user_watches`, upgrade to
+`fanotify` by granting the daemon's capabilities with the libcap tools:
+`sudo setcap cap_sys_admin,cap_dac_read_search+ep ./toged`, or click
+**Enable live updates** in the in-app banner when `toge-slint` detects that
+live updates are unavailable (uses Polkit `pkexec` and restarts `toged`, or
+click **Dismiss** to hide the banner). Rebuilding or replacing the daemon
+removes these capabilities. See the
 [daemon guide](../toged/README.md#capabilities) for source-checkout setup.
 
 ```bash
@@ -100,11 +104,30 @@ No Node, WebKit or Qt is needed for the Slint build. Runtime file actions use
 
 Type the existing query syntax (`ext:pdf`, `folder:`, `path:src`, etc.). Search is
 initially debounced by 30 ms; Enter in the search field submits immediately.
-The filter selector offers Everything, Files, Folders, Audio, Documents,
-Pictures, Video, and Archives. Choosing a preset replaces existing file-type
-filters while preserving the other query terms. Custom extension filters are
-shown as Custom. Quoted literals and quoted filter values are preserved. The
-Case, Whole words, Path, and Regex controls are currently hidden; use the
+Click the clear (`×`) button inside the search field to clear the query and
+return focus to the search input. Pressing `Escape` dismisses any open overlay
+(query help, context menu, or inline rename) or clears a non-empty search query;
+pressing `Escape` a second time when the search field is empty hides/dismisses
+the window.
+
+The top toolbar provides:
+
+- **File type filter** (`Everything`, `Files`, `Folders`, `Audio`, `Documents`,
+  `Pictures`, `Video`, and `Archives`; choosing a preset replaces existing
+  file-type filters while preserving other query terms and quoted literals, and
+  custom extension filters appear as `Custom`)
+- **Toggle Preview** button to show or hide the right-hand preview pane (persisted
+  in `toge/slint-ui.toml`)
+- **Query Help (`?`)** popover with a built-in syntax reference
+- **Options** button to open the tabbed settings window
+
+While `toged` is building or loading its index on first run, `toge-slint` shows
+an indexing progress spinner and live status message until results are ready.
+If the watcher is degraded (for example if `inotify` exceeds
+`max_user_watches`), an in-app warning banner offers **Enable live updates**
+(via Polkit `pkexec`) or **Dismiss**.
+
+The Case, Whole words, Path, and Regex controls are currently hidden; use the
 equivalent query modifiers instead.
 The initial empty query lists indexed entries. Use Up/Down in the table, Enter
 or double-click to open, and Ctrl+L to return to the search field. Right-click a
@@ -232,17 +255,25 @@ query. Session requests have a 30-second read timeout; status checks have a
 two-second timeout and retry while the daemon is busy, within the readiness
 deadline.
 
-Options… opens a separate window for keyboard shortcuts. App shortcuts can be
-changed by clicking Record and pressing a key combination; they are saved to
-`toge/shortcuts.conf` under the active XDG configuration directory. Press Escape
-to cancel recording, or click Clear to disable a binding. Duplicate bindings in
-the same scope are rejected. Systemwide shortcuts for showing, hiding, toggling,
-and opening a new search window use the desktop Global Shortcuts portal when
-available. The desktop can grant a different key than the requested one; its
-shortcut settings are authoritative. On desktops without that portal, use the
-compositor commands above. For niri development launches, bind the saved key
-in `~/.config/niri/config.kdl` to the helper, which discovers the launcher's
-temporary socket for the active profile:
+**Options** (from the toolbar or tray menu) opens a separate tabbed
+`OptionsWindow` with three tabs:
+
+- **General**: toggle login autostart (`toge-slint --background` in
+  `$XDG_CONFIG_HOME/autostart/toge.desktop`) and daemon indexing options (such as
+  size and timestamp metadata indexing) saved to `toge/config.toml`.
+- **Folders**: add or remove watched indexing roots and exclusion rules in
+  `toge/config.toml` and trigger a reindex.
+- **Shortcuts**: manage app and global keyboard shortcuts. App shortcuts can be
+  changed by clicking Record and pressing a key combination; they are saved to
+  `toge/shortcuts.conf` under the active XDG configuration directory. Press Escape
+  to cancel recording, or click Clear to disable a binding. Duplicate bindings in
+  the same scope are rejected. Systemwide shortcuts for showing, hiding, toggling,
+  and opening a new search window use the desktop Global Shortcuts portal when
+  available. The desktop can grant a different key than the requested one; its
+  shortcut settings are authoritative. On desktops without that portal, use the
+  compositor commands above. For niri development launches, bind the saved key
+  in `~/.config/niri/config.kdl` to the helper, which discovers the launcher's
+  temporary socket for the active profile:
 
 ```kdl
 Ctrl+F10 { spawn "python3" "/path/to/toge/scripts/toggle-slint-dev.py"; }
@@ -250,8 +281,6 @@ Ctrl+F10 { spawn "python3" "/path/to/toge/scripts/toggle-slint-dev.py"; }
 
 Use the absolute checkout path in the binding. `TOGE_DEV_PROFILE` selects a
 nondefault development profile. Niri handles the key even while Toge is hidden.
-Autostart, diagnostics, and installer packages are not yet implemented; edit
-daemon configuration in its configuration file.
 
 Slint is used under its Royalty-free Desktop, Mobile, and Web Applications license;
 the About dialog includes the `AboutSlint` attribution. See

@@ -1,5 +1,8 @@
 """Exercise installation against isolated homes and a release-like bundle."""
+import os
 import pathlib
+import pty
+import select
 import shutil
 import subprocess
 import tempfile
@@ -33,17 +36,34 @@ class InstallTest(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def run_script(self, name, *args):
-        return subprocess.run([str(self.bundle / name), '--prefix', str(self.prefix), *args], cwd=self.bundle, env=self.env, text=True, capture_output=True, check=True)
+    def run_script(self, name, *args, env=None):
+        return subprocess.run(
+            [str(self.bundle / name), '--prefix', str(self.prefix), *args],
+            cwd=self.bundle,
+            env=env or self.env,
+            text=True,
+            capture_output=True,
+            check=True,
+        )
 
     def test_install_bundle_autostart_and_uninstall_preserves_user_data(self):
         self.run_script('install.sh', '--no-caps', '--yes')
         for name in ('toge', 'toged', 'toge-slint'):
             self.assertTrue((self.prefix / 'bin' / name).is_file())
         self.assertTrue((self.data / 'icons/hicolor/scalable/apps/toge.svg').is_file())
-        self.assertIn('Exec=' + str(self.prefix / 'bin/toge-slint'), (self.data / 'applications/toge.desktop').read_text())
-        self.assertIn('--hide', (self.config / 'autostart/toge.desktop').read_text())
-        (self.config / 'toge').mkdir(); (self.config / 'toge/user.toml').write_text('keep')
+        self.assertIn(
+            'Exec=' + str(self.prefix / 'bin/toge-slint'),
+            (self.data / 'applications/toge.desktop').read_text(),
+        )
+        self.assertIn(
+            'Exec=' + str(self.prefix / 'bin/toge-slint') + ' --background',
+            (self.config / 'autostart/toge.desktop').read_text(),
+        )
+        cfg_text = (self.config / 'toge/config.toml').read_text()
+        self.assertIn('[index]\nsize = false\n', cfg_text)
+        self.assertIn(f'[roots]\nauto_detect = false\ninclude = ["{self.home}"]\n', cfg_text)
+
+        (self.config / 'toge/user.toml').write_text('keep')
         (self.home / '.local/state/toge').mkdir(parents=True)
         self.run_script('uninstall.sh')
         self.assertTrue((self.config / 'toge/user.toml').exists())
@@ -55,6 +75,89 @@ class InstallTest(unittest.TestCase):
     def test_no_autostart(self):
         self.run_script('install.sh', '--no-caps', '--yes', '--no-autostart')
         self.assertFalse((self.config / 'autostart/toge.desktop').exists())
+
+    def test_roots_and_index_size_write_config_and_preserve_existing(self):
+        self.run_script(
+            'install.sh',
+            '--roots',
+            '/srv/media, /opt/docs',
+            '--index-size',
+            '--yes',
+        )
+        cfg = self.config / 'toge/config.toml'
+        cfg_text = cfg.read_text()
+        self.assertIn('[index]\nsize = true\n', cfg_text)
+        self.assertIn('include = ["/srv/media", "/opt/docs"]\n', cfg_text)
+
+        # Re-running with --yes and no explicit config flags preserves existing config.toml.
+        cfg.write_text('# custom user config\n[index]\nsize = false\n')
+        self.run_script('install.sh', '--yes')
+        self.assertEqual(cfg.read_text(), '# custom user config\n[index]\nsize = false\n')
+
+        # Explicitly passing --roots updates config.toml.
+        self.run_script('install.sh', '--roots', '/data', '--yes')
+        updated = cfg.read_text()
+        self.assertIn('[index]\nsize = false\n', updated)
+        self.assertIn('include = ["/data"]\n', updated)
+
+    def test_watcher_inotify_skips_setcap_and_fanotify_invokes_it(self):
+        fake_bin = self.root / 'fake-bin'
+        fake_bin.mkdir()
+        marker = self.root / 'cap-calls.log'
+        for tool in ('setcap', 'sudo', 'pkexec'):
+            shim = fake_bin / tool
+            shim.write_text(
+                f'#!/bin/sh\necho "{tool} $*" >> "{marker}"\nexit 0\n'
+            )
+            shim.chmod(0o755)
+        env = dict(self.env, PATH=f'{fake_bin}:/usr/bin:/bin')
+
+        # Default and explicit --watcher inotify must not invoke setcap/sudo/pkexec.
+        self.run_script('install.sh', '--watcher', 'inotify', '--yes', env=env)
+        self.assertFalse(marker.exists(), 'inotify mode must skip setcap/sudo/pkexec')
+
+        # Explicit --watcher fanotify without --no-caps invokes sudo setcap under --yes.
+        self.run_script('install.sh', '--watcher', 'fanotify', '--yes', env=env)
+        self.assertTrue(marker.exists(), 'fanotify mode should attempt capability grant')
+        self.assertIn('setcap cap_sys_admin,cap_dac_read_search+ep', marker.read_text())
+
+    def test_interactive_setup_prompts_and_writes_config(self):
+        master_fd, slave_fd = pty.openpty()
+        proc = subprocess.Popen(
+            [str(self.bundle / 'install.sh'), '--prefix', str(self.prefix), '--no-caps'],
+            cwd=self.bundle,
+            env=self.env,
+            stdin=slave_fd,
+            stdout=slave_fd,
+            stderr=slave_fd,
+            close_fds=True,
+        )
+        os.close(slave_fd)
+        try:
+            answers = b'/tmp/projects,/tmp/notes\n1\nn\ny\n'
+            os.write(master_fd, answers)
+            chunks = []
+            while True:
+                rlist, _, _ = select.select([master_fd], [], [], 5.0)
+                if not rlist:
+                    break
+                try:
+                    data = os.read(master_fd, 4096)
+                except OSError:
+                    break
+                if not data:
+                    break
+                chunks.append(data)
+            rc = proc.wait(timeout=5)
+        finally:
+            os.close(master_fd)
+
+        output = b''.join(chunks).decode('utf-8', errors='replace')
+        self.assertEqual(rc, 0, f'interactive install failed:\n{output}')
+        self.assertFalse((self.config / 'autostart/toge.desktop').exists())
+        cfg_text = (self.config / 'toge/config.toml').read_text()
+        self.assertIn('[index]\nsize = true\n', cfg_text)
+        self.assertIn('include = ["/tmp/projects", "/tmp/notes"]\n', cfg_text)
 
 
 if __name__ == '__main__':

@@ -23,8 +23,8 @@ use toge_core::ipc::{
 use toge_core::matcher::{QueryMatcher, candidate_ids, match_query};
 use toge_core::query::Query;
 use toge_core::sort::{OrderCache, SortKey};
-use toge_core::sys::FsWatcher;
-use toge_core::sys::{FanotifyWatcher, WatchEvent};
+use toge_core::sys::inotify::is_watch_limit_error;
+use toge_core::sys::{FanotifyWatcher, FsWatcher, InotifyWatcher, WatchEvent};
 use toge_core::walker::{
     Excludes, excluded_under_roots, has_hidden_ancestor_dir, is_hidden_dir_path, reconcile_live,
     walk,
@@ -169,7 +169,7 @@ struct WatcherStatus {
 }
 
 const WATCHER_LOG_LIMIT: usize = 50;
-const WATCHER_REMEDIATION: &str = "Live updates unavailable: fanotify setup failed. Run `sudo setcap cap_sys_admin,cap_dac_read_search+ep <path-to-toged>` (the `toged` beside your Toge binaries, or `$(command -v toged)`), then restart Toge.";
+const WATCHER_REMEDIATION: &str = "Live updates unavailable: watcher setup failed. Enable fanotify with `sudo setcap cap_sys_admin,cap_dac_read_search+ep <path-to-toged>` (the `toged` beside your Toge binaries, or `$(command -v toged)`), then restart Toge.";
 
 fn append_watcher_log(st: &mut StatusState, message: impl Into<String>) {
     let timestamp = current_unix_time();
@@ -583,10 +583,16 @@ fn mark_watcher_unavailable_locked(st: &mut StatusState, detail: &str) {
     st.watcher.is_healthy = false;
     st.watcher.watch_failure_count = st.watcher.watch_failure_count.max(1);
     st.status = DaemonStatus::Ready;
-    st.status_message = WATCHER_REMEDIATION.to_string();
+    st.status_message = if detail.is_empty() {
+        WATCHER_REMEDIATION.to_string()
+    } else {
+        format!(
+            "Live updates unavailable: {detail}. Enable fanotify with `sudo setcap cap_sys_admin,cap_dac_read_search+ep <path-to-toged>` (the `toged` beside your Toge binaries, or `$(command -v toged)`), then restart Toge."
+        )
+    };
     append_watcher_log(
         st,
-        format!("fanotify setup failed: {detail}; {WATCHER_REMEDIATION}"),
+        format!("watcher setup failed: {detail}; {WATCHER_REMEDIATION}"),
     );
 }
 
@@ -605,30 +611,161 @@ fn status_response(st: &StatusState, indexed_count: usize) -> StatusResponse {
     }
 }
 
-fn install_watches(watcher: &mut FanotifyWatcher, dirs: &[PathBuf]) -> WatcherStatus {
-    let mut watcher_status = WatcherStatus {
-        watched_dir_count: 0,
-        watch_failure_count: 0,
-        ..WatcherStatus::default()
-    };
+enum ActiveWatcher {
+    Fanotify(FanotifyWatcher),
+    Inotify(InotifyWatcher),
+}
 
-    for dir in dirs {
-        match watcher.watch(dir) {
-            Ok(()) => {}
-            Err(error) => {
-                watcher_status.watch_failure_count += 1;
-                eprintln!(
-                    "Failed to install fanotify filesystem watch for {}: {}",
-                    dir.display(),
-                    error
-                );
-            }
+impl ActiveWatcher {
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::Fanotify(_) => "fanotify",
+            Self::Inotify(_) => "inotify",
+        }
+    }
+}
+
+impl FsWatcher for ActiveWatcher {
+    fn watch(&mut self, path: &Path) -> io::Result<()> {
+        match self {
+            Self::Fanotify(watcher) => watcher.watch(path),
+            Self::Inotify(watcher) => watcher.watch(path),
         }
     }
 
-    watcher_status.watched_dir_count = watcher.fs_count();
-    watcher_status.is_healthy = watcher_status.watch_failure_count == 0;
-    watcher_status
+    fn unwatch(&mut self, path: &Path) -> io::Result<()> {
+        match self {
+            Self::Fanotify(watcher) => watcher.unwatch(path),
+            Self::Inotify(watcher) => watcher.unwatch(path),
+        }
+    }
+
+    fn poll_events(&mut self) -> io::Result<Vec<WatchEvent>> {
+        match self {
+            Self::Fanotify(watcher) => watcher.poll_events(),
+            Self::Inotify(watcher) => watcher.poll_events(),
+        }
+    }
+}
+
+struct InitializedWatcher {
+    watcher: ActiveWatcher,
+    status: WatcherStatus,
+    log_message: String,
+}
+
+fn is_permission_error(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::PermissionDenied
+        || matches!(err.raw_os_error(), Some(libc::EPERM | libc::EACCES))
+}
+
+fn init_inotify_watcher(
+    dirs: &[PathBuf],
+    excludes: Excludes,
+) -> Result<InitializedWatcher, String> {
+    let mut watcher = InotifyWatcher::new(excludes).map_err(|err| {
+        if is_watch_limit_error(&err) {
+            format!(
+                "inotify watch limit reached ({err}); increase fs.inotify.max_user_watches or enable fanotify"
+            )
+        } else {
+            format!("inotify initialization error: {err}")
+        }
+    })?;
+
+    for dir in dirs {
+        if let Err(err) = watcher.watch(dir) {
+            if is_watch_limit_error(&err) {
+                return Err(format!(
+                    "inotify watch limit exceeded while watching {} (fs.inotify.max_user_watches); enable fanotify for large directory trees",
+                    dir.display()
+                ));
+            }
+            return Err(format!(
+                "failed to watch {} with inotify: {err}",
+                dir.display()
+            ));
+        }
+    }
+
+    let count = watcher.watch_count();
+    Ok(InitializedWatcher {
+        watcher: ActiveWatcher::Inotify(watcher),
+        status: WatcherStatus {
+            is_healthy: true,
+            watched_dir_count: count,
+            watch_failure_count: 0,
+            watch_overflow_count: 0,
+        },
+        log_message: format!("Watching {count} directories with inotify (unprivileged)"),
+    })
+}
+
+fn init_watcher(dirs: &[PathBuf], excludes: Excludes) -> Result<InitializedWatcher, String> {
+    init_watcher_with(dirs, excludes, FanotifyWatcher::new)
+}
+
+fn init_watcher_with(
+    dirs: &[PathBuf],
+    excludes: Excludes,
+    try_fanotify: impl FnOnce() -> io::Result<FanotifyWatcher>,
+) -> Result<InitializedWatcher, String> {
+    match try_fanotify() {
+        Ok(mut fanotify) => {
+            let mut perm_denied = false;
+            let mut failures = 0usize;
+            let mut last_err = None;
+
+            for dir in dirs {
+                if let Err(err) = fanotify.watch(dir) {
+                    if is_permission_error(&err) {
+                        perm_denied = true;
+                        break;
+                    }
+                    failures += 1;
+                    eprintln!(
+                        "Failed to install fanotify filesystem watch for {}: {}",
+                        dir.display(),
+                        err
+                    );
+                    last_err = Some(err.to_string());
+                }
+            }
+
+            if perm_denied {
+                return init_inotify_watcher(dirs, excludes);
+            }
+
+            if failures == 0 {
+                return Ok(InitializedWatcher {
+                    status: WatcherStatus {
+                        is_healthy: true,
+                        watched_dir_count: fanotify.fs_count(),
+                        watch_failure_count: 0,
+                        watch_overflow_count: 0,
+                    },
+                    watcher: ActiveWatcher::Fanotify(fanotify),
+                    log_message: "using fanotify filesystem watcher".to_string(),
+                });
+            }
+
+            Err(last_err.unwrap_or_else(|| "fanotify watch setup failed".into()))
+        }
+        Err(err) if is_permission_error(&err) => init_inotify_watcher(dirs, excludes),
+        Err(err) => Err(format!("fanotify initialization error: {err}")),
+    }
+}
+
+fn mark_watcher_ready(daemon: &Daemon, watcher_status: WatcherStatus, log_message: String) {
+    let mut st = daemon.status();
+    st.watcher = watcher_status;
+    st.status = DaemonStatus::Ready;
+    st.status_message = format!(
+        "Indexed {} entries in {}ms",
+        daemon.index.count(),
+        st.build_duration_ms
+    );
+    append_watcher_log(&mut st, log_message);
 }
 
 fn handle_request(req: Request, state_dir: &Path, config: &Config, daemon: &Daemon) -> Response {
@@ -1698,8 +1835,11 @@ fn apply_change(
             index_created_path(index, to, Path::new(to).is_dir(), config);
         }
         IndexChange::Overflow => {
-            eprintln!("fanotify queue overflow — some events may have been lost");
-            log.push("overflow: fanotify queue overflow — some events may have been lost".into());
+            eprintln!("filesystem watcher queue overflow — some events may have been lost");
+            log.push(
+                "overflow: filesystem watcher queue overflow — some events may have been lost"
+                    .into(),
+            );
             return true;
         }
     }
@@ -1747,7 +1887,7 @@ fn start_watcher(
     config: Config,
 ) -> Option<String> {
     let spawn_result = thread::Builder::new()
-        .name("fanotify-watcher".into())
+        .name("fs-watcher".into())
         .spawn(move || {
             loop {
                 if daemon.status().status == DaemonStatus::StartingWatcher {
@@ -1756,36 +1896,24 @@ fn start_watcher(
                 thread::sleep(std::time::Duration::from_millis(100));
             }
 
-            let mut watcher = match FanotifyWatcher::new() {
-                Ok(watcher) => watcher,
-                Err(e) => {
-                    eprintln!("Failed to create fanotify watcher: {e}");
-                    mark_watcher_unavailable(&daemon, &format!("initialization error: {e}"));
+            let dirs = discover_roots(&config);
+            let excludes = index_excludes(&config);
+            let InitializedWatcher {
+                mut watcher,
+                status: watcher_status,
+                log_message,
+            } = match init_watcher(&dirs, excludes.clone()) {
+                Ok(initialized) => initialized,
+                Err(detail) => {
+                    eprintln!("Failed to initialize filesystem watcher: {detail}");
+                    mark_watcher_unavailable(&daemon, &detail);
                     return;
                 }
             };
 
-            let dirs = discover_roots(&config);
-            let scope = WatchScope::new(&dirs, index_excludes(&config), &state_dir, &config_dir);
+            let scope = WatchScope::new(&dirs, excludes, &state_dir, &config_dir);
             let resync = Arc::new(Mutex::new(Resync::default()));
-            let watcher_status = install_watches(&mut watcher, &dirs);
-            {
-                let mut st = daemon.status();
-                st.watcher = watcher_status;
-                if st.watcher.is_healthy {
-                    st.status = DaemonStatus::Ready;
-                    st.status_message = format!(
-                        "Indexed {} entries in {}ms",
-                        daemon.index.count(),
-                        st.build_duration_ms
-                    );
-                    append_watcher_log(&mut st, "using fanotify filesystem watcher");
-                } else {
-                    st.status = DaemonStatus::Ready;
-                    st.status_message = WATCHER_REMEDIATION.to_string();
-                    append_watcher_log(&mut st, WATCHER_REMEDIATION);
-                }
-            }
+            mark_watcher_ready(&daemon, watcher_status, log_message);
 
             loop {
                 let events = match watcher.poll_events() {
@@ -1795,7 +1923,13 @@ fn start_watcher(
                             thread::sleep(std::time::Duration::from_millis(100));
                             continue;
                         }
-                        eprintln!("fanotify poll error: {e}");
+                        if is_watch_limit_error(&e) {
+                            let detail = "inotify watch limit exceeded while watching new subdirectory (fs.inotify.max_user_watches); enable fanotify for large directory trees";
+                            eprintln!("{detail}");
+                            mark_watcher_unavailable(&daemon, detail);
+                            return;
+                        }
+                        eprintln!("{} poll error: {e}", watcher.kind());
                         thread::sleep(std::time::Duration::from_secs(1));
                         continue;
                     }
@@ -1816,7 +1950,7 @@ fn start_watcher(
     // Reported to start_index, which marks the daemon Ready once the index is
     // served; marking it here would be undone by the StartingWatcher hand-off.
     spawn_result.err().map(|error| {
-        eprintln!("Failed to spawn fanotify watcher thread: {error}");
+        eprintln!("Failed to spawn filesystem watcher thread: {error}");
         format!("thread spawn error: {error}")
     })
 }

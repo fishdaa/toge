@@ -14,11 +14,11 @@ name = "toge_core"
 [features]
 default = []
 # Enable only if raw FFI declarations are not used; otherwise pure stdlib.
-use_libc = ["libc"]
+use_libc = []
 
 [dependencies]
 # 0-1 external dependency rule. libc is optional; raw FFI is preferred.
-libc = { version = "0.2", optional = true }
+libc = "0.2"
 # Regex engine for the regex: modifier and -r flag (single approved external dep)
 regex = "1"
 # Vectorised byte search for case-insensitive substring scans (already pulled in by regex)

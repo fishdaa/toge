@@ -1,6 +1,6 @@
 # Toge File Search
 
-Search the [toge](https://github.com/fishdaa/needle) file index from the
+Search the [toge](https://github.com/fishdaa/toge) file index from the
 Noctalia launcher. The toge daemon keeps the index up to date, so results show
 up as you type, even across hundreds of thousands of files.
 
