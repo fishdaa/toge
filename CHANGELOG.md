@@ -6,11 +6,23 @@ The format is based on Keep a Changelog and the project follows Semantic Version
 
 ## [Unreleased]
 
+## [0.2.4] - 2026-12-23
+
+### Added
+
+- **Linux installer & desktop integration (#55, #59):** Bundled `install.sh` (local tarball and one-line remote install with SHA-256 verification), `uninstall.sh`, `.desktop` launcher entry, SVG icon, and interactive setup prompting for watch directories, watcher mode (`inotify` vs `fanotify`), login autostart (`toge-slint --background`), and size indexing.
+- **Unprivileged hybrid watcher (#59):** Pure-`libc` `InotifyWatcher` fallback when `toged` starts without `fanotify` capabilities, giving first-time users live updates out of the box while keeping automatic `FanotifyWatcher` upgrade for `/` or large trees.
+- **First-run & daily-use Slint UI (#56, #57, #59):** Live initial-indexing spinner/status, in-app "Live updates off" banner with verified sibling-only Polkit capability grants, `toge-slint --background` tray startup, main-window toolbar (Toggle Preview, Query Help `?`, Options), search Clear (`×`) and double-`Escape`, expanded tabbed `OptionsWindow` (General / Folders / Shortcuts), context-menu shortcut hints, and version display in `AboutWindow`.
+
 ### Changed
 
-- **Search-as-you-type latency:** The Slint client opens a result session directly and receives its first page inline, using one connection and one request per search instead of three and four. It checks on or starts the daemon only when opening fails, and falls back to the previous requests with an older daemon still running after an update. The typing delay drops from 100 ms to 30 ms.
-- Provisional results appear only for searches that take longer than about 15 ms, so fast searches no longer flash unsorted rows.
-- The Slint client no longer wakes its UI every second while results and index status are unchanged.
+- **UI-to-daemon search latency (#54):** Direct session open with inline first page (`OpenSessionPage`), deferred 15 ms preview emission, 30 ms typing debounce, cached `config.toml` metadata, and zero idle UI wakeups — cutting typed search latency from ~102–129 ms to ~31–58 ms and per-search IPC from 3 connections / 4 requests to 1 / 1.
+- Updated `README.md` and crate guides with Quick Install instructions, a query syntax quick reference, hybrid watcher documentation, and current repository links (#55, #59).
+
+### Fixed
+
+- Properly escape and parse `#`, `,`, `"`, and `\` inside `config.toml` string arrays, reload `toged` when saving configuration changes from `OptionsWindow`, and quote desktop `Exec=` paths containing spaces (#57, #59).
+- Preserve `inotify` watch descriptors across same-batch directory delete/recreate and repair recursive watch coverage on `IN_Q_OVERFLOW` (#59).
 
 ## [0.2.3] - 2026-12-22
 
@@ -200,7 +212,8 @@ This version was released without a Git tag.
 - Initial public workspace structure for `needle-core`, `needled`, and `ndl`
 - Initial open source project scaffolding
 
-[Unreleased]: https://github.com/fishdaa/needle/compare/v0.2.3...HEAD
+[Unreleased]: https://github.com/fishdaa/toge/compare/v0.2.4...HEAD
+[0.2.4]: https://github.com/fishdaa/toge/compare/v0.2.3...v0.2.4
 [0.2.3]: https://github.com/fishdaa/needle/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/fishdaa/needle/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/fishdaa/needle/compare/v0.2.0...v0.2.1
