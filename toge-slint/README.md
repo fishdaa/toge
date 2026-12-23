@@ -122,7 +122,7 @@ The top toolbar provides:
   updates it)
 - **Toggle Preview** button (Alt+P) to show or hide the right-hand preview pane
   (persisted in `toge/slint-ui.toml`)
-- **Query Help (`?`)** popover with a built-in syntax reference
+- **Query Help** (`ⓘ`) popover with a built-in syntax reference
 - **Options** button (Ctrl+,) to open the tabbed settings window
 
 Matched text is tinted in the Name column, and in the Path column when `path:` is

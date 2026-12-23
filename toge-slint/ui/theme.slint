@@ -1,0 +1,57 @@
+import { Palette } from "std-widgets.slint";
+
+// Colors and radii shared by every window. Name what a color is for; do not
+// branch on `is-dark` outside this file.
+export global Theme {
+    private property <color> bg: Palette.background;
+    out property <bool> is-dark: Palette.color-scheme == ColorScheme.dark
+        || (Palette.color-scheme == ColorScheme.unknown && bg.red < 128);
+
+    // Surfaces, from the window background up.
+    out property <color> canvas: is-dark ? #181a1f : #f6f7f9;
+    out property <color> surface: is-dark ? #1f2229 : #ffffff;
+    out property <color> elevated: is-dark ? #262a33 : #eef0f4;
+    out property <color> input-bg: is-dark ? #14161a : #ffffff;
+
+    // Translucent, so they can tint whatever is underneath.
+    out property <color> hover: is-dark ? #ffffff0e : #0000000c;
+    out property <color> selected: is-dark ? #3daee930 : #1d7cd121;
+    out property <color> selected-border: is-dark ? #3daee97a : #1d7cd16b;
+
+    out property <color> border: is-dark ? #2e333e : #d7dce3;
+    out property <color> divider: is-dark ? #272b35 : #e3e7ed;
+
+    out property <color> text: is-dark ? #e6ebf1 : #1c2128;
+    out property <color> text-secondary: is-dark ? #a9b2be : #4b5563;
+    out property <color> text-muted: is-dark ? #76808f : #6e7785;
+
+    out property <color> accent: is-dark ? #3daee9 : #1d7cd1;
+    out property <color> accent-fg: is-dark ? #0b1620 : #ffffff;
+    out property <color> accent-soft: is-dark ? #3daee924 : #1d7cd11c;
+
+    // Parts of a result or preview that match the query.
+    out property <color> highlight-bg: is-dark ? #f5c2423d : #f5b02747;
+    out property <color> highlight-fg: is-dark ? #ffd970 : #7a4b00;
+
+    out property <color> status-ok: is-dark ? #3fb950 : #1a7f37;
+    out property <color> status-ok-bg: is-dark ? #3fb95024 : #1a7f371c;
+    out property <color> status-warn: is-dark ? #d29922 : #9a6700;
+    out property <color> status-warn-bg: is-dark ? #d2992224 : #9a67001c;
+    out property <color> status-err: is-dark ? #f85149 : #cf222e;
+    out property <color> status-err-bg: is-dark ? #f8514924 : #cf222e1c;
+
+    out property <length> radius-sm: 4px;
+    out property <length> radius-md: 6px;
+    out property <length> radius-lg: 8px;
+
+    // 0 = System, 1 = Light, 2 = Dark.
+    public function set-mode(mode: int) {
+        if (mode == 1) {
+            Palette.color-scheme = ColorScheme.light;
+        } else if (mode == 2) {
+            Palette.color-scheme = ColorScheme.dark;
+        } else {
+            Palette.color-scheme = ColorScheme.unknown;
+        }
+    }
+}

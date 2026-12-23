@@ -1,0 +1,72 @@
+export struct PreviewToken {
+    text: string,
+    column: int,
+    color: color,
+}
+export struct PreviewLine {
+    number: int,
+    text: string,
+    tokens: [PreviewToken],
+}
+// One child of a previewed folder or archive.
+export struct PreviewEntry {
+    name: string,
+    detail: string,
+    folder: bool,
+}
+
+export struct ShortcutEntry {
+    id: string,
+    label: string,
+    binding: string,
+    // What the desktop granted for a systemwide shortcut; empty when nothing was.
+    desktop: string,
+}
+
+// One line of the Diagnostics tab; `warning` marks something degraded.
+export struct DiagnosticRow {
+    label: string,
+    value: string,
+    warning: bool,
+}
+export struct DiagnosticSection {
+    title: string,
+    rows: [DiagnosticRow],
+}
+
+// Shortcut text shown beside the results context menu items.
+export struct ContextMenuHints {
+    open: string,
+    copy-path: string,
+    cut: string,
+    copy: string,
+    rename: string,
+    delete: string,
+    delete-permanently: string,
+    properties: string,
+}
+
+// One line of the batch rename preview.
+export struct BatchRenameEntry {
+    before: string,
+    after: string,
+    changed: bool,
+    // Why this item cannot be renamed; empty when it can.
+    problem: string,
+}
+
+// A matched part of a cell, and the cell's text up to the end of that part.
+export struct MatchSpan {
+    through: string,
+    text: string,
+}
+
+export struct BookmarkEntry {
+    name: string,
+    query: string,
+}
+
+export struct CompletionEntry {
+    label: string,
+    description: string,
+}
