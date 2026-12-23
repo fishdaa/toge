@@ -398,7 +398,7 @@ fn bookmark_names(ui: &AppWindow) -> Vec<String> {
 /// Amber pixels in a column of the table: the highlight over either background.
 fn tint(x: std::ops::Range<usize>, y: std::ops::Range<usize>) -> usize {
     offscreen::count(x, y, |p| {
-        i32::from(p.r) - i32::from(p.b) > 45 && i32::from(p.r) - i32::from(p.g) < 90
+        i32::from(p.r) - i32::from(p.b) > 30 && i32::from(p.r) - i32::from(p.g) < 90
     })
 }
 

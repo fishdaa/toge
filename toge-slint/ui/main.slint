@@ -1,1336 +1,14 @@
-import { VerticalBox, LineEdit, Button, CheckBox, ComboBox, StandardTableView, AboutSlint, Palette, ScrollView, ListView, Spinner } from "std-widgets.slint";
+import { LineEdit, Button, ComboBox, ScrollView, ListView, Spinner } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { PreviewLine, PreviewEntry, DiagnosticRow, ContextMenuHints, BatchRenameEntry, MatchSpan, BookmarkEntry, CompletionEntry } from "types.slint";
+import { SearchResultsTable, CellHighlights, ToolbarButton, IconButton, BookmarkRow, SyntaxHelpRow, ContextMenuItem } from "components.slint";
+import { PropertiesDialog, BatchRenameDialog } from "dialogs.slint";
 
-export global Theme {
-    private property <color> bg: Palette.background;
-    out property <bool> is-dark: Palette.color-scheme == ColorScheme.dark
-        || (Palette.color-scheme == ColorScheme.unknown && bg.red < 128);
-
-    public function set-mode(mode: int) {
-        if (mode == 1) {
-            Palette.color-scheme = ColorScheme.light;
-        } else if (mode == 2) {
-            Palette.color-scheme = ColorScheme.dark;
-        } else {
-            Palette.color-scheme = ColorScheme.unknown;
-        }
-    }
-}
-
-component SearchResultsTable inherits StandardTableView {
-    // Columns keep their widths and scroll horizontally at narrow sizes.
-    min-width: 220px;
-}
-
-export struct PreviewToken {
-    text: string,
-    column: int,
-    color: color,
-}
-export struct PreviewLine {
-    number: int,
-    text: string,
-    tokens: [PreviewToken],
-}
-// One child of a previewed folder or archive.
-export struct PreviewEntry {
-    name: string,
-    detail: string,
-    folder: bool,
-}
-
-export struct ShortcutEntry {
-    id: string,
-    label: string,
-    binding: string,
-    // What the desktop granted for a systemwide shortcut; empty when nothing was.
-    desktop: string,
-}
-
-// One line of the Diagnostics tab; `warning` marks something degraded.
-export struct DiagnosticRow {
-    label: string,
-    value: string,
-    warning: bool,
-}
-export struct DiagnosticSection {
-    title: string,
-    rows: [DiagnosticRow],
-}
-
-// Shortcut text shown beside the results context menu items.
-export struct ContextMenuHints {
-    open: string,
-    copy-path: string,
-    cut: string,
-    copy: string,
-    rename: string,
-    delete: string,
-    delete-permanently: string,
-    properties: string,
-}
-
-// One line of the batch rename preview.
-export struct BatchRenameEntry {
-    before: string,
-    after: string,
-    changed: bool,
-    // Why this item cannot be renamed; empty when it can.
-    problem: string,
-}
-
-// A matched part of a cell, and the cell's text up to the end of that part.
-export struct MatchSpan {
-    through: string,
-    text: string,
-}
-
-export struct BookmarkEntry {
-    name: string,
-    query: string,
-}
-
-export struct CompletionEntry {
-    label: string,
-    description: string,
-}
-
-// Tints the matched parts of one table cell. The cell's text is drawn by the
-// table; measuring the same text here finds where each match sits.
-component CellHighlights inherits Rectangle {
-    in property <[MatchSpan]> spans;
-    clip: true;
-    for span in root.spans: Rectangle {
-        // Trailing spaces are not measured, so both texts end at the match.
-        x: through.preferred-width - matched.preferred-width;
-        y: (parent.height - self.height) / 2;
-        width: matched.preferred-width;
-        height: matched.preferred-height + 2px;
-        border-radius: 2px;
-        background: Theme.is-dark ? #ffc83d59 : #f0a00040;
-        through := Text { text: span.through; visible: false; accessible-role: none; }
-        matched := Text { text: span.text; visible: false; accessible-role: none; }
-    }
-}
-
-component ToolbarButton {
-    in property <string> accessible-name;
-    in property <bool> active: false;
-    in property <bool> enabled: true;
-    callback clicked;
-    height: 34px;
-    accessible-role: button;
-    accessible-label: root.accessible-name;
-
-    focus-scope := FocusScope {
-        width: 100%; height: 100%;
-        enabled: root.enabled;
-        key-pressed(event) => {
-            if (root.enabled && (event.text == Key.Return || event.text == " ")) {
-                root.clicked();
-                return accept;
-            }
-            return reject;
-        }
-    }
-
-    Rectangle {
-        width: 100%; height: 100%;
-        border-radius: 4px;
-        border-width: 1px;
-        border-color: focus-scope.has-focus
-            ? Palette.accent-background
-            : root.active
-                ? Palette.accent-background
-                : Palette.border;
-        background: root.active
-            ? Palette.accent-background
-            : Palette.foreground;
-        opacity: !root.enabled
-            ? 0.03
-            : root.active
-                ? (touch.has-hover ? 0.24 : 0.16)
-                : (touch.has-hover ? 0.10 : 0.03);
-    }
-
-    Rectangle {
-        width: 100%; height: 100%;
-        border-radius: 4px;
-        border-width: focus-scope.has-focus ? 1.5px : 1px;
-        border-color: focus-scope.has-focus || root.active
-            ? Palette.accent-background
-            : Palette.border;
-        background: transparent;
-        @children
-    }
-
-    touch := TouchArea {
-        width: 100%; height: 100%;
-        enabled: root.enabled;
-        mouse-cursor: root.enabled ? pointer : default;
-        clicked => { root.clicked(); }
-    }
-}
-
-
-component BookmarkRow {
-    in property <BookmarkEntry> bookmark;
-    callback applied;
-    callback deleted;
-    height: 44px;
-    accessible-role: button;
-    accessible-label: "Apply bookmark " + root.bookmark.name;
-    accessible-action-default => { root.applied(); }
-    focus-scope := FocusScope {
-        width: parent.width - 36px; height: 100%;
-        x: 0px;
-        key-pressed(event) => {
-            if (event.text == Key.Return || event.text == " ") { root.applied(); return accept; }
-            if (event.text == Key.Delete) { root.deleted(); return accept; }
-            return reject;
-        }
-        Rectangle {
-            border-radius: 4px;
-            border-width: focus-scope.has-focus ? 1.5px : 0px;
-            border-color: Palette.accent-background;
-            Rectangle {
-                border-radius: 4px;
-                background: Palette.foreground;
-                opacity: touch.has-hover ? 0.10 : 0.0;
-            }
-        }
-        touch := TouchArea {
-            mouse-cursor: pointer;
-            clicked => { root.applied(); }
-        }
-        VerticalLayout {
-            padding-left: 8px; padding-right: 8px;
-            alignment: center;
-            spacing: 2px;
-            Text {
-                text: root.bookmark.name; overflow: elide;
-                font-weight: 600; color: Palette.foreground;
-            }
-            Text {
-                text: root.bookmark.query; overflow: elide;
-                font-size: 11px; color: Palette.foreground; opacity: 0.65;
-            }
-        }
-    }
-    ToolbarButton {
-        x: parent.width - 30px;
-        y: (parent.height - self.height) / 2;
-        width: 28px; height: 28px;
-        accessible-name: "Delete bookmark " + root.bookmark.name;
-        clicked => { root.deleted(); }
-        Text {
-            width: 100%; height: 100%;
-            text: "×"; font-size: 15px; font-weight: 600;
-            color: Palette.foreground;
-            horizontal-alignment: center; vertical-alignment: center;
-        }
-    }
-}
-
-component OptionsTab {
-    in property <string> label;
-    in property <bool> active: false;
-    callback clicked;
-    height: 34px;
-    min-width: tab-label.preferred-width + 24px;
-    accessible-role: tab;
-    accessible-label: root.label;
-
-    focus-scope := FocusScope {
-        width: 100%; height: 100%;
-        key-pressed(event) => {
-            if (event.text == Key.Return || event.text == " ") {
-                root.clicked();
-                return accept;
-            }
-            return reject;
-        }
-    }
-
-    Rectangle {
-        width: 100%; height: 100%;
-        border-radius: 4px;
-        background: Palette.foreground;
-        opacity: root.active ? 0.10 : (touch.has-hover ? 0.06 : 0.0);
-    }
-
-    tab-label := Text {
-        width: 100%; height: 100%;
-        text: root.label;
-        font-size: 13px;
-        font-weight: root.active ? 700 : 500;
-        color: Palette.foreground;
-        opacity: root.active ? 1.0 : 0.72;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-    }
-
-    if root.active: Rectangle {
-        x: 8px;
-        y: parent.height - 2px;
-        width: parent.width - 16px;
-        height: 2px;
-        border-radius: 1px;
-        background: Palette.accent-background;
-    }
-
-    touch := TouchArea {
-        width: 100%; height: 100%;
-        mouse-cursor: pointer;
-        clicked => { root.clicked(); }
-    }
-}
-
-component ShortcutRow {
-    in property <ShortcutEntry> shortcut;
-    in property <bool> recording;
-    callback record();
-    callback clear();
-    HorizontalLayout {
-        spacing: 8px;
-        Text {
-            text: root.shortcut.label;
-            width: 165px;
-            wrap: word-wrap;
-            vertical-alignment: center;
-            color: Palette.foreground;
-        }
-        VerticalLayout {
-            horizontal-stretch: 1;
-            alignment: center;
-            Text {
-                text: root.shortcut.binding == "" ? "Unassigned" : root.shortcut.binding;
-                color: Palette.foreground;
-                opacity: root.shortcut.binding == "" ? 0.55 : 1.0;
-                overflow: elide;
-            }
-            if root.shortcut.desktop != "": Text {
-                text: root.shortcut.desktop;
-                font-size: 12px;
-                font-weight: 600;
-                color: Theme.is-dark ? #7fd1a0 : #1d6b3c;
-                wrap: word-wrap;
-            }
-        }
-        Button {
-            text: root.recording ? "Press keys…" : "Record";
-            width: 100px;
-            clicked => { root.record(); }
-        }
-        Button {
-            text: "Clear";
-            width: 55px;
-            clicked => { root.clear(); }
-        }
-    }
-}
-
-component CommandRow {
-    in property <string> label;
-    in property <string> command;
-    private property <bool> copied: false;
-    HorizontalLayout {
-        spacing: 8px;
-        Text {
-            text: root.label;
-            width: 110px;
-            vertical-alignment: center;
-            color: Palette.foreground;
-        }
-        command-text := TextInput {
-            text: root.command;
-            horizontal-stretch: 1;
-            read-only: true;
-            single-line: true;
-            font-family: "DejaVu Sans Mono";
-            vertical-alignment: center;
-            color: Palette.foreground;
-            selection-background-color: Palette.selection-background;
-            selection-foreground-color: Palette.selection-foreground;
-        }
-        Button {
-            text: root.copied ? "Copied" : "Copy command";
-            width: 126px;
-            accessible-label: "Copy command: " + root.command;
-            clicked => {
-                command-text.select-all();
-                command-text.copy();
-                command-text.clear-selection();
-                root.copied = true;
-                copied-reset.start();
-            }
-        }
-    }
-    copied-reset := Timer {
-        interval: 2s;
-        running: false;
-        triggered => { self.stop(); root.copied = false; }
-    }
-}
-
-component DiagnosticLine {
-    in property <DiagnosticRow> entry;
-    HorizontalLayout {
-        spacing: 8px;
-        Text {
-            text: root.entry.label;
-            width: 130px;
-            vertical-alignment: top;
-            color: Palette.foreground;
-            opacity: 0.65;
-        }
-        // Selectable, so that a single value can be copied.
-        TextInput {
-            text: root.entry.value;
-            horizontal-stretch: 1;
-            read-only: true;
-            single-line: false;
-            wrap: word-wrap;
-            accessible-label: root.entry.label;
-            color: root.entry.warning ? (Theme.is-dark ? #ffc83d : #8a5300) : Palette.foreground;
-            selection-background-color: Palette.selection-background;
-            selection-foreground-color: Palette.selection-foreground;
-        }
-    }
-}
-
-component SyntaxHelpRow {
-    in property <string> syntax;
-    in property <string> description;
-    HorizontalLayout {
-        spacing: 12px;
-        padding-top: 2px;
-        padding-bottom: 2px;
-        Rectangle {
-            width: 112px;
-            height: 22px;
-            border-radius: 3px;
-            background: Palette.alternate-background;
-            Text {
-                x: 6px;
-                width: parent.width - 12px;
-                height: parent.height;
-                text: root.syntax;
-                font-family: "DejaVu Sans Mono";
-                font-size: 12px;
-                color: Palette.foreground;
-                vertical-alignment: center;
-            }
-        }
-        Text {
-            horizontal-stretch: 1;
-            text: root.description;
-            font-size: 12px;
-            color: Palette.foreground;
-            opacity: 0.85;
-            vertical-alignment: center;
-            wrap: word-wrap;
-        }
-    }
-}
-
-component ContextMenuItem {
-    in property <string> label;
-    in property <string> shortcut: "";
-    callback activated;
-    width: 100%; height: 30px;
-
-    highlight := Rectangle {
-        x: 4px; y: 1px;
-        width: parent.width - 8px; height: parent.height - 2px;
-        background: Palette.foreground;
-        opacity: touch-area.has-hover ? 0.10 : 0;
-        border-radius: 3px;
-    }
-    HorizontalLayout {
-        padding-left: 14px; padding-right: 12px;
-        spacing: 12px;
-        Text {
-            horizontal-stretch: 1;
-            text: root.label;
-            color: Palette.foreground;
-            vertical-alignment: center;
-            font-size: 13px;
-        }
-        if root.shortcut != "": Text {
-            text: root.shortcut;
-            color: Palette.foreground;
-            opacity: 0.55;
-            vertical-alignment: center;
-            horizontal-alignment: right;
-            font-size: 11px;
-            overflow: elide;
-        }
-    }
-    touch-area := TouchArea {
-        width: 100%; height: 100%;
-        mouse-cursor: pointer;
-        clicked => { root.activated(); }
-    }
-}
-
-// A dialog centered over the dimmed window. Keys it does not use stay inside.
-component ModalDialog {
-    in property <string> title;
-    in property <length> widest: 560px;
-    // Height the content would like; the dialog never outgrows the window.
-    in property <length> content-height;
-    callback key(string, bool) -> bool;
-    callback closed();
-    width: 100%; height: 100%;
-    forward-focus: scope;
-    Rectangle {
-        background: #00000060;
-        // Swallow clicks so the table cannot change underneath the dialog.
-        TouchArea { width: 100%; height: 100%; }
-        scope := FocusScope {
-            width: 100%; height: 100%;
-            capture-key-pressed(event) => {
-                // Tab must not reach the controls behind the dialog.
-                if ((event.text == Key.Tab || event.text == Key.Backtab) && root.key(event.text, event.modifiers.shift)) { return accept; }
-                return reject;
-            }
-            key-pressed(event) => {
-                if (event.text == Key.Escape) { root.closed(); } else { root.key(event.text, event.modifiers.shift); }
-                return accept;
-            }
-            Rectangle {
-                width: min(root.widest, parent.width - 32px);
-                height: min(root.content-height, parent.height - 32px);
-                background: Palette.background;
-                border-width: 1px; border-color: Palette.border;
-                border-radius: 6px;
-                drop-shadow-blur: 16px; drop-shadow-color: #50000000;
-                accessible-role: groupbox;
-                accessible-label: root.title;
-                @children
-            }
-        }
-    }
-}
-
-component PropertiesDialog inherits ModalDialog {
-    in property <string> name;
-    in property <[DiagnosticRow]> rows;
-    in property <bool> can-hash;
-    in property <string> hash;
-    in property <string> hash-status;
-    in property <bool> hashing;
-    private property <bool> copied: false;
-    callback hash-started();
-    callback hash-stopped();
-    changed hash => { root.copied = false; }
-    title: "Properties";
-    content-height: heading.preferred-height + row-list.preferred-height + footer.preferred-height + 72px;
-    function hash-pressed() {
-        if (root.hashing) {
-            root.hash-stopped();
-        } else if (root.hash == "") {
-            root.hash-started();
-        } else {
-            hash-text.select-all();
-            hash-text.copy();
-            hash-text.clear-selection();
-            root.copied = true;
-        }
-    }
-    key(text, shift) => {
-        if (text == Key.Return) { root.closed(); return true; }
-        if (text == Key.Tab || text == Key.Backtab) {
-            if (hash-button.has-focus || !root.can-hash) { close-button.focus(); } else { hash-button.focus(); }
-            return true;
-        }
-        return false;
-    }
-    VerticalLayout {
-        padding: 20px; spacing: 16px;
-        heading := Text {
-            text: "Properties of “" + root.name + "”";
-            font-size: 16px; font-weight: 700;
-            overflow: elide; color: Palette.foreground;
-        }
-        ScrollView {
-            vertical-stretch: 1;
-            min-height: 60px;
-            viewport-width: self.visible-width;
-            viewport-height: row-list.preferred-height;
-            row-list := VerticalLayout {
-                spacing: 7px; padding-right: 14px;
-                for row in root.rows: DiagnosticLine { entry: row; }
-            }
-        }
-        footer := VerticalLayout {
-            spacing: 12px;
-            if root.can-hash: Rectangle { height: 1px; background: Palette.foreground; opacity: 0.12; }
-            HorizontalLayout {
-                visible: root.can-hash;
-                height: root.can-hash ? 34px : 0px;
-                spacing: 8px;
-                Text {
-                    text: "SHA-256"; width: 62px;
-                    vertical-alignment: center;
-                    color: Palette.foreground; opacity: 0.65;
-                }
-                Rectangle {
-                    horizontal-stretch: 1;
-                    hash-text := TextInput {
-                        width: 100%; height: 100%;
-                        visible: root.hash != "";
-                        text: root.hash;
-                        read-only: true; single-line: false; wrap: char-wrap;
-                        font-family: "DejaVu Sans Mono"; font-size: 11px;
-                        vertical-alignment: center;
-                        accessible-label: "SHA-256";
-                        color: Palette.foreground;
-                        selection-background-color: Palette.selection-background;
-                        selection-foreground-color: Palette.selection-foreground;
-                    }
-                    Text {
-                        width: 100%; height: 100%;
-                        visible: root.hash == "";
-                        text: root.hash-status != "" ? root.hash-status : "Not computed";
-                        wrap: word-wrap; overflow: elide; font-size: 12px;
-                        vertical-alignment: center;
-                        color: Palette.foreground; opacity: 0.75;
-                    }
-                }
-                hash-button := Button {
-                    text: root.hashing ? "Cancel" : root.hash == "" ? "Compute SHA-256"
-                        : root.copied ? "Copied" : "Copy SHA-256";
-                    width: 148px;
-                    enabled: root.can-hash;
-                    clicked => { root.hash-pressed(); }
-                }
-            }
-            HorizontalLayout {
-                height: 32px;
-                alignment: end;
-                close-button := Button { text: "Close"; clicked => { root.closed(); } }
-            }
-        }
-    }
-}
-
-component BatchRenameDialog inherits ModalDialog {
-    in-out property <string> find <=> find-field.text;
-    in-out property <string> replacement <=> replace-field.text;
-    in property <[BatchRenameEntry]> entries;
-    in property <string> summary;
-    in property <string> error;
-    in property <bool> ready;
-    in property <bool> working;
-    callback edited();
-    callback commit();
-    forward-focus: find-field;
-    title: "Batch rename";
-    widest: 680px;
-    content-height: 470px;
-    key(text, shift) => {
-        if (text == Key.Tab || text == Key.Backtab) {
-            if (find-field.has-focus) { replace-field.focus(); } else { find-field.focus(); }
-            return true;
-        }
-        return false;
-    }
-    VerticalLayout {
-        padding: 20px; spacing: 12px;
-        Text {
-            text: "Batch rename " + root.entries.length + " items";
-            font-size: 16px; font-weight: 700; color: Palette.foreground;
-        }
-        HorizontalLayout {
-            spacing: 8px;
-            Text { text: "Find"; vertical-alignment: center; color: Palette.foreground; }
-            find-field := LineEdit {
-                horizontal-stretch: 1;
-                accessible-label: "Find";
-                enabled: !root.working;
-                edited => { root.edited(); }
-                accepted => { root.commit(); }
-            }
-            Text { text: "Replace"; vertical-alignment: center; color: Palette.foreground; }
-            replace-field := LineEdit {
-                horizontal-stretch: 1;
-                accessible-label: "Replace";
-                enabled: !root.working;
-                edited => { root.edited(); }
-                accepted => { root.commit(); }
-            }
-        }
-        Rectangle {
-            vertical-stretch: 1;
-            min-height: 60px;
-            background: Palette.alternate-background;
-            border-radius: 4px;
-            clip: true;
-            ListView {
-                width: parent.width; height: parent.height;
-                for entry in root.entries: Rectangle {
-                    height: entry.problem == "" ? 26px : 42px;
-                    HorizontalLayout {
-                        x: 10px; y: 0px;
-                        width: parent.width - 24px; height: 26px;
-                        spacing: 8px;
-                        Text {
-                            text: entry.before;
-                            width: (parent.width - 32px) / 2;
-                            overflow: elide; vertical-alignment: center; font-size: 12px;
-                            color: Palette.foreground; opacity: entry.changed ? 0.75 : 0.5;
-                        }
-                        Text {
-                            text: "→"; width: 16px;
-                            horizontal-alignment: center; vertical-alignment: center;
-                            color: Palette.foreground; opacity: entry.changed ? 0.75 : 0.3;
-                        }
-                        Text {
-                            text: entry.after == "" ? "(empty)" : entry.after;
-                            width: (parent.width - 32px) / 2;
-                            overflow: elide; vertical-alignment: center; font-size: 12px;
-                            font-weight: entry.changed ? 600 : 400;
-                            color: entry.problem != "" ? (Theme.is-dark ? #ff8a80 : #b93535) : Palette.foreground;
-                            opacity: entry.changed ? 1 : 0.5;
-                        }
-                    }
-                    if entry.problem != "": Text {
-                        x: 10px; y: 23px;
-                        width: parent.width - 24px; height: 16px;
-                        horizontal-alignment: right;
-                        text: entry.problem;
-                        overflow: elide; font-size: 11px;
-                        color: Theme.is-dark ? #ff8a80 : #b93535;
-                    }
-                }
-            }
-        }
-        if root.error != "": Text {
-            text: root.error;
-            wrap: word-wrap; font-size: 12px;
-            color: Theme.is-dark ? #ff8a80 : #b93535;
-        }
-        HorizontalLayout {
-            spacing: 8px;
-            Text {
-                text: root.working ? "Renaming…" : root.summary;
-                horizontal-stretch: 1;
-                overflow: elide; font-size: 12px; vertical-alignment: center;
-                color: Palette.foreground; opacity: 0.75;
-            }
-            Button { text: "Cancel"; enabled: !root.working; clicked => { root.closed(); } }
-            Button {
-                text: "Rename"; primary: true;
-                enabled: root.ready && !root.working;
-                clicked => { root.commit(); }
-            }
-        }
-    }
-}
-
-export component AccessWindow inherits Window {
-    title: "Toge — Live updates";
-    preferred-width: 460px; preferred-height: 320px;
-    min-width: 420px; min-height: 300px;
-    background: Palette.background;
-    in property <bool> granting: false;
-    in property <string> message: "";
-    callback approve();
-    callback cancel();
-    VerticalLayout {
-        padding: 24px; spacing: 16px;
-        Text { text: "Enable live file updates?"; font-size: 21px; font-weight: 700; color: Palette.foreground; }
-        Text {
-            text: "Toge needs administrator approval to monitor filesystem changes and keep search results up to date.";
-            wrap: word-wrap; color: Palette.foreground;
-        }
-        Text {
-            text: "This grants elevated filesystem access to the Toge background service. Approval applies to this build; rebuilding may require approval again.";
-            wrap: word-wrap; color: Palette.foreground;
-        }
-        Text {
-            text: root.granting ? "Waiting for system approval…" : root.message;
-            wrap: word-wrap; color: Palette.foreground;
-        }
-        HorizontalLayout {
-            spacing: 12px;
-            Button { text: "Cancel"; enabled: !root.granting; clicked => { root.cancel(); } }
-            Button { text: root.granting ? "Waiting…" : "Enable live updates"; enabled: !root.granting; clicked => { root.approve(); } }
-        }
-    }
-}
-
-export component AboutWindow inherits Window {
-    title: "About Toge";
-    width: 360px; height: 295px;
-    background: Palette.background;
-    in property <string> version: "";
-    VerticalBox {
-        padding: 24px; spacing: 12px;
-        Text { text: "Toge"; font-size: 22px; font-weight: 700; horizontal-alignment: center; }
-        if root.version != "": Text {
-            text: root.version;
-            font-size: 13px;
-            color: Palette.foreground;
-            opacity: 0.65;
-            horizontal-alignment: center;
-        }
-        Text { text: "Fast local file search"; horizontal-alignment: center; }
-        AboutSlint { }
-    }
-}
-
-export component OptionsWindow inherits Window {
-    title: "Toge — Options";
-    preferred-width: 660px; preferred-height: 550px;
-    min-width: 500px; min-height: 400px;
-    background: Palette.background;
-    in-out property <int> active-tab: 0;
-    // General
-    in-out property <int> theme-index: 0;
-    in-out property <bool> hide-on-open: false;
-    in-out property <bool> autostart-enabled: false;
-    in-out property <bool> index-size: true;
-    in property <string> live-updates-status: "Checking…";
-    in property <string> live-updates-headroom-note: "";
-    in property <bool> live-updates-degraded: false;
-    in property <bool> live-updates-can-upgrade: false;
-    in property <bool> live-updates-granting: false;
-    in property <string> live-updates-action-label: "Enable live updates";
-    in property <bool> reindexing: false;
-    in-out property <string> general-message: "";
-    // Folders
-    in property <[string]> indexed-folders;
-    in property <[string]> excluded-folders;
-    in-out property <string> new-indexed-folder: "";
-    in-out property <string> new-excluded-folder: "";
-    in-out property <string> folders-message: "";
-    // Shortcuts
-    in property <[ShortcutEntry]> shortcuts;
-    in property <[ShortcutEntry]> global-shortcuts;
-    in property <bool> portal-available: false;
-    in property <bool> can-configure-global: false;
-    in-out property <string> error-message: "";
-    in property <string> global-status: "";
-    // Diagnostics
-    in property <[DiagnosticSection]> diagnostics;
-    in property <string> diagnostics-report: "";
-    in property <bool> diagnostics-loading: false;
-    private property <bool> report-copied: false;
-    private property <string> recording-id: "";
-
-    callback theme-changed(int);
-    callback toggle-hide-on-open(bool);
-    callback toggle-autostart(bool);
-    callback toggle-index-size(bool);
-    callback enable-live-updates();
-    callback reindex-now();
-    callback add-indexed-folder(string);
-    callback remove-indexed-folder(string);
-    callback add-excluded-folder(string);
-    callback remove-excluded-folder(string);
-    callback save-shortcut(string, string);
-    callback reset-shortcuts();
-    callback configure-global-shortcuts();
-    // True for a periodic refresh, which a hidden window ignores.
-    callback refresh-diagnostics(bool);
-    callback record-shortcut(string, string, bool, bool, bool, bool) -> bool;
-
-    forward-focus: recorder;
-    public function focus-recorder() { recorder.focus(); }
-    function record(id: string) {
-        root.recording-id = id;
-        root.error-message = "";
-        recorder.focus();
-    }
-    recorder := FocusScope {
-        width: 100%; height: 100%;
-        capture-key-pressed(event) => {
-            if (root.recording-id == "") { return reject; }
-            if (event.text == Key.Escape) { root.recording-id = ""; return accept; }
-            if (root.record-shortcut(root.recording-id, event.text, event.modifiers.control,
-                event.modifiers.alt, event.modifiers.shift, event.modifiers.meta)) {
-                root.recording-id = "";
-            }
-            return accept;
-        }
-        VerticalLayout {
-            padding: 20px; spacing: 14px;
-            HorizontalLayout {
-                spacing: 6px;
-                OptionsTab {
-                    label: "General";
-                    active: root.active-tab == 0;
-                    clicked => { root.recording-id = ""; root.error-message = ""; root.active-tab = 0; }
-                }
-                OptionsTab {
-                    label: "Folders";
-                    active: root.active-tab == 1;
-                    clicked => { root.recording-id = ""; root.error-message = ""; root.active-tab = 1; }
-                }
-                OptionsTab {
-                    label: "Shortcuts";
-                    active: root.active-tab == 2;
-                    clicked => { root.error-message = ""; root.active-tab = 2; }
-                }
-                OptionsTab {
-                    label: "Diagnostics";
-                    active: root.active-tab == 3;
-                    clicked => {
-                        root.recording-id = "";
-                        root.error-message = "";
-                        root.active-tab = 3;
-                        root.refresh-diagnostics(false);
-                    }
-                }
-                Rectangle { horizontal-stretch: 1; }
-            }
-            Rectangle { height: 1px; background: Palette.foreground; opacity: 0.12; }
-
-            if root.active-tab == 0: ScrollView {
-                vertical-stretch: 1;
-                viewport-width: self.visible-width;
-                VerticalLayout {
-                    spacing: 16px;
-                    padding-right: 12px;
-                    VerticalLayout {
-                        spacing: 8px;
-                        Text { text: "Appearance"; font-size: 16px; font-weight: 700; color: Palette.foreground; }
-                        HorizontalLayout {
-                            spacing: 12px;
-                            Text {
-                                text: "Theme";
-                                color: Palette.foreground;
-                                vertical-alignment: center;
-                            }
-                            ComboBox {
-                                width: 160px;
-                                model: ["System", "Light", "Dark"];
-                                current-index <=> root.theme-index;
-                                selected(_) => { root.theme-changed(self.current-index); }
-                            }
-                            Rectangle { horizontal-stretch: 1; }
-                        }
-                        Text {
-                            text: "Follows your desktop theme when set to System.";
-                            font-size: 12px;
-                            color: Palette.foreground;
-                            opacity: 0.65;
-                            wrap: word-wrap;
-                        }
-                    }
-                    Rectangle { height: 1px; background: Palette.foreground; opacity: 0.10; }
-                    VerticalLayout {
-                        spacing: 8px;
-                        Text { text: "Search window"; font-size: 16px; font-weight: 700; color: Palette.foreground; }
-                        CheckBox {
-                            text: "Hide window after opening a result";
-                            checked <=> root.hide-on-open;
-                            toggled => { root.toggle-hide-on-open(self.checked); }
-                        }
-                        Text {
-                            text: "Use Toge as a quick launcher: open it with a shortcut, pick a result, and it gets out of the way. Without a tray icon the window closes instead.";
-                            font-size: 12px;
-                            color: Palette.foreground;
-                            opacity: 0.65;
-                            wrap: word-wrap;
-                        }
-                    }
-                    Rectangle { height: 1px; background: Palette.foreground; opacity: 0.10; }
-                    VerticalLayout {
-                        spacing: 8px;
-                        Text { text: "Startup & indexing"; font-size: 16px; font-weight: 700; color: Palette.foreground; }
-                        CheckBox {
-                            text: "Start on login (background tray & hotkeys)";
-                            checked <=> root.autostart-enabled;
-                            toggled => { root.toggle-autostart(self.checked); }
-                        }
-                        CheckBox {
-                            text: "Index file sizes";
-                            checked <=> root.index-size;
-                            toggled => { root.toggle-index-size(self.checked); }
-                        }
-                        Text {
-                            text: "Storing file sizes enables size: filters and total size summaries. Changing this writes config.toml.";
-                            font-size: 12px;
-                            color: Palette.foreground;
-                            opacity: 0.65;
-                            wrap: word-wrap;
-                        }
-                    }
-                    Rectangle { height: 1px; background: Palette.foreground; opacity: 0.10; }
-                    VerticalLayout {
-                        spacing: 8px;
-                        Text { text: "Live file updates"; font-size: 16px; font-weight: 700; color: Palette.foreground; }
-                        Text {
-                            text: root.live-updates-granting
-                                ? "Waiting for system approval and restarting the index service…"
-                                : root.live-updates-status;
-                            color: Palette.foreground;
-                            wrap: word-wrap;
-                        }
-                        if !root.live-updates-granting && root.live-updates-headroom-note != "": Rectangle {
-                            background: Theme.is-dark ? #3a2d14 : #fff4d6;
-                            border-radius: 6px;
-                            HorizontalLayout {
-                                padding-left: 10px; padding-right: 10px;
-                                padding-top: 6px; padding-bottom: 6px;
-                                Text {
-                                    text: root.live-updates-headroom-note;
-                                    font-size: 12px;
-                                    color: Palette.foreground;
-                                    wrap: word-wrap;
-                                }
-                            }
-                        }
-                        if root.live-updates-degraded || root.live-updates-can-upgrade || root.live-updates-granting: HorizontalLayout {
-                            spacing: 10px;
-                            if root.live-updates-granting: Spinner {
-                                width: 16px; height: 16px;
-                                y: (parent.height - self.height) / 2;
-                                indeterminate: true;
-                            }
-                            Button {
-                                text: root.live-updates-granting
-                                    ? (root.live-updates-can-upgrade ? "Upgrading…" : "Enabling…")
-                                    : root.live-updates-action-label;
-                                enabled: !root.live-updates-granting;
-                                clicked => { root.enable-live-updates(); }
-                            }
-                            Rectangle { horizontal-stretch: 1; }
-                        }
-                        if root.live-updates-can-upgrade && !root.live-updates-granting: Text {
-                            text: "fanotify watches entire filesystems with a single kernel mark, removing the per-directory inotify watch limit.";
-                            font-size: 12px;
-                            color: Palette.foreground;
-                            opacity: 0.65;
-                            wrap: word-wrap;
-                        }
-                    }
-                    Rectangle { height: 1px; background: Palette.foreground; opacity: 0.10; }
-                    VerticalLayout {
-                        spacing: 8px;
-                        Text { text: "Index maintenance"; font-size: 16px; font-weight: 700; color: Palette.foreground; }
-                        Text {
-                            text: "Rebuild the full file index from disk immediately.";
-                            font-size: 12px;
-                            color: Palette.foreground;
-                            opacity: 0.65;
-                            wrap: word-wrap;
-                        }
-                        HorizontalLayout {
-                            spacing: 10px;
-                            if root.reindexing: Spinner {
-                                width: 16px; height: 16px;
-                                y: (parent.height - self.height) / 2;
-                                indeterminate: true;
-                            }
-                            Button {
-                                text: root.reindexing ? "Reindexing…" : "Reindex now";
-                                enabled: !root.reindexing;
-                                clicked => { root.reindex-now(); }
-                            }
-                            Rectangle { horizontal-stretch: 1; }
-                        }
-                    }
-                    if root.general-message != "": Text {
-                        text: root.general-message;
-                        font-size: 12px;
-                        color: Palette.foreground;
-                        opacity: 0.80;
-                        wrap: word-wrap;
-                    }
-                }
-            }
-
-            if root.active-tab == 1: ScrollView {
-                vertical-stretch: 1;
-                viewport-width: self.visible-width;
-                VerticalLayout {
-                    spacing: 16px;
-                    padding-right: 12px;
-                    VerticalLayout {
-                        spacing: 8px;
-                        Text { text: "Indexed folders"; font-size: 16px; font-weight: 700; color: Palette.foreground; }
-                        Text {
-                            text: "Root directories scanned by Toge (saved to config.toml).";
-                            font-size: 12px;
-                            color: Palette.foreground;
-                            opacity: 0.65;
-                            wrap: word-wrap;
-                        }
-                        HorizontalLayout {
-                            spacing: 8px;
-                            LineEdit {
-                                horizontal-stretch: 1;
-                                placeholder-text: "/path/to/folder";
-                                text <=> root.new-indexed-folder;
-                                accepted(text) => { root.add-indexed-folder(text); }
-                            }
-                            Button {
-                                text: "Add";
-                                width: 76px;
-                                enabled: root.new-indexed-folder != "";
-                                clicked => { root.add-indexed-folder(root.new-indexed-folder); }
-                            }
-                        }
-                        if root.indexed-folders.length == 0: Text {
-                            text: "No explicit roots configured (uses default auto-detected root).";
-                            font-size: 12px;
-                            color: Palette.foreground;
-                            opacity: 0.55;
-                            wrap: word-wrap;
-                        }
-                        for folder in root.indexed-folders: HorizontalLayout {
-                            spacing: 8px;
-                            Text {
-                                horizontal-stretch: 1;
-                                text: folder;
-                                font-size: 13px;
-                                color: Palette.foreground;
-                                vertical-alignment: center;
-                                overflow: elide;
-                            }
-                            Button {
-                                text: "Remove";
-                                width: 76px;
-                                clicked => { root.remove-indexed-folder(folder); }
-                            }
-                        }
-                    }
-                    Rectangle { height: 1px; background: Palette.foreground; opacity: 0.10; }
-                    VerticalLayout {
-                        spacing: 8px;
-                        Text { text: "Excluded folders"; font-size: 16px; font-weight: 700; color: Palette.foreground; }
-                        Text {
-                            text: "Folder names or paths skipped while indexing (for example, node_modules or /home/user/tmp).";
-                            font-size: 12px;
-                            color: Palette.foreground;
-                            opacity: 0.65;
-                            wrap: word-wrap;
-                        }
-                        HorizontalLayout {
-                            spacing: 8px;
-                            LineEdit {
-                                horizontal-stretch: 1;
-                                placeholder-text: "Folder name or path";
-                                text <=> root.new-excluded-folder;
-                                accepted(text) => { root.add-excluded-folder(text); }
-                            }
-                            Button {
-                                text: "Add";
-                                width: 76px;
-                                enabled: root.new-excluded-folder != "";
-                                clicked => { root.add-excluded-folder(root.new-excluded-folder); }
-                            }
-                        }
-                        if root.excluded-folders.length == 0: Text {
-                            text: "No excluded folders configured.";
-                            font-size: 12px;
-                            color: Palette.foreground;
-                            opacity: 0.55;
-                        }
-                        for folder in root.excluded-folders: HorizontalLayout {
-                            spacing: 8px;
-                            Text {
-                                horizontal-stretch: 1;
-                                text: folder;
-                                font-size: 13px;
-                                color: Palette.foreground;
-                                vertical-alignment: center;
-                                overflow: elide;
-                            }
-                            Button {
-                                text: "Remove";
-                                width: 76px;
-                                clicked => { root.remove-excluded-folder(folder); }
-                            }
-                        }
-                    }
-                    if root.folders-message != "": Text {
-                        text: root.folders-message;
-                        font-size: 12px;
-                        color: Palette.foreground;
-                        opacity: 0.80;
-                        wrap: word-wrap;
-                    }
-                }
-            }
-
-            if root.active-tab == 2: VerticalLayout {
-                vertical-stretch: 1;
-                spacing: 12px;
-                HorizontalLayout {
-                    spacing: 12px;
-                    Text {
-                        text: root.recording-id == "" ? "Click Record, then press a key combination. Escape cancels; Clear disables it."
-                            : "Press the new key combination now. Escape cancels.";
-                        horizontal-stretch: 1;
-                        min-width: 0px;
-                        vertical-alignment: center;
-                        wrap: word-wrap; color: Palette.foreground;
-                    }
-                    Button {
-                        text: "Reset defaults";
-                        clicked => { root.recording-id = ""; root.reset-shortcuts(); }
-                    }
-                }
-                ScrollView {
-                    vertical-stretch: 1;
-                    viewport-width: self.visible-width;
-                    VerticalLayout {
-                        spacing: 8px;
-                        padding-right: 12px;
-                        Text { text: "In-app shortcuts"; font-size: 16px; font-weight: 700; color: Palette.foreground; }
-                        for shortcut in root.shortcuts: ShortcutRow {
-                            shortcut: shortcut;
-                            recording: root.recording-id == shortcut.id;
-                            record => { root.record(shortcut.id); }
-                            clear => { root.recording-id = ""; root.save-shortcut(shortcut.id, ""); }
-                        }
-                        Rectangle { height: 1px; background: Palette.foreground; opacity: 0.10; }
-                        HorizontalLayout {
-                            spacing: 12px;
-                            Text {
-                                text: "Systemwide shortcuts";
-                                horizontal-stretch: 1;
-                                font-size: 16px; font-weight: 700;
-                                vertical-alignment: center;
-                                color: Palette.foreground;
-                            }
-                            if root.can-configure-global: Button {
-                                text: "Configure in Desktop…";
-                                clicked => { root.recording-id = ""; root.configure-global-shortcuts(); }
-                            }
-                        }
-                        Text {
-                            text: "These work while Toge is in the background. Your desktop may assign a different key than the one requested.";
-                            font-size: 12px;
-                            color: Palette.foreground;
-                            opacity: 0.65;
-                            wrap: word-wrap;
-                        }
-                        for shortcut in root.global-shortcuts: ShortcutRow {
-                            shortcut: shortcut;
-                            recording: root.recording-id == shortcut.id;
-                            record => { root.record(shortcut.id); }
-                            clear => { root.recording-id = ""; root.save-shortcut(shortcut.id, ""); }
-                        }
-                        if root.global-status != "": Text {
-                            text: root.global-status;
-                            font-size: 12px;
-                            color: Palette.foreground;
-                            opacity: 0.80;
-                            wrap: word-wrap;
-                        }
-                        if !root.portal-available: Rectangle {
-                            height: fallback.preferred-height;
-                            background: Palette.alternate-background;
-                            border-width: 1px;
-                            border-color: Palette.border;
-                            border-radius: 6px;
-                            fallback := VerticalLayout {
-                                width: parent.width;
-                                padding: 12px;
-                                spacing: 8px;
-                                Text {
-                                    text: "Bind keys in your compositor instead";
-                                    font-weight: 700;
-                                    color: Palette.foreground;
-                                }
-                                Text {
-                                    text: "This desktop does not offer systemwide shortcuts to apps. Bind a key to one of these commands in its settings.";
-                                    font-size: 12px;
-                                    color: Palette.foreground;
-                                    opacity: 0.80;
-                                    wrap: word-wrap;
-                                }
-                                CommandRow { label: "Toggle window"; command: "toge-slint --toggle"; }
-                                CommandRow { label: "New window"; command: "toge-slint --new-window"; }
-                            }
-                        }
-                    }
-                }
-            }
-
-            if root.active-tab == 3: VerticalLayout {
-                vertical-stretch: 1;
-                spacing: 12px;
-                HorizontalLayout {
-                    spacing: 8px;
-                    Text {
-                        text: "Current state of Toge and its index service. The report contains folder paths.";
-                        horizontal-stretch: 1;
-                        min-width: 0px;
-                        vertical-alignment: center;
-                        wrap: word-wrap; color: Palette.foreground;
-                    }
-                    Button {
-                        text: "Refresh";
-                        enabled: !root.diagnostics-loading;
-                        clicked => { root.refresh-diagnostics(false); }
-                    }
-                    Button {
-                        text: root.report-copied ? "Copied" : "Copy report";
-                        width: 110px;
-                        enabled: root.diagnostics-report != "";
-                        clicked => {
-                            report-text.select-all();
-                            report-text.copy();
-                            report-text.clear-selection();
-                            root.report-copied = true;
-                            copied-reset.start();
-                        }
-                    }
-                }
-                ScrollView {
-                    vertical-stretch: 1;
-                    viewport-width: self.visible-width;
-                    VerticalLayout {
-                        spacing: 8px;
-                        padding-right: 12px;
-                        alignment: start;
-                        for section in root.diagnostics: VerticalLayout {
-                            spacing: 5px;
-                            padding-bottom: 8px;
-                            Text { text: section.title; font-size: 16px; font-weight: 700; color: Palette.foreground; }
-                            for entry in section.rows: DiagnosticLine { entry: entry; }
-                        }
-                    }
-                }
-                // Holds the report for the clipboard; never drawn.
-                Rectangle {
-                    height: 0px;
-                    clip: true;
-                    report-text := TextInput {
-                        visible: false;
-                        text: root.diagnostics-report;
-                        read-only: true;
-                        single-line: false;
-                        accessible-role: none;
-                    }
-                }
-                copied-reset := Timer {
-                    interval: 2s;
-                    running: false;
-                    triggered => { self.stop(); root.report-copied = false; }
-                }
-                Timer {
-                    interval: 5s;
-                    running: true;
-                    triggered => { root.refresh-diagnostics(true); }
-                }
-            }
-
-            if root.error-message != "": Text {
-                text: root.error-message;
-                color: Theme.is-dark ? #ff8a80 : #b93535;
-                wrap: word-wrap;
-            }
-        }
-    }
-}
+// build.rs compiles this file alone, so everything Rust uses is exported here.
+export { Theme } from "theme.slint";
+export * from "types.slint";
+export { AccessWindow, AboutWindow } from "dialogs.slint";
+export { OptionsWindow } from "options.slint";
 
 export component AppWindow inherits Window {
     title: "Toge";
@@ -1344,7 +22,7 @@ export component AppWindow inherits Window {
     in-out property <int> filter-preset: 0;
     callback search-option(string, bool);
     callback preset-selected(int);
-    background: Palette.background;
+    background: Theme.canvas;
     in property <[[StandardListViewItem]]> rows;
     in property <string> status: "Connecting to index…";
     in property <string> result-summary;
@@ -1910,7 +588,7 @@ export component AppWindow inherits Window {
                         accessible-label: "About Toge";
                         logo := Text {
                             text: "toge"; font-size: 19px; font-weight: 700;
-                            color: Palette.foreground; vertical-alignment: center;
+                            color: Theme.text; vertical-alignment: center;
                         }
                         TouchArea {
                             width: 100%; height: 100%; mouse-cursor: pointer;
@@ -1932,25 +610,22 @@ export component AppWindow inherits Window {
                             y: 3px;
                             width: 31px;
                             height: parent.height - 6px;
-                            border-radius: 3px;
-                            background: Theme.is-dark ? #2d2d2d : #ffffff;
+                            border-radius: Theme.radius-sm;
+                            background: Theme.surface;
                             accessible-role: button;
                             accessible-label: "Clear search";
                             Rectangle {
                                 width: 100%; height: 100%;
-                                border-radius: 3px;
-                                background: Palette.foreground;
-                                opacity: clear-touch.has-hover ? 0.12 : 0.0;
+                                border-radius: Theme.radius-sm;
+                                background: clear-touch.has-hover ? Theme.hover : transparent;
                             }
-                            Text {
-                                width: 100%; height: 100%;
-                                text: "×";
-                                font-size: 16px;
-                                font-weight: 600;
-                                color: Palette.foreground;
-                                opacity: clear-touch.has-hover ? 0.95 : 0.65;
-                                horizontal-alignment: center;
-                                vertical-alignment: center;
+                            Image {
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2;
+                                width: 14px; height: 14px;
+                                source: @image-url("icons/close.svg");
+                                colorize: clear-touch.has-hover ? Theme.text : Theme.text-secondary;
+                                accessible-role: none;
                             }
                             clear-touch := TouchArea {
                                 width: 100%; height: 100%;
@@ -1967,96 +642,47 @@ export component AppWindow inherits Window {
                         enabled: !root.rename-working;
                         selected(value) => { root.cancel-rename(false); root.preset-selected(self.current-index); }
                     }
-                    ToolbarButton {
+                    IconButton {
                         width: 32px;
                         y: (parent.height - self.height) / 2;
                         active: root.bookmarks-open;
                         accessible-name: "Bookmarks";
+                        icon: @image-url("icons/bookmark.svg");
                         clicked => {
                             if (root.bookmarks-open) { root.close-bookmarks(); } else { root.open-bookmarks(); }
                         }
-                        Path {
-                            x: (parent.width - self.width) / 2;
-                            y: (parent.height - self.height) / 2;
-                            width: 11px; height: 14px;
-                            viewbox-width: 11; viewbox-height: 14;
-                            stroke: Palette.foreground;
-                            stroke-width: 1.5px;
-                            fill: transparent;
-                            commands: "M 1 1 L 10 1 L 10 13 L 5.5 9.5 L 1 13 Z";
-                        }
                     }
-                    ToolbarButton {
+                    IconButton {
                         width: 34px;
                         y: (parent.height - self.height) / 2;
                         active: root.preview-visible;
                         accessible-name: root.preview-visible ? "Hide preview pane" : "Show preview pane";
+                        icon: @image-url("icons/preview.svg");
                         clicked => { root.toggle-preview(); }
-                        Rectangle {
-                            x: (parent.width - 16px) / 2;
-                            y: (parent.height - 12px) / 2;
-                            width: 16px; height: 12px;
-                            border-radius: 2px;
-                            border-width: 1.5px;
-                            border-color: Palette.foreground;
-                            background: transparent;
-                            Rectangle {
-                                x: 9px; y: 1px;
-                                width: 1.5px; height: 10px;
-                                background: Palette.foreground;
-                            }
-                            if root.preview-visible: Rectangle {
-                                x: 10.5px; y: 1.5px;
-                                width: 4px; height: 9px;
-                                background: Palette.foreground;
-                                opacity: 0.75;
-                            }
-                        }
                     }
-                    ToolbarButton {
+                    IconButton {
                         width: 32px;
                         y: (parent.height - self.height) / 2;
                         active: root.help-open;
                         accessible-name: "Query syntax help";
+                        icon: @image-url("icons/info.svg");
                         clicked => {
                             root.cancel-rename(false);
                             root.context-menu-open = false;
                             root.bookmarks-open = false;
                             root.help-open = !root.help-open;
                         }
-                        Text {
-                            width: 100%; height: 100%;
-                            text: "?";
-                            font-size: 14px;
-                            font-weight: 700;
-                            color: Palette.foreground;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                        }
                     }
-                    ToolbarButton {
+                    IconButton {
                         width: 30px;
                         y: (parent.height - self.height) / 2;
                         accessible-name: "Options";
+                        icon: @image-url("icons/settings.svg");
                         clicked => {
                             root.cancel-rename(false);
                             root.context-menu-open = false;
                             root.help-open = false;
                             root.open-options();
-                        }
-                        Path {
-                            x: (parent.width - self.width) / 2;
-                            y: (parent.height - self.height) / 2;
-                            width: 16px;
-                            height: 16px;
-                            viewbox-x: 0;
-                            viewbox-y: 0;
-                            viewbox-width: 24;
-                            viewbox-height: 24;
-                            stroke: Palette.foreground;
-                            stroke-width: 1.8px;
-                            fill: transparent;
-                            commands: "M 12 8.5 A 3.5 3.5 0 1 0 12 15.5 A 3.5 3.5 0 1 0 12 8.5 Z M 19.4 15 A 1.65 1.65 0 0 0 19.73 16.82 L 19.79 16.88 A 2 2 0 0 1 16.96 19.71 L 16.9 19.65 A 1.65 1.65 0 0 0 15.08 19.32 A 1.65 1.65 0 0 0 14.08 20.83 L 14.08 21 A 2 2 0 0 1 10.08 21 L 10.08 20.91 A 1.65 1.65 0 0 0 9 19.4 A 1.65 1.65 0 0 0 7.18 19.73 L 7.12 19.79 A 2 2 0 0 1 4.29 16.96 L 4.35 16.9 A 1.65 1.65 0 0 0 4.68 15.08 A 1.65 1.65 0 0 0 3.17 14.08 L 3 14.08 A 2 2 0 0 1 3 10.08 L 3.09 10.08 A 1.65 1.65 0 0 0 4.6 9 A 1.65 1.65 0 0 0 4.27 7.18 L 4.21 7.12 A 2 2 0 0 1 7.04 4.29 L 7.1 4.35 A 1.65 1.65 0 0 0 8.92 4.68 L 9 4.68 A 1.65 1.65 0 0 0 10 3.17 L 10 3 A 2 2 0 0 1 14 3 L 14 3.09 A 1.65 1.65 0 0 0 15 4.6 A 1.65 1.65 0 0 0 16.82 4.27 L 16.88 4.21 A 2 2 0 0 1 19.71 7.04 L 19.65 7.1 A 1.65 1.65 0 0 0 19.32 8.92 L 19.32 9 A 1.65 1.65 0 0 0 20.83 10 L 21 10 A 2 2 0 0 1 21 14 L 20.91 14 A 1.65 1.65 0 0 0 19.4 15 Z";
                         }
                     }
                     if root.has-error && !root.has-query-error: Button {
@@ -2065,9 +691,9 @@ export component AppWindow inherits Window {
                     }
                 }
             }
-            Rectangle { height: 1px; background: Palette.foreground; opacity: 0.10; }
+            Rectangle { height: 1px; background: Theme.divider; }
             if root.watcher-degraded && !root.watcher-banner-dismissed: Rectangle {
-                background: Theme.is-dark ? #3a2d14 : #fff4d6;
+                background: Theme.status-warn-bg;
                 VerticalLayout {
                     padding-left: 16px; padding-right: 16px;
                     padding-top: 8px; padding-bottom: 8px;
@@ -2080,7 +706,7 @@ export component AppWindow inherits Window {
                                 ? "Enabling live file updates… Waiting for system approval and restarting the index service."
                                 : root.watcher-banner-text;
                             font-size: 12px;
-                            color: Palette.foreground;
+                            color: Theme.text;
                             vertical-alignment: center;
                             wrap: word-wrap;
                         }
@@ -2109,13 +735,13 @@ export component AppWindow inherits Window {
                     if root.watcher-error != "": Text {
                         text: root.watcher-error;
                         font-size: 12px;
-                        color: Theme.is-dark ? #ff8a80 : #b93535;
+                        color: Theme.status-err;
                         wrap: word-wrap;
                     }
                 }
             }
             if root.watcher-degraded && !root.watcher-banner-dismissed: Rectangle {
-                height: 1px; background: Palette.foreground; opacity: 0.10;
+                height: 1px; background: Theme.divider;
             }
             HorizontalLayout {
                 vertical-stretch: 1;
@@ -2228,8 +854,7 @@ export component AppWindow inherits Window {
                         y: table.viewport-y + root.hovered-row * self.height;
                         width: parent.width;
                         height: table.viewport-height / max(1, root.rows.length);
-                        background: Palette.selection-background;
-                        opacity: 0.16;
+                        background: Theme.hover;
                     }
                 }
                 // Shift+arrow range, drawn beneath the stronger current-row tint.
@@ -2244,8 +869,7 @@ export component AppWindow inherits Window {
                         y: max(0px, min(parent.height, table.viewport-y + root.range-start * parent.row-height));
                         width: parent.width;
                         height: max(0px, min(parent.height, table.viewport-y + (root.range-end + 1) * parent.row-height) - self.y);
-                        background: Palette.selection-background;
-                        opacity: 0.20;
+                        background: Theme.accent-soft;
                     }
                 }
                 // StandardTableView's selection fill can match its row stripes.
@@ -2259,8 +883,9 @@ export component AppWindow inherits Window {
                         y: table.viewport-y + root.selected * self.height;
                         width: parent.width;
                         height: table.viewport-height / max(1, root.rows.length);
-                        background: Palette.selection-background;
-                        opacity: 0.32;
+                        background: Theme.selected;
+                        border-width: 1px;
+                        border-color: Theme.selected-border;
                     }
                 }
                 // Use the table's own viewport geometry so the editor follows
@@ -2312,14 +937,14 @@ export component AppWindow inherits Window {
                                 text: "Preparing your search";
                                 font-size: 18px; font-weight: 600;
                                 vertical-alignment: center;
-                                color: Palette.foreground;
+                                color: Theme.text;
                             }
                         }
                         if root.has-error || !root.busy: Text {
                             text: root.has-error ? "Couldn’t load results" : "No matches";
                             font-size: 18px; font-weight: 600;
                             horizontal-alignment: center;
-                            color: Palette.foreground;
+                            color: Theme.text;
                         }
                         Text {
                             text: root.has-error
@@ -2328,8 +953,7 @@ export component AppWindow inherits Window {
                                     ? (root.status != "" ? root.status : "Results will appear when the index is ready.")
                                     : "Try another name, or use ext:pdf or path:src.";
                             horizontal-alignment: center;
-                            color: Palette.foreground;
-                            opacity: root.busy && !root.has-error ? 0.72 : 0.55;
+                            color: root.busy && !root.has-error ? Theme.text-secondary : Theme.text-muted;
                             wrap: word-wrap;
                         }
                     }
@@ -2343,10 +967,10 @@ export component AppWindow inherits Window {
                     y: max(8px, min(root.context-menu-y, parent.height - self.height - 8px));
                     width: min(max(248px, context-menu-list.preferred-width + 2px), parent.width - 16px);
                     height: min(context-menu-list.preferred-height + 2px, parent.height - 16px);
-                    background: Palette.background;
+                    background: Theme.surface;
                     border-width: 1px;
-                    border-color: Palette.foreground;
-                    border-radius: 4px;
+                    border-color: Theme.border;
+                    border-radius: Theme.radius-md;
                     drop-shadow-blur: 12px;
                     drop-shadow-color: #40000000;
                     ScrollView {
@@ -2375,8 +999,7 @@ export component AppWindow inherits Window {
                         }
                         Rectangle {
                             height: 1px;
-                            background: Palette.foreground;
-                            opacity: 0.12;
+                            background: Theme.divider;
                         }
                         ContextMenuItem {
                             label: "Copy path";
@@ -2389,8 +1012,7 @@ export component AppWindow inherits Window {
                         }
                         Rectangle {
                             height: 1px;
-                            background: Palette.foreground;
-                            opacity: 0.12;
+                            background: Theme.divider;
                         }
                         ContextMenuItem { label: "Cut"; shortcut: root.context-menu-hints.cut; activated => { root.context-menu-open = false; root.action("cut"); } }
                         ContextMenuItem { label: "Copy"; shortcut: root.context-menu-hints.copy; activated => { root.context-menu-open = false; root.action("copy"); } }
@@ -2403,8 +1025,7 @@ export component AppWindow inherits Window {
                         ContextMenuItem { label: "Delete permanently…"; shortcut: root.context-menu-hints.delete-permanently; activated => { root.context-menu-open = false; root.action("delete-permanently"); } }
                         Rectangle {
                             height: 1px;
-                            background: Palette.foreground;
-                            opacity: 0.12;
+                            background: Theme.divider;
                         }
                         ContextMenuItem {
                             label: "Exclude folder from index";
@@ -2412,8 +1033,7 @@ export component AppWindow inherits Window {
                         }
                         Rectangle {
                             height: 1px;
-                            background: Palette.foreground;
-                            opacity: 0.12;
+                            background: Theme.divider;
                         }
                         ContextMenuItem {
                             label: "Properties";
@@ -2428,10 +1048,10 @@ export component AppWindow inherits Window {
                     width: root.preview-visible ? 8px : 0px;
                     visible: root.preview-visible;
                     clip: true;
-                    background: Palette.background;
+                    background: Theme.canvas;
                     Rectangle {
                         x: 3px; width: 2px; height: 100%;
-                        background: Palette.foreground; opacity: divider-touch.has-hover ? 0.35 : 0.14;
+                        background: divider-touch.has-hover ? Theme.accent : Theme.divider;
                     }
                     divider-touch := TouchArea {
                         width: 100%; height: 100%;
@@ -2449,7 +1069,7 @@ export component AppWindow inherits Window {
                     width: root.preview-visible ? root.preview-width : 0px;
                     visible: root.preview-visible;
                     clip: true;
-                    background: Palette.background;
+                    background: Theme.canvas;
                     VerticalLayout {
                         padding: 12px;
                         spacing: 10px;
@@ -2458,7 +1078,7 @@ export component AppWindow inherits Window {
                             Text {
                                 text: root.selected-details-visible ? root.rows[root.selected][0].text : "Preview";
                                 font-size: 13px; font-weight: 600;
-                                color: Palette.foreground; overflow: elide;
+                                color: Theme.text; overflow: elide;
                                 horizontal-stretch: 1;
                             }
                         }
@@ -2468,14 +1088,12 @@ export component AppWindow inherits Window {
                                 : "PDF preview";
                             font-size: 12px;
                             overflow: elide;
-                            color: Palette.foreground;
-                            opacity: 0.65;
+                            color: Theme.text-secondary;
                         }
                         if root.preview-listing-ready: Text {
                             text: root.preview-details;
                             font-size: 12px;
-                            color: Palette.foreground;
-                            opacity: 0.75;
+                            color: Theme.text-secondary;
                             wrap: word-wrap;
                         }
                         if root.preview-text-ready: HorizontalLayout {
@@ -2485,7 +1103,7 @@ export component AppWindow inherits Window {
                                     : root.preview-text-label;
                                 horizontal-stretch: 1;
                                 font-size: 12px;
-                                color: Palette.foreground;
+                                color: Theme.text;
                                 overflow: elide;
                             }
                             Button { text: "Copy"; clicked => { root.preview-copy-requested(); } }
@@ -2497,7 +1115,7 @@ export component AppWindow inherits Window {
                         if root.preview-audio-active: Text {
                             text: root.preview-audio-details;
                             font-size: 12px;
-                            color: Palette.foreground;
+                            color: Theme.text;
                             wrap: word-wrap;
                         }
                         if root.preview-video-active: Text {
@@ -2507,12 +1125,12 @@ export component AppWindow inherits Window {
                                     ? "First frame · " + root.preview-message
                                     : "Video frames";
                             font-size: 12px;
-                            color: Palette.foreground;
+                            color: Theme.text;
                             overflow: elide;
                         }
                         Rectangle {
                             vertical-stretch: 1;
-                            background: Palette.alternate-background;
+                            background: Theme.surface;
                             clip: true;
                             Image {
                                 width: parent.width; height: parent.height;
@@ -2578,7 +1196,7 @@ export component AppWindow inherits Window {
                                             && !(root.preview-pdf-page == root.preview-pdf-rendered-page + 1
                                                 && root.preview-pdf-next-ready));
                                     text: root.preview-message;
-                                    color: Palette.foreground; opacity: 0.60;
+                                    color: Theme.text-secondary;
                                     horizontal-alignment: center;
                                     vertical-alignment: center;
                                     wrap: word-wrap;
@@ -2632,21 +1250,22 @@ export component AppWindow inherits Window {
                                             // ListView uses the row layout's minimum width for horizontal scrolling.
                                             min-width: root.preview-wrap ? 0px : 60px + root.preview-text-columns * glyph.preferred-width / 10;
                                             background: line.number > 0 && line.number == root.preview-match-line
-                                                ? (Theme.is-dark ? #ffc83d38 : #f0a00030) : transparent;
+                                                ? Theme.highlight-bg : transparent;
                                             Text {
                                                 x: 4px; width: 40px; height: parent.height;
                                                 text: line.number > 0 ? line.number : "";
                                                 horizontal-alignment: right;
                                                 vertical-alignment: top;
                                                 font-family: root.preview-font-family; font-size: 13px;
-                                                color: Palette.foreground; opacity: 0.4;
+                                                color: line.number > 0 && line.number == root.preview-match-line
+                                                    ? Theme.text : Theme.text-muted;
                                             }
                                             plain := Text {
                                                 x: 56px; width: parent.width - 64px;
                                                 text: line.text;
                                                 visible: root.preview-wrap;
                                                 font-family: root.preview-font-family; font-size: 13px;
-                                                color: Palette.foreground;
+                                                color: Theme.text;
                                                 wrap: word-wrap;
                                             }
                                             TouchArea {
@@ -2678,14 +1297,14 @@ export component AppWindow inherits Window {
                                             horizontal-stretch: 1;
                                             font-size: 12px;
                                             font-weight: entry.folder ? 600 : 400;
-                                            color: Palette.foreground;
+                                            color: Theme.text;
                                             overflow: elide;
                                             vertical-alignment: center;
                                         }
                                         Text {
                                             text: entry.detail;
                                             font-size: 12px;
-                                            color: Palette.foreground; opacity: 0.65;
+                                            color: Theme.text-secondary;
                                             horizontal-alignment: right;
                                             vertical-alignment: center;
                                         }
@@ -2696,7 +1315,7 @@ export component AppWindow inherits Window {
                                 x: 16px; y: 16px;
                                 width: parent.width - 32px; height: parent.height - 32px;
                                 text: root.preview-message;
-                                color: Palette.foreground; opacity: 0.60;
+                                color: Theme.text-secondary;
                                 horizontal-alignment: center;
                                 vertical-alignment: center;
                                 wrap: word-wrap;
@@ -2705,18 +1324,17 @@ export component AppWindow inherits Window {
                         if root.preview-ready && !root.preview-pdf-active && root.preview-details != "": Text {
                             text: root.preview-details;
                             font-size: 12px;
-                            color: Palette.foreground;
-                            opacity: 0.75;
+                            color: Theme.text-secondary;
                             overflow: elide;
                         }
                     }
                 }
             }
-            Rectangle { height: 1px; background: Palette.foreground; opacity: 0.10; }
+            Rectangle { height: 1px; background: Theme.divider; }
             // Keep search and action status visible alongside selected-row details.
             Rectangle {
                 height: 26px;
-                background: Palette.alternate-background;
+                background: Theme.surface;
                 HorizontalLayout {
                     padding-left: 8px; padding-right: 8px;
                     padding-top: 3px; padding-bottom: 3px; spacing: 16px;
@@ -2724,7 +1342,7 @@ export component AppWindow inherits Window {
                         text: root.notice;
                         overflow: elide; horizontal-stretch: 1;
                         font-size: 12px; vertical-alignment: center;
-                        color: Palette.foreground; opacity: 0.90;
+                        color: Theme.text;
                         accessible-role: text;
                     }
                     if root.notice == "" && root.selected-details-visible: Text {
@@ -2735,7 +1353,7 @@ export component AppWindow inherits Window {
                         // Truncate file details before the compact result summary.
                         overflow: elide; horizontal-stretch: 1;
                         font-size: 12px; vertical-alignment: center;
-                        color: Palette.foreground; opacity: 0.65;
+                        color: Theme.text-secondary;
                     }
                     if root.notice == "": HorizontalLayout {
                         horizontal-stretch: root.selected-details-visible ? 0 : 1; spacing: 8px;
@@ -2753,7 +1371,7 @@ export component AppWindow inherits Window {
                             overflow: elide;
                             horizontal-alignment: root.selected-details-visible ? right : left;
                             font-size: 12px; vertical-alignment: center;
-                            color: Palette.foreground; opacity: 0.65;
+                            color: Theme.text-secondary;
                         }
                     }
                     if root.notice == "" && !root.selected-details-visible: HorizontalLayout {
@@ -2761,16 +1379,16 @@ export component AppWindow inherits Window {
                         Text {
                             text: "Index"; font-size: 11px; font-weight: 600;
                             vertical-alignment: center;
-                            color: Palette.foreground; opacity: 0.45;
+                            color: Theme.text-muted;
                         }
                         Text {
                             text: root.index-status; overflow: elide;
                             font-size: 12px; vertical-alignment: center;
-                            color: Palette.foreground; opacity: 0.65;
+                            color: Theme.text-secondary;
                         }
                     }
-                    ToolbarButton {
-                        width: export-label.preferred-width + 16px;
+                    export-btn := ToolbarButton {
+                        width: export-label.preferred-width;
                         height: 20px;
                         active: root.export-open;
                         enabled: root.rows.length > 0 && !root.busy && !root.rename-working;
@@ -2782,12 +1400,21 @@ export component AppWindow inherits Window {
                             root.bookmarks-open = false;
                             root.export-open = !root.export-open;
                         }
-                        export-label := Text {
-                            width: 100%; height: 100%;
-                            text: "Export…"; font-size: 11px;
-                            color: Palette.foreground;
-                            opacity: root.rows.length > 0 && !root.busy ? 0.85 : 0.4;
-                            horizontal-alignment: center; vertical-alignment: center;
+                        export-label := HorizontalLayout {
+                            padding-left: 8px; padding-right: 8px; spacing: 5px;
+                            property <color> tint: export-btn.enabled ? Theme.text-secondary : Theme.text-muted;
+                            Image {
+                                y: (parent.height - self.height) / 2;
+                                width: 12px; height: 12px;
+                                source: @image-url("icons/export.svg");
+                                colorize: export-label.tint;
+                                accessible-role: none;
+                            }
+                            Text {
+                                text: "Export…"; font-size: 11px;
+                                color: export-label.tint;
+                                vertical-alignment: center;
+                            }
                         }
                     }
                 }
@@ -2800,10 +1427,10 @@ export component AppWindow inherits Window {
             width: min(380px, max(260px, search.width));
             height: min(self.rows-height + 32px, root.height - self.y - 8px);
             clip: true;
-            background: Palette.background;
+            background: Theme.surface;
             border-width: 1px;
-            border-color: Palette.border;
-            border-radius: 6px;
+            border-color: Theme.border;
+            border-radius: Theme.radius-md;
             drop-shadow-blur: 12px;
             drop-shadow-color: #40000000;
             accessible-role: list;
@@ -2817,20 +1444,27 @@ export component AppWindow inherits Window {
                 accessible-label: entry.label + ", " + entry.description;
                 accessible-item-selected: index == root.completion-index;
                 Rectangle {
-                    border-radius: 4px;
-                    background: index == root.completion-index ? Palette.accent-background : Palette.foreground;
-                    opacity: index == root.completion-index ? 0.28 : completion-touch.has-hover ? 0.10 : 0.0;
+                    border-radius: Theme.radius-sm;
+                    background: index == root.completion-index ? Theme.selected
+                        : completion-touch.has-hover ? Theme.hover : transparent;
+                    border-width: index == root.completion-index ? 1px : 0px;
+                    border-color: Theme.selected-border;
+                }
+                if index == root.completion-index: Rectangle {
+                    x: 0px; y: 4px; width: 3px; height: parent.height - 8px;
+                    border-radius: 1.5px;
+                    background: Theme.accent;
                 }
                 HorizontalLayout {
                     padding-left: 8px; padding-right: 8px; spacing: 12px;
                     Text {
                         text: entry.label; font-weight: 600;
-                        color: Palette.foreground; vertical-alignment: center;
+                        color: Theme.text; vertical-alignment: center;
                     }
                     Text {
                         text: entry.description; overflow: elide;
                         horizontal-stretch: 1; horizontal-alignment: right;
-                        font-size: 12px; color: Palette.foreground; opacity: 0.65;
+                        font-size: 12px; color: Theme.text-secondary;
                         vertical-alignment: center;
                     }
                 }
@@ -2845,7 +1479,7 @@ export component AppWindow inherits Window {
                 text: root.completions.length == 1 ? "Tab to insert · Esc to dismiss"
                     : root.completion-index < 0 ? "Tab to choose · Esc to dismiss" : "Enter to insert · Esc to dismiss";
                 overflow: elide;
-                font-size: 11px; color: Palette.foreground; opacity: 0.55;
+                font-size: 11px; color: Theme.text-secondary;
                 vertical-alignment: center;
             }
         }
@@ -2858,10 +1492,10 @@ export component AppWindow inherits Window {
             height: export-content.preferred-height;
             x: parent.width - self.width - 8px;
             y: parent.height - self.height - 34px;
-            background: Palette.background;
+            background: Theme.surface;
             border-width: 1px;
-            border-color: Palette.border;
-            border-radius: 6px;
+            border-color: Theme.border;
+            border-radius: Theme.radius-md;
             drop-shadow-blur: 14px;
             drop-shadow-color: #40000000;
             accessible-role: groupbox;
@@ -2873,13 +1507,13 @@ export component AppWindow inherits Window {
                 spacing: 10px;
                 Text {
                     text: "Export results";
-                    font-size: 15px; font-weight: 700; color: Palette.foreground;
+                    font-size: 15px; font-weight: 700; color: Theme.text;
                 }
                 Text {
                     text: (root.rows.length == 1 ? "Saves the result" : "Saves all " + root.rows.length + " results")
                         + ", in the order shown. Without a file chooser on this desktop, the file goes to your Downloads folder.";
                     wrap: word-wrap;
-                    font-size: 12px; color: Palette.foreground; opacity: 0.75;
+                    font-size: 12px; color: Theme.text-secondary;
                 }
                 HorizontalLayout {
                     spacing: 8px;
@@ -2902,10 +1536,10 @@ export component AppWindow inherits Window {
             height: min(bookmarks-content.preferred-height + 2px, parent.height - 84px);
             x: max(12px, parent.width - self.width - 16px);
             y: 66px;
-            background: Palette.background;
+            background: Theme.surface;
             border-width: 1px;
-            border-color: Palette.border;
-            border-radius: 6px;
+            border-color: Theme.border;
+            border-radius: Theme.radius-md;
             drop-shadow-blur: 14px;
             drop-shadow-color: #40000000;
             accessible-role: groupbox;
@@ -2921,12 +1555,12 @@ export component AppWindow inherits Window {
                     spacing: 8px;
                     Text {
                         text: "Bookmarks";
-                        font-size: 15px; font-weight: 700; color: Palette.foreground;
+                        font-size: 15px; font-weight: 700; color: Theme.text;
                     }
                     if root.query-text != "": Text {
                         text: "Save “" + root.query-text + "” as";
                         overflow: elide;
-                        font-size: 12px; color: Palette.foreground; opacity: 0.75;
+                        font-size: 12px; color: Theme.text-secondary;
                     }
                     if root.query-text != "": HorizontalLayout {
                         spacing: 8px;
@@ -2945,13 +1579,13 @@ export component AppWindow inherits Window {
                     if root.bookmark-error != "": Text {
                         text: root.bookmark-error;
                         wrap: word-wrap;
-                        font-size: 12px; color: Theme.is-dark ? #ff8a80 : #b93535;
+                        font-size: 12px; color: Theme.status-err;
                     }
-                    Rectangle { height: 1px; background: Palette.foreground; opacity: 0.10; }
+                    Rectangle { height: 1px; background: Theme.divider; }
                     if root.bookmarks.length == 0: Text {
                         text: root.query-text == "" ? "No bookmarks yet. Type a search, then save it here." : "No bookmarks yet.";
                         wrap: word-wrap;
-                        font-size: 12px; color: Palette.foreground; opacity: 0.65;
+                        font-size: 12px; color: Theme.text-secondary;
                     }
                     for bookmark in root.bookmarks: BookmarkRow {
                         bookmark: bookmark;
@@ -2970,10 +1604,10 @@ export component AppWindow inherits Window {
             height: min(help-content.preferred-height + 2px, parent.height - 84px);
             x: max(12px, parent.width - self.width - 16px);
             y: 66px;
-            background: Palette.background;
+            background: Theme.surface;
             border-width: 1px;
-            border-color: Palette.border;
-            border-radius: 6px;
+            border-color: Theme.border;
+            border-radius: Theme.radius-md;
             drop-shadow-blur: 14px;
             drop-shadow-color: #40000000;
             accessible-role: groupbox;
@@ -2994,25 +1628,18 @@ export component AppWindow inherits Window {
                             text: "Query syntax";
                             font-size: 15px;
                             font-weight: 700;
-                            color: Palette.foreground;
+                            color: Theme.text;
                             vertical-alignment: center;
                         }
-                        ToolbarButton {
+                        IconButton {
                             width: 28px; height: 28px;
                             accessible-name: "Close query help";
+                            icon: @image-url("icons/close.svg");
+                            icon-size: 14px;
                             clicked => { root.help-open = false; search.focus(); }
-                            Text {
-                                width: 100%; height: 100%;
-                                text: "×";
-                                font-size: 15px;
-                                font-weight: 600;
-                                color: Palette.foreground;
-                                horizontal-alignment: center;
-                                vertical-alignment: center;
-                            }
                         }
                     }
-                    Rectangle { height: 1px; background: Palette.foreground; opacity: 0.10; }
+                    Rectangle { height: 1px; background: Theme.divider; }
                     SyntaxHelpRow { syntax: "ext:pdf"; description: "Filter by extension (e.g. ext:pdf;docx)"; }
                     SyntaxHelpRow { syntax: "folder:"; description: "Match folders only (use file: for files)"; }
                     SyntaxHelpRow { syntax: "path:src"; description: "Match paths containing src"; }
@@ -3045,9 +1672,9 @@ export component AppWindow inherits Window {
                 Rectangle {
                     width: min(420px, parent.width - 32px);
                     height: dialog.preferred-height;
-                    background: Palette.background;
-                    border-width: 1px; border-color: Palette.border;
-                    border-radius: 6px;
+                    background: Theme.surface;
+                    border-width: 1px; border-color: Theme.border;
+                    border-radius: Theme.radius-lg;
                     drop-shadow-blur: 16px; drop-shadow-color: #50000000;
                     accessible-role: groupbox;
                     accessible-label: "Delete permanently";
@@ -3056,16 +1683,16 @@ export component AppWindow inherits Window {
                         Text {
                             text: root.delete-count > 1 ? "Delete " + root.delete-count + " items permanently?" : "Delete “" + root.delete-name + "” permanently?";
                             font-size: 16px; font-weight: 700;
-                            wrap: word-wrap; color: Palette.foreground;
+                            wrap: word-wrap; color: Theme.text;
                         }
                         Text {
                             text: "This skips the Trash and cannot be undone. Folders are deleted with all their contents.";
-                            wrap: word-wrap; color: Palette.foreground; opacity: 0.75;
+                            wrap: word-wrap; color: Theme.text-secondary;
                         }
                         Text {
                             text: root.delete-path;
                             wrap: word-wrap; font-size: 12px;
-                            color: Palette.foreground; opacity: 0.55;
+                            color: Theme.text-secondary;
                         }
                         HorizontalLayout {
                             alignment: end; spacing: 8px; padding-top: 4px;

@@ -1,0 +1,410 @@
+import { Button, StandardTableView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { ShortcutEntry, DiagnosticRow, MatchSpan, BookmarkEntry } from "types.slint";
+
+export component SearchResultsTable inherits StandardTableView {
+    // Columns keep their widths and scroll horizontally at narrow sizes.
+    min-width: 220px;
+}
+
+// Tints the matched parts of one table cell. The cell's text is drawn by the
+// table; measuring the same text here finds where each match sits.
+export component CellHighlights inherits Rectangle {
+    in property <[MatchSpan]> spans;
+    clip: true;
+    for span in root.spans: Rectangle {
+        // Trailing spaces are not measured, so both texts end at the match.
+        x: through.preferred-width - matched.preferred-width;
+        y: (parent.height - self.height) / 2;
+        width: matched.preferred-width;
+        height: matched.preferred-height + 2px;
+        border-radius: 2px;
+        background: Theme.highlight-bg;
+        through := Text { text: span.through; visible: false; accessible-role: none; }
+        matched := Text { text: span.text; visible: false; accessible-role: none; }
+    }
+}
+
+export component ToolbarButton {
+    in property <string> accessible-name;
+    in property <bool> active: false;
+    in property <bool> enabled: true;
+    callback clicked;
+    height: 34px;
+    accessible-role: button;
+    accessible-label: root.accessible-name;
+
+    focus-scope := FocusScope {
+        width: 100%; height: 100%;
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if (root.enabled && (event.text == Key.Return || event.text == " ")) {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    Rectangle {
+        width: 100%; height: 100%;
+        border-radius: Theme.radius-sm;
+        border-width: focus-scope.has-focus ? 1.5px : 1px;
+        border-color: focus-scope.has-focus || root.active ? Theme.accent : Theme.border;
+        background: !root.enabled ? transparent
+            : root.active ? (touch.has-hover ? Theme.selected : Theme.accent-soft)
+            : touch.has-hover ? Theme.hover : transparent;
+        @children
+    }
+
+    touch := TouchArea {
+        width: 100%; height: 100%;
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+}
+
+// A toolbar button showing one of the icons/*.svg, tinted for its state.
+export component IconButton inherits ToolbarButton {
+    in property <image> icon;
+    in property <length> icon-size: 16px;
+    width: 32px;
+    Image {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: root.icon-size; height: root.icon-size;
+        source: root.icon;
+        colorize: !root.enabled ? Theme.text-muted : root.active ? Theme.accent : Theme.text;
+        accessible-role: none;
+    }
+}
+
+export component BookmarkRow {
+    in property <BookmarkEntry> bookmark;
+    callback applied;
+    callback deleted;
+    height: 44px;
+    accessible-role: button;
+    accessible-label: "Apply bookmark " + root.bookmark.name;
+    accessible-action-default => { root.applied(); }
+    focus-scope := FocusScope {
+        width: parent.width - 36px; height: 100%;
+        x: 0px;
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == " ") { root.applied(); return accept; }
+            if (event.text == Key.Delete) { root.deleted(); return accept; }
+            return reject;
+        }
+        Rectangle {
+            border-radius: Theme.radius-sm;
+            border-width: focus-scope.has-focus ? 1.5px : 0px;
+            border-color: Theme.accent;
+            Rectangle {
+                border-radius: Theme.radius-sm;
+                background: touch.has-hover ? Theme.hover : transparent;
+            }
+        }
+        touch := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { root.applied(); }
+        }
+        VerticalLayout {
+            padding-left: 8px; padding-right: 8px;
+            alignment: center;
+            spacing: 2px;
+            Text {
+                text: root.bookmark.name; overflow: elide;
+                font-weight: 600; color: Theme.text;
+            }
+            Text {
+                text: root.bookmark.query; overflow: elide;
+                font-size: 11px; color: Theme.text-secondary;
+            }
+        }
+    }
+    IconButton {
+        x: parent.width - 30px;
+        y: (parent.height - self.height) / 2;
+        width: 28px; height: 28px;
+        accessible-name: "Delete bookmark " + root.bookmark.name;
+        icon: @image-url("icons/close.svg");
+        icon-size: 14px;
+        clicked => { root.deleted(); }
+    }
+}
+
+export component OptionsTab {
+    in property <string> label;
+    in property <bool> active: false;
+    callback clicked;
+    height: 34px;
+    min-width: tab-label.preferred-width + 24px;
+    accessible-role: tab;
+    accessible-label: root.label;
+
+    focus-scope := FocusScope {
+        width: 100%; height: 100%;
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == " ") {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    Rectangle {
+        width: 100%; height: 100%;
+        border-radius: Theme.radius-sm;
+        background: root.active ? Theme.accent-soft : touch.has-hover ? Theme.hover : transparent;
+    }
+
+    tab-label := Text {
+        width: 100%; height: 100%;
+        text: root.label;
+        font-size: 13px;
+        font-weight: root.active ? 700 : 500;
+        color: root.active ? Theme.text : Theme.text-secondary;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    if root.active: Rectangle {
+        x: 8px;
+        y: parent.height - 2px;
+        width: parent.width - 16px;
+        height: 2px;
+        border-radius: 1px;
+        background: Theme.accent;
+    }
+
+    touch := TouchArea {
+        width: 100%; height: 100%;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component ShortcutRow {
+    in property <ShortcutEntry> shortcut;
+    in property <bool> recording;
+    callback record();
+    callback clear();
+    HorizontalLayout {
+        spacing: 8px;
+        Text {
+            text: root.shortcut.label;
+            width: 165px;
+            wrap: word-wrap;
+            vertical-alignment: center;
+            color: Theme.text;
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            Text {
+                text: root.shortcut.binding == "" ? "Unassigned" : root.shortcut.binding;
+                color: root.shortcut.binding == "" ? Theme.text-muted : Theme.text;
+                overflow: elide;
+            }
+            if root.shortcut.desktop != "": Text {
+                text: root.shortcut.desktop;
+                font-size: 12px;
+                font-weight: 600;
+                color: Theme.status-ok;
+                wrap: word-wrap;
+            }
+        }
+        Button {
+            text: root.recording ? "Press keys…" : "Record";
+            width: 100px;
+            clicked => { root.record(); }
+        }
+        Button {
+            text: "Clear";
+            width: 55px;
+            clicked => { root.clear(); }
+        }
+    }
+}
+
+export component CommandRow {
+    in property <string> label;
+    in property <string> command;
+    private property <bool> copied: false;
+    HorizontalLayout {
+        spacing: 8px;
+        Text {
+            text: root.label;
+            width: 110px;
+            vertical-alignment: center;
+            color: Theme.text;
+        }
+        command-text := TextInput {
+            text: root.command;
+            horizontal-stretch: 1;
+            read-only: true;
+            single-line: true;
+            font-family: "DejaVu Sans Mono";
+            vertical-alignment: center;
+            color: Theme.text;
+            selection-background-color: Theme.accent;
+            selection-foreground-color: Theme.accent-fg;
+        }
+        Button {
+            text: root.copied ? "Copied" : "Copy command";
+            width: 126px;
+            accessible-label: "Copy command: " + root.command;
+            clicked => {
+                command-text.select-all();
+                command-text.copy();
+                command-text.clear-selection();
+                root.copied = true;
+                copied-reset.start();
+            }
+        }
+    }
+    copied-reset := Timer {
+        interval: 2s;
+        running: false;
+        triggered => { self.stop(); root.copied = false; }
+    }
+}
+
+export component DiagnosticLine {
+    in property <DiagnosticRow> entry;
+    HorizontalLayout {
+        spacing: 8px;
+        Text {
+            text: root.entry.label;
+            width: 130px;
+            vertical-alignment: top;
+            color: Theme.text-secondary;
+        }
+        // Selectable, so that a single value can be copied.
+        TextInput {
+            text: root.entry.value;
+            horizontal-stretch: 1;
+            read-only: true;
+            single-line: false;
+            wrap: word-wrap;
+            accessible-label: root.entry.label;
+            color: root.entry.warning ? Theme.status-warn : Theme.text;
+            selection-background-color: Theme.accent;
+            selection-foreground-color: Theme.accent-fg;
+        }
+    }
+}
+
+export component SyntaxHelpRow {
+    in property <string> syntax;
+    in property <string> description;
+    HorizontalLayout {
+        spacing: 12px;
+        padding-top: 2px;
+        padding-bottom: 2px;
+        Rectangle {
+            width: 112px;
+            height: 22px;
+            border-radius: Theme.radius-sm;
+            background: Theme.elevated;
+            Text {
+                x: 6px;
+                width: parent.width - 12px;
+                height: parent.height;
+                text: root.syntax;
+                font-family: "DejaVu Sans Mono";
+                font-size: 12px;
+                color: Theme.text;
+                vertical-alignment: center;
+            }
+        }
+        Text {
+            horizontal-stretch: 1;
+            text: root.description;
+            font-size: 12px;
+            color: Theme.text-secondary;
+            vertical-alignment: center;
+            wrap: word-wrap;
+        }
+    }
+}
+
+export component ContextMenuItem {
+    in property <string> label;
+    in property <string> shortcut: "";
+    callback activated;
+    width: 100%; height: 30px;
+
+    highlight := Rectangle {
+        x: 4px; y: 1px;
+        width: parent.width - 8px; height: parent.height - 2px;
+        background: touch-area.has-hover ? Theme.hover : transparent;
+        border-radius: Theme.radius-sm;
+    }
+    HorizontalLayout {
+        padding-left: 14px; padding-right: 12px;
+        spacing: 12px;
+        Text {
+            horizontal-stretch: 1;
+            text: root.label;
+            color: Theme.text;
+            vertical-alignment: center;
+            font-size: 13px;
+        }
+        if root.shortcut != "": Text {
+            text: root.shortcut;
+            color: Theme.text-muted;
+            vertical-alignment: center;
+            horizontal-alignment: right;
+            font-size: 11px;
+            overflow: elide;
+        }
+    }
+    touch-area := TouchArea {
+        width: 100%; height: 100%;
+        mouse-cursor: pointer;
+        clicked => { root.activated(); }
+    }
+}
+
+// A dialog centered over the dimmed window. Keys it does not use stay inside.
+export component ModalDialog {
+    in property <string> title;
+    in property <length> widest: 560px;
+    // Height the content would like; the dialog never outgrows the window.
+    in property <length> content-height;
+    callback key(string, bool) -> bool;
+    callback closed();
+    width: 100%; height: 100%;
+    forward-focus: scope;
+    Rectangle {
+        background: #00000060;
+        // Swallow clicks so the table cannot change underneath the dialog.
+        TouchArea { width: 100%; height: 100%; }
+        scope := FocusScope {
+            width: 100%; height: 100%;
+            capture-key-pressed(event) => {
+                // Tab must not reach the controls behind the dialog.
+                if ((event.text == Key.Tab || event.text == Key.Backtab) && root.key(event.text, event.modifiers.shift)) { return accept; }
+                return reject;
+            }
+            key-pressed(event) => {
+                if (event.text == Key.Escape) { root.closed(); } else { root.key(event.text, event.modifiers.shift); }
+                return accept;
+            }
+            Rectangle {
+                width: min(root.widest, parent.width - 32px);
+                height: min(root.content-height, parent.height - 32px);
+                background: Theme.surface;
+                border-width: 1px; border-color: Theme.border;
+                border-radius: Theme.radius-lg;
+                drop-shadow-blur: 16px; drop-shadow-color: #50000000;
+                accessible-role: groupbox;
+                accessible-label: root.title;
+                @children
+            }
+        }
+    }
+}
