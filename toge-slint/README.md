@@ -82,7 +82,8 @@ With no GUI running, show, new-window, and toggle start one; hide has no effect;
 global shortcuts registered, without flashing a window on login (if a GUI instance is
 already running, `--background` leaves it unchanged).
 The commands can also be bound in a compositor (for example niri `spawn`). Ctrl+N
-opens a new window from inside the app. Each window has its own query, results, selection and
+opens a new window from inside the app, Ctrl+, opens Options, and Alt+P shows or
+hides the preview pane. Each window has its own query, results, selection and
 daemon session; table sort and column widths are shared. Toggle acts on the most
 recently opened window and keeps its query and results while hidden. Closing a
 window discards it; the GUI exits when no window, including hidden ones, remains, unless
@@ -116,10 +117,10 @@ The top toolbar provides:
   `Pictures`, `Video`, and `Archives`; choosing a preset replaces existing
   file-type filters while preserving other query terms and quoted literals, and
   custom extension filters appear as `Custom`)
-- **Toggle Preview** button to show or hide the right-hand preview pane (persisted
-  in `toge/slint-ui.toml`)
+- **Toggle Preview** button (Alt+P) to show or hide the right-hand preview pane
+  (persisted in `toge/slint-ui.toml`)
 - **Query Help (`?`)** popover with a built-in syntax reference
-- **Options** button to open the tabbed settings window
+- **Options** button (Ctrl+,) to open the tabbed settings window
 
 While `toged` is building or loading its index on first run, `toge-slint` shows
 an indexing progress spinner and live status message until results are ready.
@@ -255,7 +256,7 @@ query. Session requests have a 30-second read timeout; status checks have a
 two-second timeout and retry while the daemon is busy, within the readiness
 deadline.
 
-**Options** (from the toolbar or tray menu) opens a separate tabbed
+**Options** (from the toolbar, tray menu, or Ctrl+,) opens a separate tabbed
 `OptionsWindow` with three tabs:
 
 - **General**: choose the UI **Theme** (`System`, `Light`, or `Dark`, saved to
@@ -265,15 +266,27 @@ deadline.
   options (such as size metadata indexing) saved to `toge/config.toml`.
 - **Folders**: add or remove watched indexing roots and exclusion rules in
   `toge/config.toml` and trigger a reindex.
-- **Shortcuts**: manage app and global keyboard shortcuts. App shortcuts can be
-  changed by clicking Record and pressing a key combination; they are saved to
+- **Shortcuts**: manage **In-app** and **Systemwide** shortcuts. Click Record and
+  press a key combination to change one; bindings are saved to
   `toge/shortcuts.conf` under the active XDG configuration directory. Press Escape
-  to cancel recording, or click Clear to disable a binding. Duplicate bindings in
-  the same scope are rejected. Systemwide shortcuts for showing, hiding, toggling,
-  and opening a new search window use the desktop Global Shortcuts portal when
-  available. The desktop can grant a different key than the requested one; its
-  shortcut settings are authoritative. On desktops without that portal, use the
-  compositor commands above. For niri development launches, bind the saved key
+  to cancel recording, or click Clear to disable a binding. **Reset defaults**
+  restores every binding, which also leaves the systemwide ones unassigned.
+  Changes apply to all open windows, including the keys shown in the results
+  context menu. Letters, digits, `, . / ; - = [ ]`, F1–F12, and navigation and
+  editing keys can be bound. Duplicate bindings in the same scope are rejected.
+  Systemwide shortcuts, and in-app ones that also work while typing (focus search,
+  new window, open options, toggle preview), need Ctrl, Alt, Meta, or a function key.
+
+  Systemwide shortcuts for showing, hiding, toggling, and opening a new search
+  window use the desktop Global Shortcuts portal when available. The desktop can
+  grant a different key than the requested one; its shortcut settings are
+  authoritative. Each row shows the granted key (for example
+  `Desktop: Ctrl+Space`) and follows changes made in the desktop's settings. With
+  version 2 of the portal, **Configure in Desktop…** opens those settings.
+
+  On desktops without the portal, the tab shows the commands to bind in your
+  compositor (`toge-slint --toggle` and `toge-slint --new-window`), each with a
+  **Copy command** button. For niri development launches, bind the saved key
   in `~/.config/niri/config.kdl` to the helper, which discovers the launcher's
   temporary socket for the active profile:
 

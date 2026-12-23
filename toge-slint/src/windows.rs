@@ -101,6 +101,7 @@ pub fn open() -> Result<AppWindow, slint::PlatformError> {
     let state = preference_state();
     preferences::connect(&ui, preferences::path(), state, mailbox.clone());
     let shortcut_state = shortcut_state();
+    ui.set_context_menu_hints(shortcut_state.borrow().context_menu_hints());
     ui.on_shortcut_action(move |text, control, alt, shift, meta| {
         let event = shortcuts::Chord::from_event(&text, control, alt, shift, meta);
         event
@@ -428,10 +429,8 @@ fn trigger_reindex(ui: &OptionsWindow, config_changed: bool, folder_tab: bool) {
 pub fn create_options_window() -> Result<OptionsWindow, slint::PlatformError> {
     let ui = OptionsWindow::new()?;
     let state = shortcut_state();
-    ui.set_shortcuts(slint::ModelRc::from(Rc::new(slint::VecModel::from(
-        state.borrow().rows(),
-    ))));
-    ui.set_global_status(crate::global_shortcuts::status().into());
+    show_shortcuts(&ui, &state.borrow());
+    show_global_shortcut_state(&ui, &state.borrow(), &crate::global_shortcuts::status());
     refresh_options_state(&ui);
 
     let weak = ui.as_weak();
@@ -563,6 +562,16 @@ pub fn create_options_window() -> Result<OptionsWindow, slint::PlatformError> {
         }
     });
     let weak = ui.as_weak();
+    let reset_state = state.clone();
+    ui.on_reset_shortcuts(move || {
+        if let Some(ui) = weak.upgrade() {
+            let mut updated = reset_state.borrow().clone();
+            updated.reset_defaults();
+            apply_shortcuts(&ui, &reset_state, updated);
+        }
+    });
+    ui.on_configure_global_shortcuts(crate::global_shortcuts::configure);
+    let weak = ui.as_weak();
     ui.on_record_shortcut(move |id, text, control, alt, shift, meta| {
         let Some(ui) = weak.upgrade() else {
             return false;
@@ -612,12 +621,34 @@ pub fn show_options() {
     }
 }
 
+/// Show the latest desktop portal status and granted triggers in Options.
 pub fn set_global_shortcut_status(status: &str) {
+    let state = shortcut_state();
     APP.with_borrow(|app| {
         if let Some(options) = &app.options {
-            options.set_global_status(status.into());
+            show_global_shortcut_state(options, &state.borrow(), status);
         }
     });
+}
+
+fn shortcut_model(rows: Vec<crate::ShortcutEntry>) -> slint::ModelRc<crate::ShortcutEntry> {
+    slint::ModelRc::from(Rc::new(slint::VecModel::from(rows)))
+}
+
+fn show_shortcuts(ui: &OptionsWindow, shortcuts: &shortcuts::Shortcuts) {
+    ui.set_shortcuts(shortcut_model(shortcuts.app_rows()));
+    ui.set_global_shortcuts(shortcut_model(
+        shortcuts.global_rows(&crate::global_shortcuts::granted_triggers()),
+    ));
+}
+
+fn show_global_shortcut_state(ui: &OptionsWindow, shortcuts: &shortcuts::Shortcuts, status: &str) {
+    ui.set_global_status(status.into());
+    ui.set_portal_available(crate::global_shortcuts::portal_available());
+    ui.set_can_configure_global(crate::global_shortcuts::can_configure());
+    ui.set_global_shortcuts(shortcut_model(
+        shortcuts.global_rows(&crate::global_shortcuts::granted_triggers()),
+    ));
 }
 
 fn enable_live_updates() {
@@ -778,27 +809,34 @@ fn update_shortcut(
     binding: &str,
 ) -> bool {
     let mut updated = state.borrow().clone();
-    let result = updated.set(id, binding).and_then(|()| {
-        updated
-            .save(&shortcuts::path())
-            .map_err(|_| "Could not save shortcuts")
-    });
-    match result {
-        Ok(()) => {
-            let global_changed = state.borrow().global_entries() != updated.global_entries();
-            if global_changed {
-                crate::global_shortcuts::refresh(&updated);
-            }
-            *state.borrow_mut() = updated;
-            ui.set_error_message("".into());
-            ui.set_shortcuts(slint::ModelRc::from(Rc::new(slint::VecModel::from(
-                state.borrow().rows(),
-            ))));
-            true
-        }
-        Err(message) => {
-            ui.set_error_message(message.into());
-            false
-        }
+    if let Err(message) = updated.set(id, binding) {
+        ui.set_error_message(message.into());
+        return false;
     }
+    apply_shortcuts(ui, state, updated)
+}
+
+/// Save changed shortcuts, then apply them to the desktop and every open window.
+fn apply_shortcuts(
+    ui: &OptionsWindow,
+    state: &Rc<RefCell<shortcuts::Shortcuts>>,
+    updated: shortcuts::Shortcuts,
+) -> bool {
+    if updated.save(&shortcuts::path()).is_err() {
+        ui.set_error_message("Could not save shortcuts".into());
+        return false;
+    }
+    if state.borrow().global_entries() != updated.global_entries() {
+        crate::global_shortcuts::refresh(&updated);
+    }
+    let hints = updated.context_menu_hints();
+    APP.with_borrow(|app| {
+        for entry in &app.windows {
+            entry.ui.set_context_menu_hints(hints.clone());
+        }
+    });
+    ui.set_error_message("".into());
+    show_shortcuts(ui, &updated);
+    *state.borrow_mut() = updated;
+    true
 }

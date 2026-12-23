@@ -61,26 +61,66 @@ fn test_load_missing_config_falls_back_to_defaults() {
 }
 
 #[test]
-fn test_keyboard_config_round_trip() {
+fn legacy_keyboard_sections_are_ignored_and_not_saved() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
-    let mut cfg = Config::default_config();
-    cfg.keyboard.new_window_hotkey = "Ctrl+N".to_string();
-    cfg.keyboard.command_shortcuts = vec![KeyboardShortcutConfig {
-        command_id: "window.open_options".to_string(),
-        scope: KeyboardScope::Global,
-        accelerator: "Ctrl+Comma".to_string(),
-    }];
+    // Keyboard sections sit between real ones, and include values the old parser rejected.
+    std::fs::write(
+        &path,
+        r#"
+[index]
+size = false
+date_modified = true
+operator_precedence = and_or
+
+[keyboard]
+new_window_hotkey = "Ctrl+N"
+show_window_hotkey = ""
+toggle_window_hotkey = unquoted
+
+[roots]
+auto_detect = false
+include = ["/home", "/data"]
+
+[keyboard.shortcuts]
+global = ["window.open_options|Ctrl+Comma"]
+search_edit = ["no-separator"]
+result_list = [
+    "result.open|Enter",
+]
+
+[keyboard.shortcuts.global]
+size = true
+include = ["/wrong"]
+
+[exclude]
+hidden_files = true
+patterns = ["*.tmp"]
+folders = ["**/node_modules"]
+include_only = ["*.rs"]
+"#,
+    )
+    .unwrap();
+
+    let cfg = Config::load(&path).unwrap();
+    let expected = Config {
+        roots: vec![PathBuf::from("/home"), PathBuf::from("/data")],
+        exclude_hidden: true,
+        exclude_patterns: vec!["*.tmp".to_string()],
+        exclude_folders: vec!["**/node_modules".to_string()],
+        include_only: vec!["*.rs".to_string()],
+        index_size: false,
+        index_date_modified: true,
+        operator_precedence: OperatorOrder::AndOr,
+        ..Config::default_config()
+    };
+    assert_eq!(cfg, expected);
 
     cfg.save(&path).unwrap();
-
-    let loaded = Config::load(&path).unwrap();
-    assert_eq!(loaded.keyboard.new_window_hotkey, "Ctrl+N");
-    assert_eq!(loaded.keyboard.command_shortcuts.len(), 1);
-    assert_eq!(
-        loaded.keyboard.command_shortcuts[0].command_id,
-        "window.open_options"
-    );
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(!saved.contains("keyboard"), "{saved}");
+    assert!(!saved.contains("hotkey"), "{saved}");
+    assert_eq!(Config::load(&path).unwrap(), expected);
 }
 
 #[test]
