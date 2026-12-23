@@ -97,8 +97,11 @@ results.
 
 ## Result sessions
 
-`Request::OpenSession` and `Request::OpenSessionPreview` keep a query's results
-on the daemon for the lifetime of the connection. The client then sends
+`Request::OpenSession`, `Request::OpenSessionPreview` and
+`Request::OpenSessionPage` keep a query's results on the daemon for the lifetime
+of the connection. `OpenSessionPage` returns the first page of sorted rows with
+the initial state, saving a round trip, and sends provisional previews only when
+the query takes longer than about 15 ms. The client then sends
 `toge_core::ipc::session::SessionRequest` messages: `Fetch` a page of rows,
 `Resort`, `Locate` a path, `Sync` after index changes, or `Reconcile` paths the
 client changed on disk (for example after a rename, trash, or permanent delete).

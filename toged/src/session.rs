@@ -28,6 +28,12 @@ use toge_core::walker::{Excludes, excluded_under_roots};
 const IDLE_TIMEOUT: Duration = Duration::from_mins(2);
 /// Live refreshes re-run the whole query, so pace them by its cost.
 const SYNC_MIN_INTERVAL: Duration = Duration::from_secs(1);
+/// Queries answered within this time skip provisional previews: the final page
+/// is about to arrive, so a preview would only flash.
+const PREVIEW_DELAY: Duration = Duration::from_millis(15);
+/// Matches whose metadata is read from disk after matching, from which the
+/// remaining work is assumed to outlast [`PREVIEW_DELAY`].
+const SLOW_METADATA_READS: usize = 1024;
 
 pub(crate) struct SessionEnv<'a> {
     pub config: &'a Config,
@@ -103,10 +109,14 @@ impl Session {
         Ok(session)
     }
 
+    /// Run the query, passing the first matches to `preview` once it has taken
+    /// `preview_after`. Until then `preview` gets no rows, and only decides
+    /// whether to go on.
     fn open_preview(
         daemon: &Daemon,
         open: &SessionOpen,
         index_size: bool,
+        preview_after: Duration,
         mut preview: impl FnMut(&Index, &[u32]) -> io::Result<()>,
     ) -> io::Result<Self> {
         if !daemon.is_ready() {
@@ -114,6 +124,15 @@ impl Session {
         }
         let index_lock = &daemon.index;
         let started = Instant::now();
+        let mut preview = |index: &Index, ids: &[u32], now: bool| {
+            let due = now || started.elapsed() >= preview_after;
+            let shown = if due {
+                ids.len().min(SESSION_PREVIEW_ROWS)
+            } else {
+                0
+            };
+            preview(index, &ids[..shown])
+        };
         let mut query = Query::parse(&open.raw).map_err(io::Error::other)?;
         if let Some((key, ascending)) = open.sort {
             query.sort = query_sort(key, ascending);
@@ -144,19 +163,14 @@ impl Session {
             if matcher.matches(index.view(&entry)) {
                 ids.push(id);
                 if ids.len() <= SESSION_PREVIEW_ROWS && (ids.len() == 1 || ids.len() % 32 == 0) {
-                    preview(index, &ids)?;
+                    preview(index, &ids, false)?;
                 }
             }
             // Check disconnects even after the preview page is full.
             if position % 4096 == 0 {
-                preview(index, &ids[..ids.len().min(SESSION_PREVIEW_ROWS)])?;
+                preview(index, &ids, false)?;
             }
         }
-        if !ids.is_empty() {
-            preview(index, &ids[..ids.len().min(SESSION_PREVIEW_ROWS)])?;
-        }
-        drop(state);
-        apply_metadata(index_lock, epoch, &pending);
 
         let (key, ascending) = sort_params(query.sort);
         let needs: Option<NeedsMetadata<'_>> = if matches!(
@@ -170,6 +184,19 @@ impl Session {
         } else {
             None
         };
+        if !ids.is_empty() {
+            // Matching was fast, but sorting may still have to read the disk.
+            let reads = needs.as_ref().map_or(0, |needs| {
+                ids.iter()
+                    .filter(|&&id| needs(&index.entry(id)))
+                    .take(SLOW_METADATA_READS)
+                    .count()
+            });
+            preview(index, &ids, reads == SLOW_METADATA_READS)?;
+        }
+        drop(state);
+        apply_metadata(index_lock, epoch, &pending);
+
         let mut state = index_lock.read();
         let unchanged = |index: &Index| {
             index.epoch() == epoch
@@ -473,87 +500,126 @@ pub(crate) fn serve_session_with_preview(
     daemon: &Daemon,
     progressive: bool,
 ) -> io::Result<()> {
+    // Clients of this request expect previews however fast the query is.
+    let preview_after = progressive.then_some(Duration::ZERO);
+    serve(stream, open, env, daemon, preview_after, None)
+}
+
+/// Serve a session whose completion carries its first `rows` rows, previewing
+/// only queries that are still running after [`PREVIEW_DELAY`].
+pub(crate) fn serve_session_with_page(
+    stream: &mut UnixStream,
+    open: &SessionOpen,
+    env: &SessionEnv,
+    daemon: &Daemon,
+    rows: usize,
+) -> io::Result<()> {
+    serve(stream, open, env, daemon, Some(PREVIEW_DELAY), Some(rows))
+}
+
+/// Run the opening query, sending previews once it has taken `preview_after`.
+/// The preview writer thread only exists for queries that reach that point.
+fn open_progressively(
+    stream: &UnixStream,
+    open: &SessionOpen,
+    index_size: bool,
+    daemon: &Daemon,
+    preview_after: Duration,
+) -> io::Result<Result<Session, String>> {
+    std::thread::scope(|scope| {
+        let mut writer = None;
+        let mut sent = 0;
+        let opened =
+            Session::open_preview(daemon, open, index_size, preview_after, |index, ids| {
+                if client_gone(stream) {
+                    return Err(io::Error::other("superseded"));
+                }
+                if ids.len() <= sent {
+                    return Ok(());
+                }
+                sent = ids.len();
+                let rows = ids
+                    .iter()
+                    .map(|&id| {
+                        let entry = index.entry(id);
+                        SessionRow {
+                            path: entry.path(),
+                            is_dir: entry.is_dir,
+                            size: entry.size,
+                            modified_unix: entry.modified,
+                        }
+                    })
+                    .collect();
+                let frame = SessionResponse::Rows {
+                    state: SessionState {
+                        generation: 0,
+                        total_count: sent,
+                        total_size: 0,
+                    },
+                    offset: 0,
+                    rows,
+                }
+                .encode();
+                if writer.is_none() {
+                    let mut preview_stream = stream.try_clone()?;
+                    // One queued preview bounds memory. A slow reader may miss an
+                    // intermediate preview, but never delays the index computation.
+                    let (sender, receiver) = std::sync::mpsc::sync_channel::<Vec<u8>>(1);
+                    let handle = scope.spawn(move || -> io::Result<()> {
+                        for frame in receiver {
+                            write_frame(&mut preview_stream, &frame)?;
+                        }
+                        Ok(())
+                    });
+                    writer = Some((sender, handle));
+                }
+                match writer.as_ref().map(|(sender, _)| sender.try_send(frame)) {
+                    Some(Err(std::sync::mpsc::TrySendError::Disconnected(_))) => {
+                        Err(io::Error::other("preview connection closed"))
+                    }
+                    _ => Ok(()),
+                }
+            })
+            .map_err(|error| error.to_string());
+        // The index lock is released before waiting for the preview writer.
+        // Joining also keeps the completion frame after all previews.
+        if let Some((sender, handle)) = writer {
+            drop(sender);
+            handle
+                .join()
+                .map_err(|_| io::Error::other("preview writer panicked"))??;
+        }
+        Ok(opened)
+    })
+}
+
+fn serve(
+    stream: &mut UnixStream,
+    open: &SessionOpen,
+    env: &SessionEnv,
+    daemon: &Daemon,
+    preview_after: Option<Duration>,
+    first_rows: Option<usize>,
+) -> io::Result<()> {
     stream.set_read_timeout(Some(IDLE_TIMEOUT))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     if client_gone(stream) {
         return Ok(());
     }
-    let opened = if progressive {
-        let mut preview_stream = stream.try_clone()?;
-        std::thread::scope(|scope| -> io::Result<Result<Session, String>> {
-            // One queued preview bounds memory. A slow reader may miss an
-            // intermediate preview, but never delays the index computation.
-            let (sender, receiver) = std::sync::mpsc::sync_channel::<Vec<u8>>(1);
-            let writer = scope.spawn(move || -> io::Result<()> {
-                for frame in receiver {
-                    write_frame(&mut preview_stream, &frame)?;
-                }
-                Ok(())
-            });
-            let opened = {
-                if client_gone(stream) {
-                    Err("superseded".to_string())
-                } else {
-                    let mut sent = 0;
-                    Session::open_preview(daemon, open, env.config.index_size, |index, ids| {
-                        if client_gone(stream) {
-                            return Err(io::Error::other("superseded"));
-                        }
-                        if ids.len() <= sent {
-                            return Ok(());
-                        }
-                        sent = ids.len();
-                        let rows = ids
-                            .iter()
-                            .map(|&id| {
-                                let entry = index.entry(id);
-                                SessionRow {
-                                    path: entry.path(),
-                                    is_dir: entry.is_dir,
-                                    size: entry.size,
-                                    modified_unix: entry.modified,
-                                }
-                            })
-                            .collect();
-                        let frame = SessionResponse::Rows {
-                            state: SessionState {
-                                generation: 0,
-                                total_count: sent,
-                                total_size: 0,
-                            },
-                            offset: 0,
-                            rows,
-                        }
-                        .encode();
-                        match sender.try_send(frame) {
-                            Ok(()) | Err(std::sync::mpsc::TrySendError::Full(_)) => Ok(()),
-                            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
-                                Err(io::Error::other("preview connection closed"))
-                            }
-                        }
-                    })
-                    .map_err(|error| error.to_string())
-                }
-            };
-            // The index lock is released before waiting for the preview writer.
-            // Joining also keeps the final State frame after all previews.
-            drop(sender);
-            writer
-                .join()
-                .map_err(|_| io::Error::other("preview writer panicked"))??;
-            Ok(opened)
-        })?
-    } else {
-        if client_gone(stream) {
-            return Ok(());
-        }
-        Session::open(daemon, open, env.config.index_size)
+    let index_size = env.config.index_size;
+    let opened = match preview_after {
+        Some(delay) => open_progressively(stream, open, index_size, daemon, delay)?,
+        None => Session::open(daemon, open, index_size),
     };
     let mut session = match opened {
         Ok(session) => session,
         Err(error) => return write_frame(stream, &SessionResponse::Error(error).encode()),
     };
-    write_frame(stream, &SessionResponse::State(session.state()).encode())?;
+    let completion = match first_rows {
+        Some(len) => session.handle(daemon, SessionRequest::Fetch { offset: 0, len }, env),
+        None => SessionResponse::State(session.state()),
+    };
+    write_frame(stream, &completion.encode())?;
     while let Some(bytes) = read_frame(stream, MAX_SESSION_FRAME_SIZE)? {
         let response = match SessionRequest::decode(&bytes) {
             Ok(request) => session.handle(daemon, request, env),

@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
-use toge_core::ipc::session::{SessionClient, SessionOpen};
+use toge_core::ipc::session::{
+    SessionClient, SessionOpen, SessionRequest, SessionResponse, SessionRow,
+};
 use toge_core::ipc::{MAX_IPC_MESSAGE_SIZE, Request, Response, StatusResponse};
 
 pub fn socket_path() -> PathBuf {
@@ -144,34 +146,67 @@ pub fn status(sock: &Path) -> io::Result<StatusResponse> {
     }
 }
 
-/// Open a result session. `register` sees the socket before the (possibly
-/// slow) initial query runs, so a superseding edit can shut it down.
+/// Whether opening a session failed because the daemon is not running or is
+/// not serving its index yet, as opposed to rejecting the query.
+pub fn daemon_unavailable(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+    ) || error.to_string() == "daemon not ready"
+}
+
+/// Open a result session with its first `rows` rows. `register` sees the socket
+/// before the (possibly slow) initial query runs, so a superseding edit can shut
+/// it down.
 pub fn open_session(
     sock: &Path,
-    open: SessionOpen,
-    register: impl FnOnce(&UnixStream) -> io::Result<()>,
-    preview: impl FnMut(Vec<toge_core::ipc::session::SessionRow>) -> io::Result<()>,
-) -> io::Result<SessionClient<UnixStream>> {
+    open: &SessionOpen,
+    rows: usize,
+    register: impl Fn(&UnixStream) -> io::Result<()>,
+    mut preview: impl FnMut(Vec<SessionRow>) -> io::Result<()>,
+) -> io::Result<(SessionClient<UnixStream>, Vec<SessionRow>)> {
+    let unsupported = |error: &io::Error| error.to_string() == "unknown request type";
     let connection = connect(sock, QUERY_TIMEOUT)?;
     register(&connection)?;
-    SessionClient::open_with_preview(connection, open, preview).map_err(|error| {
-        if error.to_string() == "unknown request type" {
-            io::Error::other(
-                "Daemon does not support progressive result sessions. Restart or rebuild toged.",
-            )
-        } else {
-            response_error(error)
-        }
-    })
+    let opened = SessionClient::open_with_page(connection, open.clone(), rows, &mut preview);
+    match opened {
+        // A daemon from before inline first pages, still running after an update.
+        Err(error) if unsupported(&error) => {}
+        opened => return opened.map_err(response_error),
+    }
+    let connection = connect(sock, QUERY_TIMEOUT)?;
+    register(&connection)?;
+    let mut session = SessionClient::open_with_preview(connection, open.clone(), preview).map_err(
+        |error| {
+            if unsupported(&error) {
+                io::Error::other(
+                    "Daemon does not support progressive result sessions. Restart or rebuild toged.",
+                )
+            } else {
+                response_error(error)
+            }
+        },
+    )?;
+    let page = fetch_page(&mut session, rows)?;
+    Ok((session, page))
+}
+
+/// The first `len` rows of the current result order.
+pub fn fetch_page<S: Read + Write>(
+    session: &mut SessionClient<S>,
+    len: usize,
+) -> io::Result<Vec<SessionRow>> {
+    match session.request(&SessionRequest::Fetch { offset: 0, len })? {
+        SessionResponse::Rows { rows, .. } => Ok(rows),
+        _ => Err(io::Error::other("unexpected first page response")),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::os::unix::net::UnixListener;
-    use toge_core::ipc::session::{
-        SessionRequest, SessionResponse, SessionState, read_frame, write_frame,
-    };
+    use toge_core::ipc::session::{SessionState, read_frame, write_frame};
 
     #[test]
     fn rejects_oversized_and_truncated_frames() {
@@ -225,70 +260,134 @@ mod tests {
     }
 
     #[test]
-    fn session_open_sends_query_and_sort_and_reports_legacy_daemons() {
-        for scenario in ["ok", "legacy"] {
+    fn session_open_sends_query_and_sort_and_falls_back_for_older_daemons() {
+        let open = SessionOpen {
+            raw: ".mkv".into(),
+            sort: Some((toge_core::sort::SortKey::Size, false)),
+        };
+        let state = SessionState {
+            generation: 1,
+            total_count: 1113,
+            total_size: 0,
+        };
+        let page = SessionResponse::Rows {
+            state,
+            offset: 0,
+            rows: vec![SessionRow {
+                path: "/a.mkv".into(),
+                is_dir: false,
+                size: 1,
+                modified_unix: 0,
+            }],
+        };
+        let paged = Request::OpenSessionPage {
+            open: open.clone(),
+            rows: 256,
+        };
+        let unknown = || SessionResponse::Error("unknown request type".into());
+        // Newest request supported, only previews supported, no sessions at all.
+        for supported in [2, 1, 0] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("daemon.sock");
             let listener = UnixListener::bind(&path).unwrap();
+            let (open, paged, page) = (open.clone(), paged.clone(), page.clone());
+            let preview_request = Request::OpenSessionPreview(open.clone());
             let server = thread::spawn(move || {
-                let (mut stream, _) = listener.accept().unwrap();
-                let bytes = read_frame(&mut stream, 1 << 20).unwrap().unwrap();
-                assert_eq!(
-                    Request::decode(&bytes).unwrap(),
-                    Request::OpenSessionPreview(SessionOpen {
-                        raw: ".mkv".into(),
-                        sort: Some((toge_core::sort::SortKey::Size, false)),
-                    })
-                );
-                let response = if scenario == "ok" {
-                    SessionResponse::State(SessionState {
-                        generation: 1,
-                        total_count: 1113,
-                        total_size: 0,
-                    })
-                } else {
-                    SessionResponse::Error("unknown request type".into())
-                };
-                write_frame(&mut stream, &response.encode()).unwrap();
-                if scenario == "ok" {
+                let accept = |expected: &Request, response: &SessionResponse| {
+                    let (mut stream, _) = listener.accept().unwrap();
                     let bytes = read_frame(&mut stream, 1 << 20).unwrap().unwrap();
-                    assert_eq!(
-                        SessionRequest::decode(&bytes).unwrap(),
-                        SessionRequest::Sync
-                    );
-                }
+                    assert_eq!(&Request::decode(&bytes).unwrap(), expected);
+                    write_frame(&mut stream, &response.encode()).unwrap();
+                    stream
+                };
+                let answer = |stream: &mut UnixStream, expected, response: &SessionResponse| {
+                    let bytes = read_frame(stream, 1 << 20).unwrap().unwrap();
+                    assert_eq!(SessionRequest::decode(&bytes).unwrap(), expected);
+                    write_frame(stream, &response.encode()).unwrap();
+                };
+                let fetch = SessionRequest::Fetch {
+                    offset: 0,
+                    len: 256,
+                };
+                let mut stream = match supported {
+                    2 => accept(&paged, &page),
+                    1 => {
+                        accept(&paged, &unknown());
+                        let mut stream = accept(&preview_request, &SessionResponse::State(state));
+                        answer(&mut stream, fetch, &page);
+                        stream
+                    }
+                    _ => {
+                        accept(&paged, &unknown());
+                        accept(&preview_request, &unknown());
+                        return;
+                    }
+                };
+                answer(
+                    &mut stream,
+                    SessionRequest::Sync,
+                    &SessionResponse::State(state),
+                );
             });
-            let mut registered = false;
+            let registered = std::cell::Cell::new(0);
             let result = open_session(
                 &path,
-                SessionOpen {
-                    raw: ".mkv".into(),
-                    sort: Some((toge_core::sort::SortKey::Size, false)),
-                },
+                &open,
+                256,
                 |_| {
-                    registered = true;
+                    registered.set(registered.get() + 1);
                     Ok(())
                 },
                 |_| Ok(()),
             );
-            assert!(registered);
-            match scenario {
-                "ok" => {
-                    let mut session = result.unwrap();
-                    assert_eq!(session.state().total_count, 1113);
-                    // The fake daemon closes after the request: EOF is an error.
-                    assert!(session.request(&SessionRequest::Sync).is_err());
-                }
-                _ => assert!(
-                    result
-                        .err()
-                        .unwrap()
-                        .to_string()
-                        .contains("Restart or rebuild")
-                ),
+            // Every connection can be cancelled by a superseding edit.
+            assert_eq!(registered.get(), if supported == 2 { 1 } else { 2 });
+            if supported > 0 {
+                let (mut session, rows) = result.unwrap();
+                assert_eq!(session.state().total_count, 1113);
+                assert_eq!(rows[0].path, "/a.mkv");
+                session.request(&SessionRequest::Sync).unwrap();
+                // The fake daemon closes after the request: EOF is an error.
+                assert!(session.request(&SessionRequest::Sync).is_err());
+            } else {
+                let error = result.err().unwrap();
+                assert!(error.to_string().contains("Restart or rebuild"));
             }
             server.join().unwrap();
         }
+    }
+
+    #[test]
+    fn only_a_missing_or_starting_daemon_is_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.sock");
+        let open = SessionOpen {
+            raw: String::new(),
+            sort: None,
+        };
+        let attempt = || {
+            open_session(&path, &open, 256, |_| Ok(()), |_| Ok(()))
+                .err()
+                .unwrap()
+        };
+        assert!(daemon_unavailable(&attempt()));
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = thread::spawn(move || {
+            for error in ["daemon not ready", "invalid regex"] {
+                let (mut stream, _) = listener.accept().unwrap();
+                read_frame(&mut stream, 1 << 20).unwrap().unwrap();
+                write_frame(&mut stream, &SessionResponse::Error(error.into()).encode()).unwrap();
+            }
+        });
+        assert!(daemon_unavailable(&attempt()));
+        assert!(!daemon_unavailable(&attempt()));
+        server.join().unwrap();
+        // Refused like a stale socket file. Dropping the listener would not do:
+        // a process spawned by a parallel test can briefly keep it open.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, "").unwrap();
+        assert_eq!(attempt().kind(), io::ErrorKind::ConnectionRefused);
+        assert!(daemon_unavailable(&attempt()));
     }
 
     #[test]
@@ -302,10 +401,11 @@ mod tests {
         });
         let result = open_session(
             &path,
-            SessionOpen {
+            &SessionOpen {
                 raw: String::new(),
                 sort: None,
             },
+            256,
             |_| Err(io::Error::other("superseded")),
             |_| Ok(()),
         );

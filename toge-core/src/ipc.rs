@@ -14,6 +14,12 @@ pub enum Request {
     OpenSession(session::SessionOpen),
     /// Open with bounded preview rows before the final sorted state.
     OpenSessionPreview(session::SessionOpen),
+    /// Open with the first `rows` sorted rows in the completion, and previews
+    /// only if the query is slow.
+    OpenSessionPage {
+        open: session::SessionOpen,
+        rows: usize,
+    },
     Status,
     Flush,
     Reindex,
@@ -262,6 +268,12 @@ impl Request {
                 push_string(&mut buf, &open.raw);
                 session::push_sort(&mut buf, open.sort);
             }
+            Request::OpenSessionPage { open, rows } => {
+                buf.push(9);
+                push_string(&mut buf, &open.raw);
+                session::push_sort(&mut buf, open.sort);
+                push_usize(&mut buf, *rows);
+            }
             Request::Status => buf.push(2),
             Request::Flush => buf.push(3),
             Request::Reindex => buf.push(4),
@@ -311,18 +323,25 @@ impl Request {
                     Ok(Request::Query(query))
                 }
             }
-            7 | 8 => {
+            7..=9 => {
                 let raw = take_string(bytes, &mut off).ok_or("missing raw")?;
                 let sort = session::take_sort(bytes, &mut off).ok_or("invalid sort")?;
+                let open = session::SessionOpen { raw, sort };
+                let request = match bytes[0] {
+                    7 => Request::OpenSession(open),
+                    8 => Request::OpenSessionPreview(open),
+                    _ => {
+                        let rows = take_usize(bytes, &mut off).ok_or("missing row count")?;
+                        if rows > session::MAX_SESSION_FETCH {
+                            return Err("too many initial session rows".into());
+                        }
+                        Request::OpenSessionPage { open, rows }
+                    }
+                };
                 if off != bytes.len() {
                     return Err("trailing session bytes".into());
                 }
-                let open = session::SessionOpen { raw, sort };
-                Ok(if bytes[0] == 8 {
-                    Request::OpenSessionPreview(open)
-                } else {
-                    Request::OpenSession(open)
-                })
+                Ok(request)
             }
             2 => Ok(Request::Status),
             3 => Ok(Request::Flush),

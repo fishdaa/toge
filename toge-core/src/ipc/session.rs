@@ -7,6 +7,8 @@
 //! until the client disconnects, which discards the session.
 //! [`Request::OpenSessionPreview`] additionally emits bounded generation-zero
 //! row previews in index order during matching, before the sorted state.
+//! [`Request::OpenSessionPage`] completes with the first sorted rows instead of
+//! a bare state, and only sends previews when the query is slow.
 
 use super::{Request, push_string, push_u64, push_usize, take_string, take_u64, take_usize};
 use crate::sort::SortKey;
@@ -350,7 +352,8 @@ impl<S: Read + Write> SessionClient<S> {
     /// Send the open request and wait for the initial state.
     pub fn open(mut stream: S, open: SessionOpen) -> io::Result<Self> {
         Self::open_request(&mut stream, &Request::OpenSession(open))?;
-        Self::finish_open(stream, |_| Ok(()))
+        let (client, _) = Self::finish_open(stream, false, |_| Ok(()))?;
+        Ok(client)
     }
 
     /// Preview rows are in index order, generation zero, and bounded to one page.
@@ -361,17 +364,39 @@ impl<S: Read + Write> SessionClient<S> {
         preview: impl FnMut(Vec<SessionRow>) -> io::Result<()>,
     ) -> io::Result<Self> {
         Self::open_request(&mut stream, &Request::OpenSessionPreview(open))?;
-        Self::finish_open(stream, preview)
+        let (client, _) = Self::finish_open(stream, false, preview)?;
+        Ok(client)
+    }
+
+    /// Open and receive the first `rows` sorted rows in one round trip. A slow
+    /// query first sends previews, as in [`Self::open_with_preview`].
+    pub fn open_with_page(
+        mut stream: S,
+        open: SessionOpen,
+        rows: usize,
+        preview: impl FnMut(Vec<SessionRow>) -> io::Result<()>,
+    ) -> io::Result<(Self, Vec<SessionRow>)> {
+        Self::open_request(&mut stream, &Request::OpenSessionPage { open, rows })?;
+        let (client, page) = Self::finish_open(stream, true, preview)?;
+        if page.len() > rows {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "inconsistent session response",
+            ));
+        }
+        Ok((client, page))
     }
 
     fn open_request(stream: &mut S, request: &Request) -> io::Result<()> {
         write_frame(stream, &request.encode())
     }
 
+    /// Read previews up to the completion, which carries rows if `with_page`.
     fn finish_open(
         stream: S,
+        with_page: bool,
         mut preview: impl FnMut(Vec<SessionRow>) -> io::Result<()>,
-    ) -> io::Result<Self> {
+    ) -> io::Result<(Self, Vec<SessionRow>)> {
         let mut client = Self {
             stream,
             state: SessionState {
@@ -382,9 +407,9 @@ impl<S: Read + Write> SessionClient<S> {
         };
         loop {
             match client.read()? {
-                SessionResponse::State(state) => {
+                SessionResponse::State(state) if !with_page => {
                     client.state = state;
-                    return Ok(client);
+                    return Ok((client, Vec::new()));
                 }
                 SessionResponse::Rows {
                     state,
@@ -395,6 +420,14 @@ impl<S: Read + Write> SessionClient<S> {
                     && rows.len() <= SESSION_PREVIEW_ROWS =>
                 {
                     preview(rows)?;
+                }
+                SessionResponse::Rows {
+                    state,
+                    offset: 0,
+                    rows,
+                } if with_page && state.generation > 0 => {
+                    client.state = state;
+                    return Ok((client, rows));
                 }
                 _ => {
                     return Err(io::Error::new(
@@ -519,6 +552,23 @@ mod tests {
             sort: Some((SortKey::Size, true)),
         });
         assert_eq!(Request::decode(&open.encode()).unwrap(), open);
+    }
+
+    #[test]
+    fn open_with_page_round_trips_and_bounds_its_row_count() {
+        let request = |rows| Request::OpenSessionPage {
+            open: SessionOpen {
+                raw: ".mkv".into(),
+                sort: Some((SortKey::Size, true)),
+            },
+            rows,
+        };
+        let valid = request(MAX_SESSION_FETCH);
+        assert_eq!(Request::decode(&valid.encode()).unwrap(), valid);
+        assert!(Request::decode(&request(MAX_SESSION_FETCH + 1).encode()).is_err());
+        let mut trailing = valid.encode();
+        trailing.push(0);
+        assert!(Request::decode(&trailing).is_err());
     }
 
     #[test]

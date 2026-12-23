@@ -669,7 +669,10 @@ fn handle_request(req: Request, state_dir: &Path, config: &Config, daemon: &Daem
             }
             handle_query(&daemon.index, &q, config.index_size)
         }
-        Request::StreamQuery(_) | Request::OpenSession(_) | Request::OpenSessionPreview(_) => {
+        Request::StreamQuery(_)
+        | Request::OpenSession(_)
+        | Request::OpenSessionPreview(_)
+        | Request::OpenSessionPage { .. } => {
             Response::Error("stream request requires a streaming connection".into())
         }
         Request::Quit => unreachable!(),
@@ -1315,7 +1318,10 @@ fn serve(
         // other requests finish on their own.
         let session_socket = matches!(
             req,
-            Request::OpenSession(_) | Request::OpenSessionPreview(_) | Request::StreamQuery(_)
+            Request::OpenSession(_)
+                | Request::OpenSessionPreview(_)
+                | Request::OpenSessionPage { .. }
+                | Request::StreamQuery(_)
         )
         .then(|| s.try_clone().ok())
         .flatten();
@@ -1330,6 +1336,10 @@ fn serve(
                 let preview = matches!(request, Request::OpenSessionPreview(_));
                 let env = session::SessionEnv::new(&config, &state_dir, &config_dir);
                 let _ = session::serve_session_with_preview(&mut s, open, &env, &daemon, preview);
+            }
+            Request::OpenSessionPage { open, rows } => {
+                let env = session::SessionEnv::new(&config, &state_dir, &config_dir);
+                let _ = session::serve_session_with_page(&mut s, &open, &env, &daemon, rows);
             }
             req => {
                 let resp = handle_request(req, &state_dir, &config, &daemon);
