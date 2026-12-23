@@ -229,6 +229,9 @@ impl InotifyWatcher {
                     }
                 }
                 if ev.mask & libc::IN_DELETE != 0 {
+                    if is_dir {
+                        let _ = self.unwatch(&path);
+                    }
                     out.push(WatchEvent::Delete {
                         path: path_str.clone(),
                     });
@@ -408,7 +411,7 @@ mod tests {
         fs::write(&file, b"hello").unwrap();
         assert!(
             wait_for_event(&mut watcher, Duration::from_secs(2), |ev| {
-                matches!(ev, WatchEvent::Create { path, is_dir: false } if path == &file_str)
+                matches!(ev, WatchEvent::Create { path, is_dir: false } if *path == file_str)
             }),
             "expected create event for {file_str}"
         );
@@ -418,7 +421,7 @@ mod tests {
         fs::write(&file, b"updated").unwrap();
         assert!(
             wait_for_event(&mut watcher, Duration::from_secs(2), |ev| {
-                matches!(ev, WatchEvent::Modify { path } if path == &file_str)
+                matches!(ev, WatchEvent::Modify { path } if *path == file_str)
             }),
             "expected modify event for {file_str}"
         );
@@ -428,7 +431,7 @@ mod tests {
         fs::remove_file(&file).unwrap();
         assert!(
             wait_for_event(&mut watcher, Duration::from_secs(2), |ev| {
-                matches!(ev, WatchEvent::Delete { path } if path == &file_str)
+                matches!(ev, WatchEvent::Delete { path } if *path == file_str)
             }),
             "expected delete event for {file_str}"
         );
@@ -606,6 +609,62 @@ mod tests {
                 matches!(ev, WatchEvent::Delete { path } if path == &watched_root_str)
             }),
             "expected Delete event when watched root itself is removed"
+        );
+    }
+
+    #[test]
+    fn delete_and_recreate_directory_before_poll_keeps_watching_new_children() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut watcher = InotifyWatcher::new(Excludes::new()).unwrap();
+        watcher.watch(dir.path()).unwrap();
+
+        let sub = dir.path().join("recreated");
+        fs::create_dir(&sub).unwrap();
+        let _ = watcher.poll_events().unwrap();
+
+        // Delete and recreate before a single poll_events() call.
+        fs::remove_dir(&sub).unwrap();
+        fs::create_dir(&sub).unwrap();
+        let _ = watcher.poll_events().unwrap();
+
+        // Subsequent child creation inside the recreated directory must still be observed.
+        let child = sub.join("after.txt");
+        fs::write(&child, b"ok").unwrap();
+        let events = watcher.poll_events().unwrap();
+        let child_str = child.to_string_lossy().into_owned();
+        assert!(
+            events.iter().any(|ev| matches!(
+                ev,
+                WatchEvent::Create { path, is_dir: false } if *path == child_str
+            )),
+            "expected Create for {child_str}, got {events:?}"
+        );
+    }
+
+    #[test]
+    fn rewatching_root_after_overflow_restores_missed_subdirectory_watches() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut watcher = InotifyWatcher::new(Excludes::new()).unwrap();
+        watcher.watch(dir.path()).unwrap();
+
+        // Simulate a directory created while events were dropped by creating it and
+        // discarding pending events without letting poll_events install its watch.
+        let missed = dir.path().join("missed_dir");
+        fs::create_dir(&missed).unwrap();
+        // Re-walk watches (as toged does on WatchEvent::Overflow).
+        watcher.watch(dir.path()).unwrap();
+        let _ = watcher.poll_events().unwrap();
+
+        let file = missed.join("edited.txt");
+        fs::write(&file, b"hello").unwrap();
+        let events = watcher.poll_events().unwrap();
+        let file_str = file.to_string_lossy().into_owned();
+        assert!(
+            events.iter().any(|ev| matches!(
+                ev,
+                WatchEvent::Create { path, is_dir: false } if *path == file_str
+            )),
+            "expected Create for {file_str}, got {events:?}"
         );
     }
 }

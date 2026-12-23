@@ -1739,7 +1739,7 @@ enum IndexChange {
 fn resolve_events(
     events: Vec<WatchEvent>,
     scope: &WatchScope,
-    watcher: &mut impl FsWatcher,
+    _watcher: &mut impl FsWatcher,
 ) -> Vec<IndexChange> {
     let mut changes = Vec::new();
     for event in events {
@@ -1756,7 +1756,6 @@ fn resolve_events(
             }
             WatchEvent::Delete { path } => {
                 if scope.covers(&path, false) {
-                    let _ = watcher.unwatch(Path::new(&path));
                     changes.push(IndexChange::Delete { path });
                 }
             }
@@ -1770,9 +1769,7 @@ fn resolve_events(
                 let from_covered = scope.covers(&from, false);
                 let to_is_dir = Path::new(&to).is_dir();
                 let to_covered = scope.covers(&to, to_is_dir);
-                if from_covered {
-                    let _ = watcher.unwatch(Path::new(&from));
-                }
+
                 match (from_covered, to_covered) {
                     (false, false) => {}
                     (true, false) => changes.push(IndexChange::Delete { path: from }),
@@ -1940,7 +1937,21 @@ fn start_watcher(
                     continue;
                 }
 
+                let had_overflow = events
+                    .iter()
+                    .any(|event| matches!(event, WatchEvent::Overflow { .. }));
                 let changes = resolve_events(events, &scope, &mut watcher);
+                if had_overflow {
+                    for root in &scope.roots {
+                        if let Err(err) = watcher.watch(root) {
+                            eprintln!(
+                                "Failed to repair {} watches for {} after overflow: {err}",
+                                watcher.kind(),
+                                root.display()
+                            );
+                        }
+                    }
+                }
                 if apply_changes(&daemon, &changes, &config, &scope.roots) {
                     request_resync(&resync, &daemon, &config, &state_dir);
                 }

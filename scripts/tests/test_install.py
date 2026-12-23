@@ -162,3 +162,48 @@ class InstallTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+    def test_index_size_merges_without_truncating_existing_config(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bundle = self._make_bundle(root)
+            prefix = root / "prefix with space"
+            env = {
+                **os.environ,
+                "HOME": str(root / "home"),
+                "XDG_DATA_HOME": str(root / "data"),
+                "XDG_CONFIG_HOME": str(root / "config"),
+            }
+            cfg = root / "config" / "toge" / "config.toml"
+            cfg.parent.mkdir(parents=True, exist_ok=True)
+            cfg.write_text(
+                '[index]\nsize = false\n\n[roots]\nauto_detect = false\ninclude = ["/keep/me"]\n\n[exclude]\nfolders = ["node_modules"]\n'
+            )
+            autostart = root / "config" / "autostart" / "toge.desktop"
+            autostart.parent.mkdir(parents=True, exist_ok=True)
+            autostart.write_text("[Desktop Entry]\nName=Toge\n")
+
+            subprocess.run(
+                [
+                    "sh",
+                    str(bundle / "install.sh"),
+                    "--prefix",
+                    str(prefix),
+                    "--index-size",
+                    "--no-autostart",
+                    "--no-caps",
+                    "--yes",
+                ],
+                env=env,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+
+            updated = cfg.read_text()
+            self.assertIn("size = true", updated)
+            self.assertIn('include = ["/keep/me"]', updated)
+            self.assertIn('folders = ["node_modules"]', updated)
+            self.assertFalse(autostart.exists())
+            desktop = (root / "data" / "applications" / "toge.desktop").read_text()
+            self.assertIn(f'Exec="{prefix}/bin/toge-slint"', desktop)
