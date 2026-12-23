@@ -199,6 +199,7 @@ pub fn ensure_daemon_running(sock: &Path) -> io::Result<()> {
 
 const STATUS_TIMEOUT: Duration = Duration::from_secs(2);
 const QUERY_TIMEOUT: Duration = Duration::from_secs(30);
+const REINDEX_TIMEOUT: Duration = Duration::from_mins(5);
 
 fn connect(sock: &Path, timeout: Duration) -> io::Result<UnixStream> {
     let stream = UnixStream::connect(sock)?;
@@ -254,6 +255,20 @@ pub fn status(sock: &Path) -> io::Result<StatusResponse> {
     match read_response(&mut stream)? {
         Response::Status(s) => Ok(s),
         Response::Error(e) => Err(io::Error::other(e)),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unexpected response type",
+        )),
+    }
+}
+
+/// Ask the running daemon to rebuild its index from disk.
+pub fn reindex(sock: &Path) -> io::Result<()> {
+    let mut stream = connect(sock, REINDEX_TIMEOUT)?;
+    send_request(&mut stream, &Request::Reindex)?;
+    match read_response(&mut stream)? {
+        Response::Ok => Ok(()),
+        Response::Error(error) => Err(io::Error::other(error)),
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "unexpected response type",
@@ -620,5 +635,29 @@ mod tests {
         // Executable regular sibling is accepted.
         std::fs::set_permissions(&sibling, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(resolve_sibling_daemon_binary(Some(&exe)).unwrap(), sibling);
+    fn reindex_sends_reindex_request_and_propagates_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = thread::spawn(move || {
+            for response in [Response::Ok, Response::Error("disk full".into())] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut len_buf = [0u8; 8];
+                stream.read_exact(&mut len_buf).unwrap();
+                let len = usize::try_from(u64::from_le_bytes(len_buf)).unwrap();
+                let mut body = vec![0u8; len];
+                stream.read_exact(&mut body).unwrap();
+                assert_eq!(Request::decode(&body).unwrap(), Request::Reindex);
+                let reply = response.encode();
+                stream
+                    .write_all(&(reply.len() as u64).to_le_bytes())
+                    .unwrap();
+                stream.write_all(&reply).unwrap();
+            }
+        });
+        assert!(reindex(&path).is_ok());
+        let err = reindex(&path).unwrap_err();
+        assert!(err.to_string().contains("disk full"));
+        server.join().unwrap();
     }
 }

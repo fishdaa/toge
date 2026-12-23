@@ -31,10 +31,21 @@ pub fn valid_widths(widths: ColumnWidths) -> Option<ColumnWidths> {
     Some(valid)
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct UiState {
     pub sort: Option<SortState>,
     pub column_widths: Option<ColumnWidths>,
+    pub preview_visible: bool,
+}
+
+impl Default for UiState {
+    fn default() -> Self {
+        Self {
+            sort: None,
+            column_widths: None,
+            preview_visible: true,
+        }
+    }
 }
 
 pub fn path() -> PathBuf {
@@ -54,7 +65,7 @@ impl UiState {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(error) => return Err(error),
         };
-        let (mut column, mut ascending, mut widths) = (None, None, None);
+        let (mut column, mut ascending, mut widths, mut preview_visible) = (None, None, None, true);
         for line in text.lines() {
             let Some((key, value)) = line.split('#').next().unwrap_or_default().split_once('=')
             else {
@@ -73,6 +84,11 @@ impl UiState {
                         .collect();
                     widths = parsed.try_into().ok().and_then(valid_widths);
                 }
+                "preview_visible" => {
+                    if let Ok(visible) = value.parse::<bool>() {
+                        preview_visible = visible;
+                    }
+                }
                 _ => {}
             }
         }
@@ -83,6 +99,7 @@ impl UiState {
         Ok(Self {
             sort,
             column_widths: widths,
+            preview_visible,
         })
     }
 
@@ -108,6 +125,7 @@ impl UiState {
         if let Some([name, path, size]) = self.column_widths.and_then(valid_widths) {
             let _ = writeln!(text, "column_widths = [{name}, {path}, {size}]");
         }
+        let _ = writeln!(text, "preview_visible = {}", self.preview_visible);
         let parent = path
             .parent()
             .ok_or_else(|| io::Error::other("Missing settings directory"))?;
@@ -156,6 +174,7 @@ pub fn connect(
     if let Some([name, path, size]) = current.column_widths {
         ui.invoke_apply_column_widths(name, path, size);
     }
+    ui.set_preview_visible(current.preview_visible);
     let weak = slint::ComponentHandle::as_weak(ui);
     let (sort_state, sort_path) = (state.clone(), path.clone());
     ui.on_sort_results(move |column, ascending| {
@@ -176,6 +195,20 @@ pub fn connect(
         state.sort = Some(SortState { column, ascending });
         if let Err(error) = state.save(&sort_path) {
             ui.set_status(format!("Could not save table sort: {error}").into());
+        }
+    });
+    let weak = slint::ComponentHandle::as_weak(ui);
+    let (preview_state, preview_path) = (state.clone(), path.clone());
+    ui.on_preview_visible_changed(move |visible| {
+        let mut state = preview_state.borrow_mut();
+        if state.preview_visible == visible {
+            return;
+        }
+        state.preview_visible = visible;
+        if let Err(error) = state.save(&preview_path)
+            && let Some(ui) = weak.upgrade()
+        {
+            ui.set_status(format!("Could not save preview setting: {error}").into());
         }
     });
     let weak = slint::ComponentHandle::as_weak(ui);
@@ -210,6 +243,7 @@ mod tests {
                 let expected = UiState {
                     sort: Some(SortState { column, ascending }),
                     column_widths: None,
+                    ..UiState::default()
                 };
                 expected.save(&path).unwrap();
                 assert_eq!(UiState::load(&path).unwrap(), expected);
@@ -221,6 +255,7 @@ mod tests {
                 ascending: false,
             }),
             column_widths: None,
+            ..UiState::default()
         }
         .save(&path)
         .unwrap();
@@ -244,6 +279,7 @@ mod tests {
                 ascending: true,
             }),
             column_widths: Some([260.0, 410.0, 96.0]),
+            ..UiState::default()
         };
         state.save(&path).unwrap();
         assert_eq!(UiState::load(&path).unwrap(), state);
@@ -251,9 +287,51 @@ mod tests {
         let widths_only = UiState {
             sort: None,
             column_widths: Some([180.0, 200.0, 80.0]),
+            ..UiState::default()
         };
         widths_only.save(&path).unwrap();
         assert_eq!(UiState::load(&path).unwrap(), widths_only);
+    }
+
+    #[test]
+    fn preview_visible_preference_round_trips_and_defaults_to_true() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("slint-ui.toml");
+        assert!(UiState::load(&path).unwrap().preview_visible);
+
+        let hidden = UiState {
+            sort: Some(SortState {
+                column: 0,
+                ascending: true,
+            }),
+            column_widths: Some([210.0, 320.0, 85.0]),
+            preview_visible: false,
+        };
+        hidden.save(&path).unwrap();
+        assert_eq!(UiState::load(&path).unwrap(), hidden);
+
+        let shown = UiState {
+            preview_visible: true,
+            ..hidden
+        };
+        shown.save(&path).unwrap();
+        assert_eq!(UiState::load(&path).unwrap(), shown);
+
+        // An invalid preview_visible entry falls back to true without dropping other fields.
+        std::fs::write(
+            &path,
+            "sort_column = 1\nsort_ascending = false\npreview_visible = maybe\n",
+        )
+        .unwrap();
+        let loaded = UiState::load(&path).unwrap();
+        assert!(loaded.preview_visible);
+        assert_eq!(
+            loaded.sort,
+            Some(SortState {
+                column: 1,
+                ascending: false
+            })
+        );
     }
 
     #[test]
@@ -309,6 +387,7 @@ mod tests {
                     ascending: false
                 }),
                 column_widths: None,
+                ..UiState::default()
             }
             .save(&path)
             .is_err()
@@ -328,6 +407,7 @@ mod tests {
                 ascending: true,
             }),
             column_widths: Some([220.0, 340.0, 90.0]),
+            ..UiState::default()
         };
         state.save(&path).unwrap();
         assert_eq!(

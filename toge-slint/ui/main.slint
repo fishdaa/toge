@@ -23,8 +23,157 @@ export struct ShortcutEntry {
     global: bool,
 }
 
+component ToolbarButton {
+    in property <string> accessible-name;
+    in property <bool> active: false;
+    in property <bool> enabled: true;
+    callback clicked;
+    height: 34px;
+    accessible-role: button;
+    accessible-label: root.accessible-name;
+
+    focus-scope := FocusScope {
+        width: 100%; height: 100%;
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if (root.enabled && (event.text == Key.Return || event.text == " ")) {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    Rectangle {
+        width: 100%; height: 100%;
+        border-radius: 4px;
+        border-width: 1px;
+        border-color: focus-scope.has-focus
+            ? Palette.accent-background
+            : root.active
+                ? Palette.accent-background
+                : Palette.border;
+        background: root.active
+            ? Palette.accent-background
+            : Palette.foreground;
+        opacity: !root.enabled
+            ? 0.03
+            : root.active
+                ? (touch.has-hover ? 0.24 : 0.16)
+                : (touch.has-hover ? 0.10 : 0.03);
+    }
+
+    Rectangle {
+        width: 100%; height: 100%;
+        border-radius: 4px;
+        border-width: focus-scope.has-focus ? 1.5px : 1px;
+        border-color: focus-scope.has-focus || root.active
+            ? Palette.accent-background
+            : Palette.border;
+        background: transparent;
+        @children
+    }
+
+    touch := TouchArea {
+        width: 100%; height: 100%;
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+}
+
+component OptionsTab {
+    in property <string> label;
+    in property <bool> active: false;
+    callback clicked;
+    height: 34px;
+    min-width: tab-label.preferred-width + 24px;
+    accessible-role: tab;
+    accessible-label: root.label;
+
+    focus-scope := FocusScope {
+        width: 100%; height: 100%;
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == " ") {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    Rectangle {
+        width: 100%; height: 100%;
+        border-radius: 4px;
+        background: Palette.foreground;
+        opacity: root.active ? 0.10 : (touch.has-hover ? 0.06 : 0.0);
+    }
+
+    tab-label := Text {
+        width: 100%; height: 100%;
+        text: root.label;
+        font-size: 13px;
+        font-weight: root.active ? 700 : 500;
+        color: Palette.foreground;
+        opacity: root.active ? 1.0 : 0.72;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    if root.active: Rectangle {
+        x: 8px;
+        y: parent.height - 2px;
+        width: parent.width - 16px;
+        height: 2px;
+        border-radius: 1px;
+        background: Palette.accent-background;
+    }
+
+    touch := TouchArea {
+        width: 100%; height: 100%;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component SyntaxHelpRow {
+    in property <string> syntax;
+    in property <string> description;
+    HorizontalLayout {
+        spacing: 12px;
+        padding-top: 2px;
+        padding-bottom: 2px;
+        Rectangle {
+            width: 112px;
+            height: 22px;
+            border-radius: 3px;
+            background: Palette.alternate-background;
+            Text {
+                x: 6px;
+                width: parent.width - 12px;
+                height: parent.height;
+                text: root.syntax;
+                font-family: "DejaVu Sans Mono";
+                font-size: 12px;
+                color: Palette.foreground;
+                vertical-alignment: center;
+            }
+        }
+        Text {
+            horizontal-stretch: 1;
+            text: root.description;
+            font-size: 12px;
+            color: Palette.foreground;
+            opacity: 0.85;
+            vertical-alignment: center;
+            wrap: word-wrap;
+        }
+    }
+}
+
 component ContextMenuItem {
     in property <string> label;
+    in property <string> shortcut: "";
     callback activated;
     width: 100%; height: 30px;
 
@@ -35,12 +184,24 @@ component ContextMenuItem {
         opacity: touch-area.has-hover ? 0.10 : 0;
         border-radius: 3px;
     }
-    Text {
-        x: 14px; width: parent.width - 28px; height: parent.height;
-        text: root.label;
-        color: Palette.foreground;
-        vertical-alignment: center;
-        font-size: 13px;
+    HorizontalLayout {
+        padding-left: 14px; padding-right: 12px;
+        spacing: 12px;
+        Text {
+            horizontal-stretch: 1;
+            text: root.label;
+            color: Palette.foreground;
+            vertical-alignment: center;
+            font-size: 13px;
+        }
+        if root.shortcut != "": Text {
+            text: root.shortcut;
+            color: Palette.foreground;
+            opacity: 0.55;
+            vertical-alignment: center;
+            horizontal-alignment: right;
+            font-size: 11px;
+        }
     }
     touch-area := TouchArea {
         width: 100%; height: 100%;
@@ -83,10 +244,18 @@ export component AccessWindow inherits Window {
 
 export component AboutWindow inherits Window {
     title: "About Toge";
-    width: 360px; height: 270px;
+    width: 360px; height: 295px;
+    in property <string> version: "";
     VerticalBox {
-        padding: 24px; spacing: 16px;
+        padding: 24px; spacing: 12px;
         Text { text: "Toge"; font-size: 22px; font-weight: 700; horizontal-alignment: center; }
+        if root.version != "": Text {
+            text: root.version;
+            font-size: 13px;
+            color: Palette.foreground;
+            opacity: 0.65;
+            horizontal-alignment: center;
+        }
         Text { text: "Fast local file search"; horizontal-alignment: center; }
         AboutSlint { }
     }
@@ -94,15 +263,41 @@ export component AboutWindow inherits Window {
 
 export component OptionsWindow inherits Window {
     title: "Toge — Options";
-    preferred-width: 620px; preferred-height: 550px;
-    min-width: 480px; min-height: 350px;
+    preferred-width: 660px; preferred-height: 550px;
+    min-width: 500px; min-height: 400px;
     background: Palette.background;
+    in-out property <int> active-tab: 0;
+    // General
+    in-out property <bool> autostart-enabled: false;
+    in-out property <bool> index-size: true;
+    in property <string> live-updates-status: "Checking…";
+    in property <bool> live-updates-degraded: false;
+    in property <bool> live-updates-granting: false;
+    in property <bool> reindexing: false;
+    in-out property <string> general-message: "";
+    // Folders
+    in property <[string]> indexed-folders;
+    in property <[string]> excluded-folders;
+    in-out property <string> new-indexed-folder: "";
+    in-out property <string> new-excluded-folder: "";
+    in-out property <string> folders-message: "";
+    // Shortcuts
     in property <[ShortcutEntry]> shortcuts;
     in-out property <string> error-message: "";
     in property <string> global-status: "";
     private property <string> recording-id: "";
+
+    callback toggle-autostart(bool);
+    callback toggle-index-size(bool);
+    callback enable-live-updates();
+    callback reindex-now();
+    callback add-indexed-folder(string);
+    callback remove-indexed-folder(string);
+    callback add-excluded-folder(string);
+    callback remove-excluded-folder(string);
     callback save-shortcut(string, string);
     callback record-shortcut(string, string, bool, bool, bool, bool) -> bool;
+
     forward-focus: recorder;
     public function focus-recorder() { recorder.focus(); }
     recorder := FocusScope {
@@ -117,47 +312,282 @@ export component OptionsWindow inherits Window {
             return accept;
         }
         VerticalLayout {
-            padding: 20px; spacing: 12px;
-            Text { text: "Keyboard shortcuts"; font-size: 21px; font-weight: 700; color: Palette.foreground; }
-            Text {
-                text: root.recording-id == "" ? "Click Record, then press a key combination. Escape cancels; Clear disables it."
-                    : "Press the new key combination now. Escape cancels.";
-                wrap: word-wrap; color: Palette.foreground;
+            padding: 20px; spacing: 14px;
+            HorizontalLayout {
+                spacing: 6px;
+                OptionsTab {
+                    label: "General";
+                    active: root.active-tab == 0;
+                    clicked => { root.recording-id = ""; root.error-message = ""; root.active-tab = 0; }
+                }
+                OptionsTab {
+                    label: "Folders";
+                    active: root.active-tab == 1;
+                    clicked => { root.recording-id = ""; root.error-message = ""; root.active-tab = 1; }
+                }
+                OptionsTab {
+                    label: "Shortcuts";
+                    active: root.active-tab == 2;
+                    clicked => { root.error-message = ""; root.active-tab = 2; }
+                }
+                Rectangle { horizontal-stretch: 1; }
             }
-            ScrollView {
+            Rectangle { height: 1px; background: Palette.foreground; opacity: 0.12; }
+
+            if root.active-tab == 0: ScrollView {
                 vertical-stretch: 1;
+                viewport-width: self.visible-width;
                 VerticalLayout {
-                    spacing: 8px;
-                    for shortcut in root.shortcuts: HorizontalLayout {
+                    spacing: 16px;
+                    padding-right: 12px;
+                    VerticalLayout {
                         spacing: 8px;
+                        Text { text: "Startup & indexing"; font-size: 16px; font-weight: 700; color: Palette.foreground; }
+                        CheckBox {
+                            text: "Start on login (background tray & hotkeys)";
+                            checked <=> root.autostart-enabled;
+                            toggled => { root.toggle-autostart(self.checked); }
+                        }
+                        CheckBox {
+                            text: "Index file sizes";
+                            checked <=> root.index-size;
+                            toggled => { root.toggle-index-size(self.checked); }
+                        }
                         Text {
-                            text: shortcut.label;
-                            width: 165px;
+                            text: "Storing file sizes enables size: filters and total size summaries. Changing this writes config.toml.";
+                            font-size: 12px;
+                            color: Palette.foreground;
+                            opacity: 0.65;
                             wrap: word-wrap;
-                            vertical-alignment: center;
-                            color: Palette.foreground;
                         }
+                    }
+                    Rectangle { height: 1px; background: Palette.foreground; opacity: 0.10; }
+                    VerticalLayout {
+                        spacing: 8px;
+                        Text { text: "Live file updates"; font-size: 16px; font-weight: 700; color: Palette.foreground; }
                         Text {
-                            text: shortcut.binding == "" ? "Unassigned" : shortcut.binding;
-                            horizontal-stretch: 1;
-                            vertical-alignment: center;
+                            text: root.live-updates-granting
+                                ? "Waiting for system approval and restarting the index service…"
+                                : root.live-updates-status;
                             color: Palette.foreground;
+                            wrap: word-wrap;
                         }
-                        Button {
-                            text: root.recording-id == shortcut.id ? "Press keys…" : "Record";
-                            width: 100px;
-                            clicked => { root.recording-id = shortcut.id; root.error-message = ""; recorder.focus(); }
+                        if root.live-updates-degraded || root.live-updates-granting: HorizontalLayout {
+                            spacing: 10px;
+                            if root.live-updates-granting: Spinner {
+                                width: 16px; height: 16px;
+                                y: (parent.height - self.height) / 2;
+                                indeterminate: true;
+                            }
+                            Button {
+                                text: root.live-updates-granting ? "Enabling…" : "Enable live updates";
+                                enabled: !root.live-updates-granting;
+                                clicked => { root.enable-live-updates(); }
+                            }
+                            Rectangle { horizontal-stretch: 1; }
                         }
-                        Button {
-                            text: "Clear";
-                            width: 55px;
-                            clicked => { root.recording-id = ""; root.save-shortcut(shortcut.id, ""); }
+                    }
+                    Rectangle { height: 1px; background: Palette.foreground; opacity: 0.10; }
+                    VerticalLayout {
+                        spacing: 8px;
+                        Text { text: "Index maintenance"; font-size: 16px; font-weight: 700; color: Palette.foreground; }
+                        Text {
+                            text: "Rebuild the full file index from disk immediately.";
+                            font-size: 12px;
+                            color: Palette.foreground;
+                            opacity: 0.65;
+                            wrap: word-wrap;
                         }
+                        HorizontalLayout {
+                            spacing: 10px;
+                            if root.reindexing: Spinner {
+                                width: 16px; height: 16px;
+                                y: (parent.height - self.height) / 2;
+                                indeterminate: true;
+                            }
+                            Button {
+                                text: root.reindexing ? "Reindexing…" : "Reindex now";
+                                enabled: !root.reindexing;
+                                clicked => { root.reindex-now(); }
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                        }
+                    }
+                    if root.general-message != "": Text {
+                        text: root.general-message;
+                        font-size: 12px;
+                        color: Palette.foreground;
+                        opacity: 0.80;
+                        wrap: word-wrap;
                     }
                 }
             }
-            Text { text: root.global-status; color: Palette.foreground; wrap: word-wrap; }
-            Text { text: root.error-message; color: #b93535; wrap: word-wrap; }
+
+            if root.active-tab == 1: ScrollView {
+                vertical-stretch: 1;
+                viewport-width: self.visible-width;
+                VerticalLayout {
+                    spacing: 16px;
+                    padding-right: 12px;
+                    VerticalLayout {
+                        spacing: 8px;
+                        Text { text: "Indexed folders"; font-size: 16px; font-weight: 700; color: Palette.foreground; }
+                        Text {
+                            text: "Root directories scanned by Toge (saved to config.toml).";
+                            font-size: 12px;
+                            color: Palette.foreground;
+                            opacity: 0.65;
+                            wrap: word-wrap;
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            LineEdit {
+                                horizontal-stretch: 1;
+                                placeholder-text: "/path/to/folder";
+                                text <=> root.new-indexed-folder;
+                                accepted(text) => { root.add-indexed-folder(text); }
+                            }
+                            Button {
+                                text: "Add";
+                                width: 76px;
+                                enabled: root.new-indexed-folder != "";
+                                clicked => { root.add-indexed-folder(root.new-indexed-folder); }
+                            }
+                        }
+                        if root.indexed-folders.length == 0: Text {
+                            text: "No explicit roots configured (uses default auto-detected root).";
+                            font-size: 12px;
+                            color: Palette.foreground;
+                            opacity: 0.55;
+                            wrap: word-wrap;
+                        }
+                        for folder in root.indexed-folders: HorizontalLayout {
+                            spacing: 8px;
+                            Text {
+                                horizontal-stretch: 1;
+                                text: folder;
+                                font-size: 13px;
+                                color: Palette.foreground;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            Button {
+                                text: "Remove";
+                                width: 76px;
+                                clicked => { root.remove-indexed-folder(folder); }
+                            }
+                        }
+                    }
+                    Rectangle { height: 1px; background: Palette.foreground; opacity: 0.10; }
+                    VerticalLayout {
+                        spacing: 8px;
+                        Text { text: "Excluded folders"; font-size: 16px; font-weight: 700; color: Palette.foreground; }
+                        Text {
+                            text: "Folder names or paths skipped while indexing (for example, node_modules or /home/user/tmp).";
+                            font-size: 12px;
+                            color: Palette.foreground;
+                            opacity: 0.65;
+                            wrap: word-wrap;
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            LineEdit {
+                                horizontal-stretch: 1;
+                                placeholder-text: "Folder name or path";
+                                text <=> root.new-excluded-folder;
+                                accepted(text) => { root.add-excluded-folder(text); }
+                            }
+                            Button {
+                                text: "Add";
+                                width: 76px;
+                                enabled: root.new-excluded-folder != "";
+                                clicked => { root.add-excluded-folder(root.new-excluded-folder); }
+                            }
+                        }
+                        if root.excluded-folders.length == 0: Text {
+                            text: "No excluded folders configured.";
+                            font-size: 12px;
+                            color: Palette.foreground;
+                            opacity: 0.55;
+                        }
+                        for folder in root.excluded-folders: HorizontalLayout {
+                            spacing: 8px;
+                            Text {
+                                horizontal-stretch: 1;
+                                text: folder;
+                                font-size: 13px;
+                                color: Palette.foreground;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            Button {
+                                text: "Remove";
+                                width: 76px;
+                                clicked => { root.remove-excluded-folder(folder); }
+                            }
+                        }
+                    }
+                    if root.folders-message != "": Text {
+                        text: root.folders-message;
+                        font-size: 12px;
+                        color: Palette.foreground;
+                        opacity: 0.80;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+
+            if root.active-tab == 2: VerticalLayout {
+                vertical-stretch: 1;
+                spacing: 12px;
+                Text { text: "Keyboard shortcuts"; font-size: 16px; font-weight: 700; color: Palette.foreground; }
+                Text {
+                    text: root.recording-id == "" ? "Click Record, then press a key combination. Escape cancels; Clear disables it."
+                        : "Press the new key combination now. Escape cancels.";
+                    wrap: word-wrap; color: Palette.foreground;
+                }
+                ScrollView {
+                    vertical-stretch: 1;
+                    viewport-width: self.visible-width;
+                    VerticalLayout {
+                        spacing: 8px;
+                        padding-right: 12px;
+                        for shortcut in root.shortcuts: HorizontalLayout {
+                            spacing: 8px;
+                            Text {
+                                text: shortcut.label;
+                                width: 165px;
+                                wrap: word-wrap;
+                                vertical-alignment: center;
+                                color: Palette.foreground;
+                            }
+                            Text {
+                                text: shortcut.binding == "" ? "Unassigned" : shortcut.binding;
+                                horizontal-stretch: 1;
+                                vertical-alignment: center;
+                                color: Palette.foreground;
+                            }
+                            Button {
+                                text: root.recording-id == shortcut.id ? "Press keys…" : "Record";
+                                width: 100px;
+                                clicked => { root.recording-id = shortcut.id; root.error-message = ""; recorder.focus(); }
+                            }
+                            Button {
+                                text: "Clear";
+                                width: 55px;
+                                clicked => { root.recording-id = ""; root.save-shortcut(shortcut.id, ""); }
+                            }
+                        }
+                    }
+                }
+                Text { text: root.global-status; color: Palette.foreground; wrap: word-wrap; }
+            }
+
+            if root.error-message != "": Text {
+                text: root.error-message;
+                color: Palette.color-scheme == ColorScheme.dark ? #ff8a80 : #b93535;
+                wrap: word-wrap;
+            }
         }
     }
 }
@@ -215,6 +645,11 @@ export component AppWindow inherits Window {
     in property <image> preview-pdf-next-image;
     in property <bool> preview-pdf-previous-ready: false;
     in property <bool> preview-pdf-next-ready: false;
+    in-out property <bool> preview-visible: true;
+    in-out property <bool> help-open: false;
+    callback preview-visible-changed(bool);
+    callback open-options();
+    callback dismiss-window();
     in-out property <length> preview-width: 300px;
     out property <float> preview-pdf-width: pdf-scroll.page-width / 1px;
     changed preview-pdf-width => {
@@ -275,6 +710,20 @@ export component AppWindow inherits Window {
     callback shortcut-action(string, bool, bool, bool, bool) -> string;
     forward-focus: search;
     public function focus-search() { search.focus(); }
+    public function clear-search() {
+        root.cancel-rename(false);
+        root.context-menu-open = false;
+        search.text = "";
+        root.submit("");
+        search.focus();
+    }
+    public function toggle-preview() {
+        root.preview-visible = !root.preview-visible;
+        if (!root.preview-visible && root.preview-text-has-focus) {
+            table.focus();
+        }
+        root.preview-visible-changed(root.preview-visible);
+    }
     public function select-row(index: int) {
         root.selection-anchor = -1;
         root.selected = index;
@@ -409,7 +858,7 @@ export component AppWindow inherits Window {
         // Up/Down step through results from anywhere in the
         // window, including the search field, without moving keyboard focus.
         capture-key-pressed(event) => {
-            if (root.rename-row >= 0 || root.context-menu-open || root.delete-path != "" || root.rows.length == 0 || root.preview-text-has-focus) { return reject; }
+            if (root.rename-row >= 0 || root.context-menu-open || root.help-open || root.delete-path != "" || root.rows.length == 0 || root.preview-text-has-focus) { return reject; }
             let action = root.shortcut-action(event.text, event.modifiers.control, event.modifiers.alt, event.modifiers.shift, event.modifiers.meta);
             if (action == "down") {
                 root.move-to(min(root.rows.length - 1, root.selected + 1), event.modifiers.shift);
@@ -423,9 +872,30 @@ export component AppWindow inherits Window {
         }
         key-pressed(event) => {
             if (root.delete-path != "") { return reject; }
+            if (event.text == Key.Escape) {
+                if (root.help-open) {
+                    root.help-open = false;
+                    search.focus();
+                    return accept;
+                }
+                if (root.context-menu-open) {
+                    root.context-menu-open = false;
+                    return accept;
+                }
+                if (root.rename-row >= 0) {
+                    root.cancel-rename(true);
+                    return accept;
+                }
+                if (search.text != "") {
+                    root.clear-search();
+                    return accept;
+                }
+                root.dismiss-window();
+                return accept;
+            }
             let action = root.shortcut-action(event.text, event.modifiers.control, event.modifiers.alt, event.modifiers.shift, event.modifiers.meta);
             if (action == "focus-search") {
-                root.cancel-rename(false); search.focus(); search.select-all(); return accept;
+                root.cancel-rename(false); root.help-open = false; search.focus(); search.select-all(); return accept;
             }
             if (action == "new-window") { root.new-window(); return accept; }
             return reject;
@@ -436,9 +906,9 @@ export component AppWindow inherits Window {
                 height: 64px;
                 HorizontalLayout {
                     padding-left: 16px; padding-right: 16px;
-                    padding-top: 14px; padding-bottom: 14px; spacing: 12px;
+                    padding-top: 14px; padding-bottom: 14px; spacing: 8px;
                     Rectangle {
-                        width: logo.preferred-width;
+                        width: logo.preferred-width + 4px;
                         accessible-role: button;
                         accessible-label: "About Toge";
                         logo := Text {
@@ -447,23 +917,125 @@ export component AppWindow inherits Window {
                         }
                         TouchArea {
                             width: 100%; height: 100%; mouse-cursor: pointer;
-                            clicked => { root.cancel-rename(false); root.context-menu-open = false; root.about(); }
+                            clicked => { root.cancel-rename(false); root.context-menu-open = false; root.help-open = false; root.about(); }
                         }
                     }
-                    search := LineEdit {
+                    Rectangle {
                         horizontal-stretch: 1;
-                        placeholder-text: "Search files and folders…";
-                        enabled: !root.rename-working;
-                        edited(text) => { root.cancel-rename(false); root.query-edited(text); }
-                        accepted(text) => { root.submit(text); }
+                        height: 36px;
+                        search := LineEdit {
+                            width: 100%; height: 100%;
+                            placeholder-text: "Search files and folders…";
+                            enabled: !root.rename-working;
+                            edited(text) => { root.cancel-rename(false); root.query-edited(text); }
+                            accepted(text) => { root.submit(text); }
+                        }
+                        if search.text != "" && !root.rename-working: Rectangle {
+                            x: parent.width - 33px;
+                            y: 3px;
+                            width: 31px;
+                            height: parent.height - 6px;
+                            border-radius: 3px;
+                            background: Palette.color-scheme == ColorScheme.dark ? #2d2d2d : #ffffff;
+                            accessible-role: button;
+                            accessible-label: "Clear search";
+                            Rectangle {
+                                width: 100%; height: 100%;
+                                border-radius: 3px;
+                                background: Palette.foreground;
+                                opacity: clear-touch.has-hover ? 0.12 : 0.0;
+                            }
+                            Text {
+                                width: 100%; height: 100%;
+                                text: "×";
+                                font-size: 16px;
+                                font-weight: 600;
+                                color: Palette.foreground;
+                                opacity: clear-touch.has-hover ? 0.95 : 0.65;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            clear-touch := TouchArea {
+                                width: 100%; height: 100%;
+                                mouse-cursor: pointer;
+                                clicked => { root.clear-search(); }
+                            }
+                        }
                     }
                     ComboBox {
-                        width: 160px;
+                        width: 136px;
                         model: ["Everything", "Files", "Folders", "Audio", "Documents", "Pictures", "Video", "Archives", "Custom"];
                         current-index <=> root.filter-preset;
                         accessible-label: "File type filter";
                         enabled: !root.rename-working;
                         selected(value) => { root.cancel-rename(false); root.preset-selected(self.current-index); }
+                    }
+                    ToolbarButton {
+                        width: 34px;
+                        y: (parent.height - self.height) / 2;
+                        active: root.preview-visible;
+                        accessible-name: root.preview-visible ? "Hide preview pane" : "Show preview pane";
+                        clicked => { root.toggle-preview(); }
+                        Rectangle {
+                            x: (parent.width - 16px) / 2;
+                            y: (parent.height - 12px) / 2;
+                            width: 16px; height: 12px;
+                            border-radius: 2px;
+                            border-width: 1.5px;
+                            border-color: Palette.foreground;
+                            background: transparent;
+                            Rectangle {
+                                x: 9px; y: 1px;
+                                width: 1.5px; height: 10px;
+                                background: Palette.foreground;
+                            }
+                            if root.preview-visible: Rectangle {
+                                x: 10.5px; y: 1.5px;
+                                width: 4px; height: 9px;
+                                background: Palette.foreground;
+                                opacity: 0.75;
+                            }
+                        }
+                    }
+                    ToolbarButton {
+                        width: 32px;
+                        y: (parent.height - self.height) / 2;
+                        active: root.help-open;
+                        accessible-name: "Query syntax help";
+                        clicked => {
+                            root.cancel-rename(false);
+                            root.context-menu-open = false;
+                            root.help-open = !root.help-open;
+                        }
+                        Text {
+                            width: 100%; height: 100%;
+                            text: "?";
+                            font-size: 14px;
+                            font-weight: 700;
+                            color: Palette.foreground;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                    ToolbarButton {
+                        width: 66px;
+                        y: (parent.height - self.height) / 2;
+                        accessible-name: "Options";
+                        clicked => {
+                            root.cancel-rename(false);
+                            root.context-menu-open = false;
+                            root.help-open = false;
+                            root.open-options();
+                        }
+                        Text {
+                            width: 100%; height: 100%;
+                            text: "Options";
+                            font-size: 12px;
+                            font-weight: 600;
+                            color: Palette.foreground;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
                     }
                     if root.has-error && !root.has-query-error: Button {
                         text: "Retry";
@@ -537,7 +1109,7 @@ export component AppWindow inherits Window {
                     if (action == "open" || action == "copy" || action == "copy-path" || action == "cut" || action == "rename" || action == "delete" || action == "delete-permanently") {
                         root.action(action); return accept;
                     }
-                    if (event.text == Key.Escape) { root.context-menu-open = false; return accept; }
+                    if (event.text == Key.Escape && root.context-menu-open) { root.context-menu-open = false; return accept; }
                     if (root.rows.length > 0) {
                         if (action == "home") { root.move-to(0, event.modifiers.shift); return accept; }
                         if (action == "end") { root.move-to(root.rows.length - 1, event.modifiers.shift); return accept; }
@@ -711,7 +1283,7 @@ export component AppWindow inherits Window {
                 if root.context-menu-open: Rectangle {
                     x: max(8px, min(root.context-menu-x, parent.width - self.width - 8px));
                     y: max(8px, min(root.context-menu-y, parent.height - self.height - 8px));
-                    width: 184px; height: min(260px, parent.height - 16px);
+                    width: 248px; height: min(context-menu-list.preferred-height + 2px, parent.height - 16px);
                     background: Palette.background;
                     border-width: 1px;
                     border-color: Palette.foreground;
@@ -721,16 +1293,18 @@ export component AppWindow inherits Window {
                     ScrollView {
                       width: parent.width; height: parent.height;
                       viewport-width: self.visible-width;
-                      VerticalLayout {
-                        height: 260px;
+                      viewport-height: context-menu-list.preferred-height;
+                      context-menu-list := VerticalLayout {
                         padding-top: 5px; padding-bottom: 5px;
                         spacing: 1px;
                         ContextMenuItem {
                             label: "Open";
+                            shortcut: "Enter";
                             activated => { root.context-menu-open = false; root.action("open"); }
                         }
                         ContextMenuItem {
                             label: "Copy path";
+                            shortcut: "Ctrl+Shift+C";
                             activated => { root.context-menu-open = false; root.action("copy-path"); }
                         }
                         ContextMenuItem {
@@ -742,17 +1316,19 @@ export component AppWindow inherits Window {
                             background: Palette.foreground;
                             opacity: 0.12;
                         }
-                        ContextMenuItem { label: "Cut"; activated => { root.context-menu-open = false; root.action("cut"); } }
-                        ContextMenuItem { label: "Copy"; activated => { root.context-menu-open = false; root.action("copy"); } }
-                        ContextMenuItem { label: "Rename"; activated => { root.context-menu-open = false; root.action("rename"); } }
-                        ContextMenuItem { label: "Delete"; activated => { root.context-menu-open = false; root.action("delete"); } }
-                        ContextMenuItem { label: "Delete permanently…"; activated => { root.context-menu-open = false; root.action("delete-permanently"); } }
+                        ContextMenuItem { label: "Cut"; shortcut: "Ctrl+X"; activated => { root.context-menu-open = false; root.action("cut"); } }
+                        ContextMenuItem { label: "Copy"; shortcut: "Ctrl+C"; activated => { root.context-menu-open = false; root.action("copy"); } }
+                        ContextMenuItem { label: "Rename"; shortcut: "F2"; activated => { root.context-menu-open = false; root.action("rename"); } }
+                        ContextMenuItem { label: "Delete"; shortcut: "Del"; activated => { root.context-menu-open = false; root.action("delete"); } }
+                        ContextMenuItem { label: "Delete permanently…"; shortcut: "Shift+Del"; activated => { root.context-menu-open = false; root.action("delete-permanently"); } }
                       }
                     }
                 }
             }
                 Rectangle {
-                    width: 8px;
+                    width: root.preview-visible ? 8px : 0px;
+                    visible: root.preview-visible;
+                    clip: true;
                     background: Palette.background;
                     Rectangle {
                         x: 3px; width: 2px; height: 100%;
@@ -760,6 +1336,7 @@ export component AppWindow inherits Window {
                     }
                     divider-touch := TouchArea {
                         width: 100%; height: 100%;
+                        enabled: root.preview-visible;
                         mouse-cursor: ew-resize;
                         moved => {
                             if (self.pressed) {
@@ -770,7 +1347,9 @@ export component AppWindow inherits Window {
                     }
                 }
                 Rectangle {
-                    width: root.preview-width;
+                    width: root.preview-visible ? root.preview-width : 0px;
+                    visible: root.preview-visible;
+                    clip: true;
                     background: Palette.background;
                     VerticalLayout {
                         padding: 12px;
@@ -1031,6 +1610,72 @@ export component AppWindow inherits Window {
                             color: Palette.foreground; opacity: 0.65;
                         }
                     }
+                }
+            }
+        }
+        if root.help-open: TouchArea {
+            width: 100%; height: 100%;
+            clicked => { root.help-open = false; }
+        }
+        if root.help-open: Rectangle {
+            width: min(440px, parent.width - 24px);
+            height: min(help-content.preferred-height + 2px, parent.height - 84px);
+            x: max(12px, parent.width - self.width - 16px);
+            y: 66px;
+            background: Palette.background;
+            border-width: 1px;
+            border-color: Palette.border;
+            border-radius: 6px;
+            drop-shadow-blur: 14px;
+            drop-shadow-color: #40000000;
+            accessible-role: groupbox;
+            accessible-label: "Query syntax help";
+            // Swallow clicks inside the popover so the backdrop doesn't dismiss it.
+            TouchArea { width: 100%; height: 100%; }
+            ScrollView {
+                width: parent.width; height: parent.height;
+                viewport-width: self.visible-width;
+                viewport-height: help-content.preferred-height;
+                help-content := VerticalLayout {
+                    padding: 16px;
+                    spacing: 6px;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text {
+                            horizontal-stretch: 1;
+                            text: "Query syntax";
+                            font-size: 15px;
+                            font-weight: 700;
+                            color: Palette.foreground;
+                            vertical-alignment: center;
+                        }
+                        ToolbarButton {
+                            width: 28px; height: 28px;
+                            accessible-name: "Close query help";
+                            clicked => { root.help-open = false; search.focus(); }
+                            Text {
+                                width: 100%; height: 100%;
+                                text: "×";
+                                font-size: 15px;
+                                font-weight: 600;
+                                color: Palette.foreground;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                    Rectangle { height: 1px; background: Palette.foreground; opacity: 0.10; }
+                    SyntaxHelpRow { syntax: "ext:pdf"; description: "Filter by extension (e.g. ext:pdf;docx)"; }
+                    SyntaxHelpRow { syntax: "folder:"; description: "Match folders only (use file: for files)"; }
+                    SyntaxHelpRow { syntax: "path:src"; description: "Match paths containing src"; }
+                    SyntaxHelpRow { syntax: "parent:dir"; description: "Direct children of a folder named dir"; }
+                    SyntaxHelpRow { syntax: "dm:today"; description: "Modified date (today, yesterday, thisweek)"; }
+                    SyntaxHelpRow { syntax: "size:>10mb"; description: "File size (<1kb, >10mb, 1mb..50mb)"; }
+                    SyntaxHelpRow { syntax: "!exclude"; description: "Exclude matching terms"; }
+                    SyntaxHelpRow { syntax: "\"exact\""; description: "Match an exact phrase with spaces"; }
+                    SyntaxHelpRow { syntax: "ww:"; description: "Match whole words only"; }
+                    SyntaxHelpRow { syntax: "case:"; description: "Case-sensitive search"; }
+                    SyntaxHelpRow { syntax: "regex:"; description: "Regular expression search"; }
                 }
             }
         }
