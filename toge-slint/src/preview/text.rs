@@ -118,13 +118,49 @@ fn font_family() -> &'static str {
     })
 }
 
+/// Relative luminance as WCAG defines it.
+fn luminance(color: slint::Color) -> f32 {
+    let linear = |channel: u8| {
+        let value = f32::from(channel) / 255.0;
+        if value <= 0.040_45 {
+            value / 12.92
+        } else {
+            ((value + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * linear(color.red()) + 0.7152 * linear(color.green()) + 0.0722 * linear(color.blue())
+}
+
+/// Contrast ratio with `Theme.surface`, which the preview's text is drawn on.
+/// The text color tells which theme is in use.
+fn contrast(color: slint::Color, foreground: slint::Color) -> f32 {
+    let surface = if luminance(foreground) > 0.5 {
+        slint::Color::from_rgb_u8(0x1f, 0x22, 0x29)
+    } else {
+        slint::Color::from_rgb_u8(0xff, 0xff, 0xff)
+    };
+    let (one, other) = (luminance(color), luminance(surface));
+    (one.max(other) + 0.05) / (one.min(other) + 0.05)
+}
+
+/// The highlighter's color, moved towards the text color until it reaches the
+/// WCAG AA contrast of 4.5:1. Its comments are too faint otherwise.
+fn readable(color: slint::Color, foreground: slint::Color) -> slint::Color {
+    (0_u8..=10)
+        .map(|step| foreground.mix(&color, f32::from(step) / 10.0))
+        .find(|mixed| contrast(*mixed, foreground) >= 4.5)
+        .unwrap_or(foreground)
+}
+
 fn color_codes(sequence: &str, current: &mut slint::Color, foreground: slint::Color) {
     let codes = sequence
         .split(';')
         .filter_map(|code| code.parse::<u8>().ok())
         .collect::<Vec<_>>();
     match codes.as_slice() {
-        [38, 2, red, green, blue] => *current = slint::Color::from_rgb_u8(*red, *green, *blue),
+        [38, 2, red, green, blue] => {
+            *current = readable(slint::Color::from_rgb_u8(*red, *green, *blue), foreground);
+        }
         [] | [0 | 39] => *current = foreground,
         _ => {}
     }
@@ -408,5 +444,22 @@ mod tests {
         assert_eq!(spans[1].column, 1);
         assert_eq!(spans[2].column, 3);
         assert_eq!(spans[1].color, slint::Color::from_rgb_u8(1, 2, 3));
+    }
+    #[test]
+    fn faint_syntax_colors_become_readable_and_others_stay() {
+        let rgb = slint::Color::from_rgb_u8;
+        let (on_dark, on_light) = (rgb(0xe6, 0xeb, 0xf1), rgb(0x1c, 0x21, 0x28));
+        // The comments of OneHalfDark and OneHalfLight.
+        for (faint, text) in [
+            (rgb(0x5c, 0x63, 0x70), on_dark),
+            (rgb(0xa0, 0xa1, 0xa7), on_light),
+        ] {
+            assert!(contrast(faint, text) < 4.5);
+            let fixed = readable(faint, text);
+            assert!(contrast(fixed, text) >= 4.5);
+            assert_ne!(fixed, text);
+        }
+        let purple = rgb(0xc6, 0x78, 0xdd);
+        assert_eq!(readable(purple, on_dark), purple);
     }
 }

@@ -16,6 +16,18 @@ pub type ColumnWidths = [f32; 3];
 const MIN_COLUMN_WIDTHS: ColumnWidths = [140.0, 160.0, 70.0];
 const MAX_COLUMN_WIDTH: f32 = 4000.0;
 
+/// Limits of the preview pane in logical pixels, as in `AppWindow.fit-preview`.
+const PREVIEW_WIDTHS: std::ops::RangeInclusive<f32> = 220.0..=1200.0;
+
+/// Clamp a dragged or saved pane width, rejecting non-finite values.
+pub fn valid_preview_width(width: f32) -> Option<f32> {
+    width.is_finite().then(|| {
+        width
+            .round()
+            .clamp(*PREVIEW_WIDTHS.start(), *PREVIEW_WIDTHS.end())
+    })
+}
+
 /// Counter used to make settings-save temp-file names unique per process.
 static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
 
@@ -95,6 +107,8 @@ pub struct UiState {
     pub sort: Option<SortState>,
     pub column_widths: Option<ColumnWidths>,
     pub preview_visible: bool,
+    /// Unset until the divider is dragged.
+    pub preview_width: Option<f32>,
     pub theme: Theme,
     /// Dismiss the search window after opening a result, like a launcher.
     pub hide_on_open: bool,
@@ -106,6 +120,7 @@ impl Default for UiState {
             sort: None,
             column_widths: None,
             preview_visible: true,
+            preview_width: None,
             theme: Theme::System,
             hide_on_open: false,
         }
@@ -132,6 +147,7 @@ impl UiState {
         let (mut column, mut ascending, mut widths) = (None, None, None);
         let Self {
             mut preview_visible,
+            mut preview_width,
             mut theme,
             mut hide_on_open,
             ..
@@ -159,6 +175,9 @@ impl UiState {
                         preview_visible = visible;
                     }
                 }
+                "preview_width" => {
+                    preview_width = value.parse().ok().and_then(valid_preview_width);
+                }
                 "theme" => {
                     if let Some(parsed) = Theme::parse(value) {
                         theme = parsed;
@@ -180,6 +199,7 @@ impl UiState {
             sort,
             column_widths: widths,
             preview_visible,
+            preview_width,
             theme,
             hide_on_open,
         })
@@ -208,6 +228,9 @@ impl UiState {
             let _ = writeln!(text, "column_widths = [{name}, {path}, {size}]");
         }
         let _ = writeln!(text, "preview_visible = {}", self.preview_visible);
+        if let Some(width) = self.preview_width.and_then(valid_preview_width) {
+            let _ = writeln!(text, "preview_width = {width}");
+        }
         let _ = writeln!(text, "theme = \"{}\"", self.theme.as_str());
         let _ = writeln!(text, "hide_on_open = {}", self.hide_on_open);
         let parent = path
@@ -259,6 +282,9 @@ pub fn connect(
         ui.invoke_apply_column_widths(name, path, size);
     }
     ui.set_preview_visible(current.preview_visible);
+    if let Some(width) = current.preview_width {
+        ui.set_preferred_preview_width(width);
+    }
     apply_theme(ui, current.theme);
     let weak = slint::ComponentHandle::as_weak(ui);
     let (sort_state, sort_path) = (state.clone(), path.clone());
@@ -294,6 +320,21 @@ pub fn connect(
             && let Some(ui) = weak.upgrade()
         {
             ui.set_status(format!("Could not save preview setting: {error}").into());
+        }
+    });
+    let weak = slint::ComponentHandle::as_weak(ui);
+    let (width_state, width_path) = (state.clone(), path.clone());
+    ui.on_preview_width_changed(move |width| {
+        let mut state = width_state.borrow_mut();
+        let width = valid_preview_width(width);
+        if width.is_none() || state.preview_width == width {
+            return;
+        }
+        state.preview_width = width;
+        if let Err(error) = state.save(&width_path)
+            && let Some(ui) = weak.upgrade()
+        {
+            ui.set_status(format!("Could not save preview width: {error}").into());
         }
     });
     let weak = slint::ComponentHandle::as_weak(ui);
@@ -391,6 +432,7 @@ mod tests {
             }),
             column_widths: Some([210.0, 320.0, 85.0]),
             preview_visible: false,
+            preview_width: Some(412.0),
             theme: Theme::System,
             hide_on_open: false,
         };
@@ -422,6 +464,32 @@ mod tests {
     }
 
     #[test]
+    fn preview_width_round_trips_and_stays_within_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("slint-ui.toml");
+        assert_eq!(UiState::load(&path).unwrap().preview_width, None);
+        let state = UiState {
+            preview_width: Some(436.0),
+            ..UiState::default()
+        };
+        state.save(&path).unwrap();
+        assert_eq!(UiState::load(&path).unwrap(), state);
+        for (text, expected) in [
+            ("12", Some(220.0)),
+            ("99999", Some(1200.0)),
+            ("300.4", Some(300.0)),
+            ("NaN", None),
+            ("inf", None),
+            ("wide", None),
+        ] {
+            std::fs::write(&path, format!("preview_width = {text}\ntheme = dark\n")).unwrap();
+            let loaded = UiState::load(&path).unwrap();
+            assert_eq!(loaded.preview_width, expected, "{text}");
+            assert_eq!(loaded.theme, Theme::Dark, "{text}");
+        }
+    }
+
+    #[test]
     fn theme_preference_round_trips_and_defaults_to_system() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("slint-ui.toml");
@@ -435,6 +503,7 @@ mod tests {
                 }),
                 column_widths: Some([200.0, 310.0, 90.0]),
                 preview_visible: false,
+                preview_width: None,
                 theme,
                 hide_on_open: false,
             };

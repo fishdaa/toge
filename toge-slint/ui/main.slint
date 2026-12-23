@@ -1,7 +1,9 @@
-import { LineEdit, Button, ComboBox, ScrollView, ListView, Spinner } from "std-widgets.slint";
+import { LineEdit, Button, ScrollView, ListView, Spinner } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { PreviewLine, PreviewEntry, DiagnosticRow, ContextMenuHints, BatchRenameEntry, MatchSpan, BookmarkEntry, CompletionEntry } from "types.slint";
-import { SearchResultsTable, CellHighlights, ToolbarButton, IconButton, BookmarkRow, SyntaxHelpRow, ContextMenuItem } from "components.slint";
+import { PreviewLine, PreviewEntry, DiagnosticRow, ContextMenuHints, BatchRenameEntry, MatchSpan, BookmarkEntry, CompletionEntry, FilterPreset, FilterPill } from "types.slint";
+import { IconButton, TextButton, FileIcon, RailButton, RailPopover, BookmarkRow, SyntaxHelpRow, ContextMenuItem } from "components.slint";
+import { SearchField, FilterPills } from "search.slint";
+import { ResultsTable } from "results.slint";
 import { PropertiesDialog, BatchRenameDialog } from "dialogs.slint";
 
 // build.rs compiles this file alone, so everything Rust uses is exported here.
@@ -22,6 +24,12 @@ export component AppWindow inherits Window {
     in-out property <int> filter-preset: 0;
     callback search-option(string, bool);
     callback preset-selected(int);
+    // Choices of the file type popover, in the order shown.
+    in property <[FilterPreset]> filter-presets;
+    // Filters found in the query, shown as removable pills under it.
+    in property <[FilterPill]> filter-pills;
+    callback filter-removed(int);
+    in-out property <bool> filter-open: false;
     background: Theme.canvas;
     in property <[[StandardListViewItem]]> rows;
     in property <string> status: "Connecting to index…";
@@ -63,6 +71,8 @@ export component AppWindow inherits Window {
     callback preview-query-changed();
     changed query-text => { root.preview-query-changed(); }
     out property <float> preview-text-scroll-y: text-scroll.viewport-y / 1px;
+    out property <float> preview-text-top: text-scroll.absolute-position.y / 1px;
+    out property <float> preview-text-height: text-scroll.visible-height / 1px;
     out property <float> preview-text-content-width: text-scroll.viewport-width / 1px;
     out property <float> preview-character-width: glyph.preferred-width / 10px;
     out property <float> preview-text-scroll-x: text-scroll.viewport-x / 1px;
@@ -157,22 +167,31 @@ export component AppWindow inherits Window {
     // The suggestion Enter inserts; -1 until Tab chooses one, so Enter still searches.
     in-out property <int> completion-index: -1;
     out property <bool> completions-open: root.completions.length > 0 && search.has-focus
-        && !root.help-open && !root.bookmarks-open && !root.export-open && !root.context-menu-open;
+        && !root.popover-open && !root.context-menu-open;
     callback completion-accepted(int);
     callback completions-dismissed();
     callback preview-visible-changed(bool);
     callback open-options();
     callback dismiss-window();
-    in-out property <length> preview-width: 300px;
+    private property <bool> popover-open: root.help-open || root.bookmarks-open || root.export-open || root.filter-open;
+    // The width chosen by dragging the divider. The pane shows as much of it as
+    // fits, and gets it back when the window grows again.
+    in-out property <length> preferred-preview-width: 300px;
+    out property <length> preview-width: root.fit-preview(root.preferred-preview-width);
+    callback preview-width-changed(float);
+    pure function fit-preview(width: length) -> length {
+        // Beside the pane: the rail, the divider and the narrowest results list.
+        return max(220px, min(1200px, min(width, root.width - 38px - 5px - 240px)));
+    }
     out property <float> preview-pdf-width: pdf-scroll.page-width / 1px;
     changed preview-pdf-width => {
         if root.preview-pdf-active {
             root.preview-pdf-resized(root.selected-preview-path, root.preview-pdf-page);
         }
     }
-    changed width => {
-        if (root.width >= 560px) { root.preview-width = min(root.preview-width, root.width - 220px); }
-    }
+    // The search finished and its text or filters leave nothing to list.
+    out property <bool> no-matches: root.rows.length == 0 && !root.busy && !root.has-error
+        && (root.query-text != "" || root.filter-preset != 0);
     in-out property <int> selected: -1;
     // Where a Shift+arrow range started; -1 when only the current row is highlighted.
     in-out property <int> selection-anchor: -1;
@@ -192,7 +211,6 @@ export component AppWindow inherits Window {
         root.preview-requested(root.selected-preview-path, 1);
     }
     private property <bool> has-range: root.selection-anchor >= 0 && root.selected >= 0 && root.range-end > root.range-start;
-    in-out property <int> hovered-row: -1;
     in-out property <bool> context-menu-open: false;
     in property <ContextMenuHints> context-menu-hints;
     in-out property <length> context-menu-x: 0px;
@@ -275,9 +293,13 @@ export component AppWindow inherits Window {
     function close-overlays() {
         root.cancel-rename(false);
         root.context-menu-open = false;
+        root.close-popovers();
+    }
+    function close-popovers() {
         root.help-open = false;
         root.bookmarks-open = false;
         root.export-open = false;
+        root.filter-open = false;
     }
     callback column-widths-changed(float, float, float);
     callback rename-commit(string);
@@ -312,9 +334,7 @@ export component AppWindow inherits Window {
     public function focus-search() { search.focus(); }
     public function place-search-cursor(offset: int) { search.set-selection-offsets(offset, offset); }
     public function open-bookmarks() {
-        root.cancel-rename(false);
-        root.context-menu-open = false;
-        root.help-open = false;
+        root.close-overlays();
         root.bookmarks-requested();
         root.bookmarks-open = true;
     }
@@ -365,14 +385,13 @@ export component AppWindow inherits Window {
     // Run an action that works anywhere in the window; false when it is not one.
     function window-action(action: string) -> bool {
         if (action == "focus-search") {
-            root.cancel-rename(false); root.help-open = false; root.bookmarks-open = false; search.focus(); search.select-all(); return true;
+            root.cancel-rename(false); root.close-popovers(); search.focus(); search.select-all(); return true;
         }
         if (action == "new-window") { root.new-window(); return true; }
         if (root.rename-row >= 0) { return false; }
         if (action == "open-options") {
             root.context-menu-open = false;
-            root.help-open = false;
-            root.bookmarks-open = false;
+            root.close-popovers();
             root.open-options();
             return true;
         }
@@ -400,10 +419,6 @@ export component AppWindow inherits Window {
         root.context-menu-open = false;
         root.sort-column = column;
         root.sort-ascending = ascending;
-        table.columns[0].sort-order = column == 0 ? (ascending ? SortOrder.ascending : SortOrder.descending) : SortOrder.unsorted;
-        table.columns[1].sort-order = column == 1 ? (ascending ? SortOrder.ascending : SortOrder.descending) : SortOrder.unsorted;
-        table.columns[2].sort-order = column == 2 ? (ascending ? SortOrder.ascending : SortOrder.descending) : SortOrder.unsorted;
-        table.columns[3].sort-order = column == 3 ? (ascending ? SortOrder.ascending : SortOrder.descending) : SortOrder.unsorted;
     }
     public function begin-rename(index: int, name: string, selection-end: int) {
         root.rename-row = index;
@@ -416,9 +431,9 @@ export component AppWindow inherits Window {
     }
     public function focus-rename() { inline-name.focus(); }
     public function apply-column-widths(name: float, path: float, size: float) {
-        table.columns[0].width = name * 1px;
-        table.columns[1].width = path * 1px;
-        table.columns[2].width = size * 1px;
+        table.name-width = name * 1px;
+        table.path-width = path * 1px;
+        table.size-width = size * 1px;
     }
     public function confirm-delete(path: string, name: string, count: int) {
         root.cancel-rename(false);
@@ -440,9 +455,9 @@ export component AppWindow inherits Window {
     }
 
     // Column resizing updates widths on every pointer move; save once the drag settles.
-    private property <length> name-width: table.columns[0].width;
-    private property <length> path-width: table.columns[1].width;
-    private property <length> size-width: table.columns[2].width;
+    private property <length> name-width: table.name-width;
+    private property <length> path-width: table.path-width;
+    private property <length> size-width: table.size-width;
     changed name-width => { root.defer-width-save(); }
     changed path-width => { root.defer-width-save(); }
     changed size-width => { root.defer-width-save(); }
@@ -521,7 +536,7 @@ export component AppWindow inherits Window {
                 root.history-step(action == "history-previous");
                 return accept;
             }
-            let can-step = !root.context-menu-open && !root.help-open && !root.bookmarks-open && !root.export-open && root.rows.length > 0 && !root.preview-text-has-focus;
+            let can-step = !root.context-menu-open && !root.popover-open && root.rows.length > 0 && !root.preview-text-has-focus;
             if (can-step && action == "down") {
                 root.move-to(min(root.rows.length - 1, root.selected + 1), event.modifiers.shift);
                 return accept;
@@ -541,17 +556,8 @@ export component AppWindow inherits Window {
         key-pressed(event) => {
             if (root.modal-open) { return reject; }
             if (event.text == Key.Escape) {
-                if (root.help-open) {
-                    root.help-open = false;
-                    search.focus();
-                    return accept;
-                }
-                if (root.bookmarks-open) {
-                    root.close-bookmarks();
-                    return accept;
-                }
-                if (root.export-open) {
-                    root.export-open = false;
+                if (root.popover-open) {
+                    root.close-popovers();
                     search.focus();
                     return accept;
                 }
@@ -575,127 +581,120 @@ export component AppWindow inherits Window {
             if (root.window-action(action)) { return accept; }
             return reject;
         }
-        VerticalLayout {
-            width: 100%; height: 100%; spacing: 0px;
+        HorizontalLayout {
+        width: 100%; height: 100%; spacing: 0px;
+        Rectangle {
+            width: 38px;
+            background: Theme.surface;
+            TouchArea { clicked => { root.close-popovers(); } }
             Rectangle {
-                height: 64px;
-                HorizontalLayout {
-                    padding-left: 16px; padding-right: 16px;
-                    padding-top: 14px; padding-bottom: 14px; spacing: 8px;
-                    Rectangle {
-                        width: logo.preferred-width + 4px;
-                        accessible-role: button;
-                        accessible-label: "About Toge";
-                        logo := Text {
-                            text: "toge"; font-size: 19px; font-weight: 700;
-                            color: Theme.text; vertical-alignment: center;
-                        }
-                        TouchArea {
-                            width: 100%; height: 100%; mouse-cursor: pointer;
-                            clicked => { root.cancel-rename(false); root.context-menu-open = false; root.help-open = false; root.about(); }
-                        }
-                    }
-                    Rectangle {
-                        horizontal-stretch: 1;
-                        height: 36px;
-                        search := LineEdit {
-                            width: 100%; height: 100%;
-                            placeholder-text: "Search files and folders…";
-                            enabled: !root.rename-working;
-                            edited(text) => { root.cancel-rename(false); root.query-edited(text); }
-                            accepted(text) => { root.submit(text); }
-                        }
-                        if search.text != "" && !root.rename-working: Rectangle {
-                            x: parent.width - 33px;
-                            y: 3px;
-                            width: 31px;
-                            height: parent.height - 6px;
-                            border-radius: Theme.radius-sm;
-                            background: Theme.surface;
-                            accessible-role: button;
-                            accessible-label: "Clear search";
-                            Rectangle {
-                                width: 100%; height: 100%;
-                                border-radius: Theme.radius-sm;
-                                background: clear-touch.has-hover ? Theme.hover : transparent;
-                            }
-                            Image {
-                                x: (parent.width - self.width) / 2;
-                                y: (parent.height - self.height) / 2;
-                                width: 14px; height: 14px;
-                                source: @image-url("icons/close.svg");
-                                colorize: clear-touch.has-hover ? Theme.text : Theme.text-secondary;
-                                accessible-role: none;
-                            }
-                            clear-touch := TouchArea {
-                                width: 100%; height: 100%;
-                                mouse-cursor: pointer;
-                                clicked => { root.clear-search(); }
-                            }
-                        }
-                    }
-                    ComboBox {
-                        width: 136px;
-                        model: ["Everything", "Files", "Folders", "Audio", "Documents", "Pictures", "Video", "Archives", "Code", "Custom"];
-                        current-index <=> root.filter-preset;
-                        accessible-label: "File type filter";
-                        enabled: !root.rename-working;
-                        selected(value) => { root.cancel-rename(false); root.preset-selected(self.current-index); }
-                    }
-                    IconButton {
-                        width: 32px;
-                        y: (parent.height - self.height) / 2;
-                        active: root.bookmarks-open;
-                        accessible-name: "Bookmarks";
-                        icon: @image-url("icons/bookmark.svg");
-                        clicked => {
-                            if (root.bookmarks-open) { root.close-bookmarks(); } else { root.open-bookmarks(); }
-                        }
-                    }
-                    IconButton {
-                        width: 34px;
-                        y: (parent.height - self.height) / 2;
-                        active: root.preview-visible;
-                        accessible-name: root.preview-visible ? "Hide preview pane" : "Show preview pane";
-                        icon: @image-url("icons/preview.svg");
-                        clicked => { root.toggle-preview(); }
-                    }
-                    IconButton {
-                        width: 32px;
-                        y: (parent.height - self.height) / 2;
-                        active: root.help-open;
-                        accessible-name: "Query syntax help";
-                        icon: @image-url("icons/info.svg");
-                        clicked => {
-                            root.cancel-rename(false);
-                            root.context-menu-open = false;
-                            root.bookmarks-open = false;
-                            root.help-open = !root.help-open;
-                        }
-                    }
-                    IconButton {
-                        width: 30px;
-                        y: (parent.height - self.height) / 2;
-                        accessible-name: "Options";
-                        icon: @image-url("icons/settings.svg");
-                        clicked => {
-                            root.cancel-rename(false);
-                            root.context-menu-open = false;
-                            root.help-open = false;
-                            root.open-options();
-                        }
-                    }
-                    if root.has-error && !root.has-query-error: Button {
-                        text: "Retry";
-                        clicked => { root.submit(search.text); }
+                x: parent.width - 1px; width: 1px;
+                background: Theme.border;
+            }
+            VerticalLayout {
+                width: parent.width - 1px;
+                padding-top: 10px; padding-bottom: 6px; spacing: 2px;
+                RailButton {
+                    tooltip: !root.popover-open;
+                    active: search.has-focus && !root.popover-open;
+                    accessible-name: "Search";
+                    icon: @image-url("icons/search.svg");
+                    clicked => { root.close-overlays(); search.focus(); }
+                }
+                bookmarks-button := RailButton {
+                    tooltip: !root.popover-open;
+                    active: root.bookmarks-open;
+                    accessible-name: "Bookmarks";
+                    icon: @image-url("icons/bookmark.svg");
+                    clicked => {
+                        if (root.bookmarks-open) { root.close-bookmarks(); } else { root.open-bookmarks(); }
                     }
                 }
+                filter-button := RailButton {
+                    tooltip: !root.popover-open;
+                    active: root.filter-open || root.filter-preset != 0;
+                    enabled: !root.rename-working;
+                    accessible-name: "File type filter";
+                    icon: @image-url("icons/filter.svg");
+                    clicked => {
+                        let open = !root.filter-open;
+                        root.close-overlays();
+                        root.filter-open = open;
+                        if (!open) { search.focus(); }
+                    }
+                }
+                Rectangle { vertical-stretch: 1; }
+                RailButton {
+                    tooltip: !root.popover-open;
+                    active: root.preview-visible;
+                    accessible-name: root.preview-visible ? "Hide preview pane" : "Show preview pane";
+                    icon: @image-url("icons/preview.svg");
+                    clicked => { root.toggle-preview(); }
+                }
+                export-button := RailButton {
+                    tooltip: !root.popover-open;
+                    active: root.export-open;
+                    enabled: root.rows.length > 0 && !root.busy && !root.rename-working;
+                    accessible-name: "Export results";
+                    icon: @image-url("icons/export.svg");
+                    clicked => {
+                        let open = !root.export-open;
+                        root.close-overlays();
+                        root.export-open = open;
+                    }
+                }
+                help-button := RailButton {
+                    tooltip: !root.popover-open;
+                    active: root.help-open;
+                    accessible-name: "Query syntax help";
+                    icon: @image-url("icons/info.svg");
+                    clicked => {
+                        let open = !root.help-open;
+                        root.close-overlays();
+                        root.help-open = open;
+                    }
+                }
+                RailButton {
+                    tooltip: !root.popover-open;
+                    accessible-name: "Options";
+                    icon: @image-url("icons/settings.svg");
+                    clicked => { root.close-overlays(); root.open-options(); }
+                }
+            }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1; spacing: 0px;
+            Rectangle {
+                height: 52px;
+                search := SearchField {
+                    x: 10px; y: 8px;
+                    width: parent.width - 20px;
+                    placeholder-text: "Search files and folders…";
+                    enabled: !root.rename-working;
+                    match-case: root.match-case;
+                    match-whole-word: root.match-whole-word;
+                    regex-enabled: root.regex-enabled;
+                    match-path: root.match-path;
+                    edited(text) => { root.cancel-rename(false); root.query-edited(text); }
+                    accepted(text) => { root.submit(text); }
+                    cleared => { root.clear-search(); }
+                    option-toggled(option, enabled) => {
+                        root.cancel-rename(false);
+                        root.search-option(option, enabled);
+                        search.focus();
+                    }
+                }
+            }
+            FilterPills {
+                pills: root.filter-pills;
+                enabled: !root.rename-working;
+                removed(index) => { root.cancel-rename(false); root.filter-removed(index); search.focus(); }
             }
             Rectangle { height: 1px; background: Theme.divider; }
             if root.watcher-degraded && !root.watcher-banner-dismissed: Rectangle {
                 background: Theme.status-warn-bg;
                 VerticalLayout {
-                    padding-left: 16px; padding-right: 16px;
+                    padding-left: 12px; padding-right: 10px;
                     padding-top: 8px; padding-bottom: 8px;
                     spacing: 4px;
                     HorizontalLayout {
@@ -743,12 +742,13 @@ export component AppWindow inherits Window {
             if root.watcher-degraded && !root.watcher-banner-dismissed: Rectangle {
                 height: 1px; background: Theme.divider;
             }
-            HorizontalLayout {
+            // Placed by hand: the pane's width depends on the window's, which a
+            // layout would make depend on the pane's in turn.
+            Rectangle {
                 vertical-stretch: 1;
-                spacing: 0px;
             keys := FocusScope {
-                horizontal-stretch: 1;
-                vertical-stretch: 1;
+                x: 0px;
+                width: parent.width - (root.preview-visible ? root.preview-width + 5px : 0px);
                 forward-focus: table;
                 key-pressed(event) => {
                     // Let the inline field handle text shortcuts and Enter itself.
@@ -774,22 +774,19 @@ export component AppWindow inherits Window {
                 }
                 // Rows that fit in the viewport, less one so a page step keeps context.
                 property <int> page-rows: max(1, floor(table.visible-height / max(1px, table.viewport-height / max(1, root.rows.length))) - 1);
-                table := SearchResultsTable {
+                table := ResultsTable {
                     width: 100%; height: 100%;
                     rows: root.rows;
+                    query: root.query-text;
                     enabled: !root.rename-working;
                     current-row <=> root.selected;
-                    columns: [
-                        { title: "Name", width: 220px, min-width: 140px },
-                        { title: "Path", width: 340px, min-width: 160px },
-                        { title: "Size", width: 90px, min-width: 70px },
-                        // Fill the remaining width even before any rows are loaded.
-                        { title: "Modified", width: 0px, min-width: 150px, horizontal-stretch: 1 }
-                    ];
-                    sort-ascending(column) => { root.sort-results(column, true); }
-                    sort-descending(column) => { root.sort-results(column, false); }
+                    range-start: root.has-range ? root.range-start : -1;
+                    range-end: root.range-end;
+                    sort-column: root.sort-column;
+                    sort-ascending: root.sort-ascending;
+                    match-spans(query, name, folder, path-column) => { root.match-spans(query, name, folder, path-column) }
+                    sort(column, ascending) => { root.sort-results(column, ascending); }
                     row-pointer-event(index, event, position) => {
-                        if (event.kind == PointerEventKind.move) { root.hovered-row = index; }
                         if (event.kind == PointerEventKind.down) { root.cancel-rename(false); }
                         if (event.kind == PointerEventKind.down && event.button == PointerEventButton.right) {
                             // The range ends at the current row, so moving that row
@@ -813,81 +810,6 @@ export component AppWindow inherits Window {
                         }
                     }
                 }
-                // Tint what matched the query, for the rows on screen only.
-                highlights := Rectangle {
-                    x: 0px; y: table.height - table.visible-height;
-                    width: table.visible-width; height: table.visible-height;
-                    clip: true;
-                    property <length> row-height: max(1px, table.viewport-height / max(1, root.rows.length));
-                    property <int> first-row: max(0, floor(-table.viewport-y / self.row-height));
-                    property <int> slots: root.query-text == "" ? 0
-                        : min(root.rows.length, ceil(self.height / self.row-height) + 1);
-                    property <length> name-width: max(table.columns[0].width, table.columns[0].min-width);
-                    property <length> path-width: max(table.columns[1].width, table.columns[1].min-width);
-                    // Slots keep their row while it stays visible, so scrolling
-                    // by a row only rebuilds the one that comes into view.
-                    for slot in self.slots: Rectangle {
-                        property <int> result: highlights.first-row
-                            + mod(slot - mod(highlights.first-row, highlights.slots) + highlights.slots, highlights.slots);
-                        property <string> name: self.result < root.rows.length ? root.rows[self.result][0].text : "";
-                        property <string> folder: self.result < root.rows.length ? root.rows[self.result][1].text : "";
-                        x: table.viewport-x;
-                        y: table.viewport-y + self.result * highlights.row-height;
-                        width: highlights.name-width + highlights.path-width;
-                        height: highlights.row-height;
-                        CellHighlights {
-                            x: 12px; width: max(0px, highlights.name-width - 24px); height: parent.height;
-                            spans: root.match-spans(root.query-text, parent.name, parent.folder, false);
-                        }
-                        CellHighlights {
-                            x: highlights.name-width + 12px; width: max(0px, highlights.path-width - 24px); height: parent.height;
-                            spans: root.match-spans(root.query-text, parent.name, parent.folder, true);
-                        }
-                    }
-                }
-                // Give the pointer row a clear tint over the table's subtle built-in hover fill.
-                if root.hovered-row >= 0 && root.hovered-row < root.rows.length && root.hovered-row != root.selected: Rectangle {
-                    x: 0px; y: table.height - table.visible-height;
-                    width: table.visible-width; height: table.visible-height;
-                    clip: true;
-                    Rectangle {
-                        y: table.viewport-y + root.hovered-row * self.height;
-                        width: parent.width;
-                        height: table.viewport-height / max(1, root.rows.length);
-                        background: Theme.hover;
-                    }
-                }
-                // Shift+arrow range, drawn beneath the stronger current-row tint.
-                if root.has-range: Rectangle {
-                    x: 0px; y: table.height - table.visible-height;
-                    width: table.visible-width; height: table.visible-height;
-                    clip: true;
-                    property <length> row-height: table.viewport-height / max(1, root.rows.length);
-                    Rectangle {
-                        // Keep geometry within the viewport: very large ranges
-                        // exceed the software renderer's rectangle coordinate limits.
-                        y: max(0px, min(parent.height, table.viewport-y + root.range-start * parent.row-height));
-                        width: parent.width;
-                        height: max(0px, min(parent.height, table.viewport-y + (root.range-end + 1) * parent.row-height) - self.y);
-                        background: Theme.accent-soft;
-                    }
-                }
-                // StandardTableView's selection fill can match its row stripes.
-                // Tint only the selected row, using the same virtual row geometry
-                // as the table's own scrolling and keyboard selection.
-                if root.selected >= 0 && root.selected < root.rows.length: Rectangle {
-                    x: 0px; y: table.height - table.visible-height;
-                    width: table.visible-width; height: table.visible-height;
-                    clip: true;
-                    Rectangle {
-                        y: table.viewport-y + root.selected * self.height;
-                        width: parent.width;
-                        height: table.viewport-height / max(1, root.rows.length);
-                        background: Theme.selected;
-                        border-width: 1px;
-                        border-color: Theme.selected-border;
-                    }
-                }
                 // Use the table's own viewport geometry so the editor follows
                 // the Name cell through scrolling, column resizing, and window resizing.
                 Rectangle {
@@ -896,9 +818,9 @@ export component AppWindow inherits Window {
                     width: table.visible-width; height: table.visible-height;
                     clip: true;
                     inline-name := LineEdit {
-                        x: table.viewport-x + 4px;
+                        x: table.viewport-x + table.name-inset - 6px;
                         y: table.viewport-y + root.rename-row * (table.viewport-height / max(1, root.rows.length)) + 1px;
-                        width: max(table.columns[0].width, table.columns[0].min-width) - 8px;
+                        width: table.name-width - table.name-inset + 2px;
                         height: max(1px, table.viewport-height / max(1, root.rows.length) - 2px);
                         text <=> root.rename-name;
                         enabled: !root.rename-working;
@@ -915,11 +837,9 @@ export component AppWindow inherits Window {
                     }
                 }
                 if root.rows.length == 0: Rectangle {
-                    // StandardTableView keeps a roughly 42px header above its body.
-                    // Keep the empty state in the body so it does not overlap the headings.
-                    x: 0px; y: 42px;
-                    width: parent.width; height: parent.height - 42px;
-                    background: transparent;
+                    // Below the column headings.
+                    y: table.header-height;
+                    height: parent.height - table.header-height;
                     VerticalLayout {
                         x: 24px; width: parent.width - 48px;
                         height: self.preferred-height;
@@ -940,8 +860,16 @@ export component AppWindow inherits Window {
                                 color: Theme.text;
                             }
                         }
+                        if root.no-matches: Image {
+                            x: (parent.width - self.width) / 2;
+                            width: 40px; height: 40px;
+                            source: @image-url("icons/search.svg");
+                            colorize: Theme.text-muted;
+                            accessible-role: none;
+                        }
                         if root.has-error || !root.busy: Text {
-                            text: root.has-error ? "Couldn’t load results" : "No matches";
+                            text: root.has-error ? "Couldn’t load results"
+                                : root.no-matches ? "No matching files" : "No files to show";
                             font-size: 18px; font-weight: 600;
                             horizontal-alignment: center;
                             color: Theme.text;
@@ -951,10 +879,20 @@ export component AppWindow inherits Window {
                                 ? "Check the status below and try again."
                                 : root.busy
                                     ? (root.status != "" ? root.status : "Results will appear when the index is ready.")
-                                    : "Try another name, or use ext:pdf or path:src.";
+                                    : root.no-matches
+                                        ? "Check the spelling, or remove a filter to search more files."
+                                        : "Add the folders to search in Options → Folders.";
                             horizontal-alignment: center;
-                            color: root.busy && !root.has-error ? Theme.text-secondary : Theme.text-muted;
+                            color: Theme.text-secondary;
                             wrap: word-wrap;
+                        }
+                        if root.no-matches: HorizontalLayout {
+                            alignment: center;
+                            padding-top: 6px;
+                            Button {
+                                text: "Clear filters";
+                                clicked => { root.clear-search(); }
+                            }
                         }
                     }
                 }
@@ -1045,43 +983,106 @@ export component AppWindow inherits Window {
                 }
             }
                 Rectangle {
-                    width: root.preview-visible ? 8px : 0px;
+                    x: keys.width; width: 5px;
                     visible: root.preview-visible;
                     clip: true;
-                    background: Theme.canvas;
+                    property <bool> lit: divider-touch.has-hover || divider-touch.pressed;
+                    background: self.lit ? Theme.accent : Theme.surface;
                     Rectangle {
-                        x: 3px; width: 2px; height: 100%;
-                        background: divider-touch.has-hover ? Theme.accent : Theme.divider;
+                        x: 0px; width: 1px;
+                        background: parent.lit ? Theme.accent : Theme.border;
+                    }
+                    // The grip.
+                    Rectangle {
+                        x: 2px; width: 2px; height: 28px;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: 1px;
+                        background: parent.lit ? Theme.accent-fg : Theme.text-muted;
                     }
                     divider-touch := TouchArea {
-                        width: 100%; height: 100%;
                         enabled: root.preview-visible;
-                        mouse-cursor: ew-resize;
+                        mouse-cursor: col-resize;
                         moved => {
                             if (self.pressed) {
-                                root.preview-width = max(180px, min(600px,
-                                    min(root.width - 220px, root.preview-width + self.pressed-x - self.mouse-x)));
+                                root.preferred-preview-width = root.fit-preview(root.preview-width + self.pressed-x - self.mouse-x);
+                            }
+                        }
+                        double-clicked => { root.preferred-preview-width = 300px; }
+                        pointer-event(event) => {
+                            if (event.kind == PointerEventKind.up) {
+                                root.preview-width-changed(root.preferred-preview-width / 1px);
                             }
                         }
                     }
                 }
                 Rectangle {
-                    width: root.preview-visible ? root.preview-width : 0px;
+                    x: parent.width - self.width; width: root.preview-visible ? root.preview-width : 0px;
                     visible: root.preview-visible;
                     clip: true;
                     background: Theme.canvas;
                     VerticalLayout {
-                        padding: 12px;
-                        spacing: 10px;
+                    Rectangle {
+                        height: 38px;
+                        background: Theme.surface;
+                        Rectangle {
+                            y: parent.height - 1px; height: 1px;
+                            background: Theme.border;
+                        }
                         HorizontalLayout {
-                            spacing: 8px;
+                            padding-left: 10px; padding-right: 6px; spacing: 8px;
+                            FileIcon {
+                                y: (parent.height - self.height) / 2;
+                                kind: root.selected-details-visible ? root.rows[root.selected][4].text : "";
+                            }
                             Text {
                                 text: root.selected-details-visible ? root.rows[root.selected][0].text : "Preview";
                                 font-size: 13px; font-weight: 600;
                                 color: Theme.text; overflow: elide;
                                 horizontal-stretch: 1;
+                                vertical-alignment: center;
+                            }
+                            // These act on the file shown, also within a highlighted range.
+                            if root.selected-details-visible: HorizontalLayout {
+                                spacing: 2px;
+                                IconButton {
+                                    width: 26px; height: 26px; y: (parent.height - self.height) / 2;
+                                    flat: true;
+                                    icon-size: 15px;
+                                    accessible-name: "Open";
+                                    icon: @image-url("icons/external-link.svg");
+                                    clicked => { root.resolved-action("open", [root.selected-preview-path]); }
+                                }
+                                IconButton {
+                                    width: 26px; height: 26px; y: (parent.height - self.height) / 2;
+                                    flat: true;
+                                    icon-size: 15px;
+                                    accessible-name: "Reveal in folder";
+                                    icon: @image-url("icons/folder.svg");
+                                    clicked => { root.resolved-action("parent", [root.selected-preview-path]); }
+                                }
+                                IconButton {
+                                    width: 26px; height: 26px; y: (parent.height - self.height) / 2;
+                                    flat: true;
+                                    icon-size: 15px;
+                                    accessible-name: "Copy path";
+                                    icon: @image-url("icons/copy.svg");
+                                    clicked => { root.resolved-action("copy-path", [root.selected-preview-path]); }
+                                }
+                                IconButton {
+                                    width: 26px; height: 26px; y: (parent.height - self.height) / 2;
+                                    flat: true;
+                                    icon-size: 15px;
+                                    accessible-name: "Properties";
+                                    icon: @image-url("icons/info.svg");
+                                    clicked => { root.action("properties"); }
+                                }
                             }
                         }
+                    }
+                    VerticalLayout {
+                        vertical-stretch: 1;
+                        padding: 10px;
+                        spacing: 8px;
                         if root.preview-pdf-active: Text {
                             text: root.preview-pdf-pages > 0
                                 ? "Page " + root.preview-pdf-page + " / " + root.preview-pdf-pages
@@ -1097,18 +1098,24 @@ export component AppWindow inherits Window {
                             wrap: word-wrap;
                         }
                         if root.preview-text-ready: HorizontalLayout {
+                            spacing: 4px;
                             Text {
                                 text: root.preview-match-line > 0
                                     ? "Match on line " + root.preview-match-line + " · " + root.preview-text-label
                                     : root.preview-text-label;
                                 horizontal-stretch: 1;
                                 font-size: 12px;
-                                color: Theme.text;
+                                color: Theme.text-secondary;
                                 overflow: elide;
+                                vertical-alignment: center;
                             }
-                            Button { text: "Copy"; clicked => { root.preview-copy-requested(); } }
-                            Button {
-                                text: root.preview-wrap ? "Wrap: on" : "Wrap: off";
+                            TextButton {
+                                text: "Copy"; accessible-name: "Copy preview text";
+                                clicked => { root.preview-copy-requested(); }
+                            }
+                            TextButton {
+                                text: "Wrap"; accessible-name: root.preview-wrap ? "Turn line wrap off" : "Turn line wrap on";
+                                active: root.preview-wrap;
                                 clicked => { root.preview-wrap = !root.preview-wrap; }
                             }
                         }
@@ -1151,7 +1158,7 @@ export component AppWindow inherits Window {
                                 viewport-height: max(self.visible-height,
                                     self.page-height * max(1, root.preview-pdf-pages));
                                 scrolled() => {
-                                                                root.preview-pdf-scrolled(root.selected-preview-path,
+                                    root.preview-pdf-scrolled(root.selected-preview-path,
                                         -self.viewport-y / max(1px, self.page-height));
                                 }
                                 Image {
@@ -1314,7 +1321,9 @@ export component AppWindow inherits Window {
                             if !root.preview-ready && !root.preview-text-ready && !root.preview-listing-ready && !root.preview-pdf-active: Text {
                                 x: 16px; y: 16px;
                                 width: parent.width - 32px; height: parent.height - 32px;
-                                text: root.preview-message;
+                                // The path empties before the selection does, so the message
+                                // may still speak of a result that is loading.
+                                text: root.selected < 0 ? "Select a file" : root.preview-message;
                                 color: Theme.text-secondary;
                                 horizontal-alignment: center;
                                 vertical-alignment: center;
@@ -1328,9 +1337,10 @@ export component AppWindow inherits Window {
                             overflow: elide;
                         }
                     }
+                    }
                 }
             }
-            Rectangle { height: 1px; background: Theme.divider; }
+            Rectangle { height: 1px; background: Theme.border; }
             // Keep search and action status visible alongside selected-row details.
             Rectangle {
                 height: 26px;
@@ -1387,38 +1397,14 @@ export component AppWindow inherits Window {
                             color: Theme.text-secondary;
                         }
                     }
-                    export-btn := ToolbarButton {
-                        width: export-label.preferred-width;
+                    if root.has-error && !root.has-query-error: TextButton {
+                        text: "Retry"; accessible-name: "Retry the search";
                         height: 20px;
-                        active: root.export-open;
-                        enabled: root.rows.length > 0 && !root.busy && !root.rename-working;
-                        accessible-name: "Export results";
-                        clicked => {
-                            root.cancel-rename(false);
-                            root.context-menu-open = false;
-                            root.help-open = false;
-                            root.bookmarks-open = false;
-                            root.export-open = !root.export-open;
-                        }
-                        export-label := HorizontalLayout {
-                            padding-left: 8px; padding-right: 8px; spacing: 5px;
-                            property <color> tint: export-btn.enabled ? Theme.text-secondary : Theme.text-muted;
-                            Image {
-                                y: (parent.height - self.height) / 2;
-                                width: 12px; height: 12px;
-                                source: @image-url("icons/export.svg");
-                                colorize: export-label.tint;
-                                accessible-role: none;
-                            }
-                            Text {
-                                text: "Export…"; font-size: 11px;
-                                color: export-label.tint;
-                                vertical-alignment: center;
-                            }
-                        }
+                        clicked => { root.submit(search.text); }
                     }
                 }
             }
+        }
         }
         if root.completions-open: Rectangle {
             property <length> rows-height: root.completions.length * 28px;
@@ -1483,32 +1469,15 @@ export component AppWindow inherits Window {
                 vertical-alignment: center;
             }
         }
-        if root.export-open: TouchArea {
-            width: 100%; height: 100%;
-            clicked => { root.export-open = false; }
+        if root.popover-open: TouchArea {
+            x: 38px;
+            width: parent.width - self.x;
+            clicked => { root.close-popovers(); search.focus(); }
         }
-        if root.export-open: Rectangle {
-            width: min(320px, parent.width - 24px);
-            height: export-content.preferred-height;
-            x: parent.width - self.width - 8px;
-            y: parent.height - self.height - 34px;
-            background: Theme.surface;
-            border-width: 1px;
-            border-color: Theme.border;
-            border-radius: Theme.radius-md;
-            drop-shadow-blur: 14px;
-            drop-shadow-color: #40000000;
-            accessible-role: groupbox;
-            accessible-label: "Export results";
-            // Swallow clicks inside the popover so the backdrop doesn't dismiss it.
-            TouchArea { width: 100%; height: 100%; }
-            export-content := VerticalLayout {
-                padding: 14px;
-                spacing: 10px;
-                Text {
-                    text: "Export results";
-                    font-size: 15px; font-weight: 700; color: Theme.text;
-                }
+        if root.export-open: RailPopover {
+            title: "Export results";
+            anchor-y: export-button.absolute-position.y;
+            window-width: root.width; window-height: root.height;
                 Text {
                     text: (root.rows.length == 1 ? "Saves the result" : "Saves all " + root.rows.length + " results")
                         + ", in the order shown. Without a file chooser on this desktop, the file goes to your Downloads folder.";
@@ -1525,38 +1494,12 @@ export component AppWindow inherits Window {
                     Button { text: "TSV"; horizontal-stretch: 1; clicked => { root.start-export("tsv"); } }
                     Button { text: "JSON"; horizontal-stretch: 1; clicked => { root.start-export("json"); } }
                 }
-            }
         }
-        if root.bookmarks-open: TouchArea {
-            width: 100%; height: 100%;
-            clicked => { root.close-bookmarks(); }
-        }
-        if root.bookmarks-open: Rectangle {
-            width: min(360px, parent.width - 24px);
-            height: min(bookmarks-content.preferred-height + 2px, parent.height - 84px);
-            x: max(12px, parent.width - self.width - 16px);
-            y: 66px;
-            background: Theme.surface;
-            border-width: 1px;
-            border-color: Theme.border;
-            border-radius: Theme.radius-md;
-            drop-shadow-blur: 14px;
-            drop-shadow-color: #40000000;
-            accessible-role: groupbox;
-            accessible-label: "Bookmarks";
-            // Swallow clicks inside the popover so the backdrop doesn't dismiss it.
-            TouchArea { width: 100%; height: 100%; }
-            ScrollView {
-                width: parent.width; height: parent.height;
-                viewport-width: self.visible-width;
-                viewport-height: bookmarks-content.preferred-height;
-                bookmarks-content := VerticalLayout {
-                    padding: 14px;
-                    spacing: 8px;
-                    Text {
-                        text: "Bookmarks";
-                        font-size: 15px; font-weight: 700; color: Theme.text;
-                    }
+        if root.bookmarks-open: RailPopover {
+            title: "Bookmarks";
+            widest: 360px;
+            anchor-y: bookmarks-button.absolute-position.y;
+            window-width: root.width; window-height: root.height;
                     if root.query-text != "": Text {
                         text: "Save “" + root.query-text + "” as";
                         overflow: elide;
@@ -1592,54 +1535,81 @@ export component AppWindow inherits Window {
                         applied => { root.bookmarks-open = false; root.bookmark-apply(bookmark.query); }
                         deleted => { root.bookmark-delete(bookmark.name); }
                     }
+        }
+        if root.filter-open: RailPopover {
+            title: "File type";
+            widest: 220px;
+            anchor-y: filter-button.absolute-position.y;
+            window-width: root.width; window-height: root.height;
+            filter-list := FocusScope {
+                // Place of the highlighted choice in the list, not its preset.
+                property <int> cursor: 0;
+                height: root.filter-presets.length * 28px;
+                accessible-role: list;
+                accessible-label: "File types";
+                init => { self.focus(); }
+                function choose(index: int) {
+                    root.filter-open = false;
+                    root.preset-selected(index);
+                    search.focus();
                 }
-            }
-        }
-        if root.help-open: TouchArea {
-            width: 100%; height: 100%;
-            clicked => { root.help-open = false; }
-        }
-        if root.help-open: Rectangle {
-            width: min(440px, parent.width - 24px);
-            height: min(help-content.preferred-height + 2px, parent.height - 84px);
-            x: max(12px, parent.width - self.width - 16px);
-            y: 66px;
-            background: Theme.surface;
-            border-width: 1px;
-            border-color: Theme.border;
-            border-radius: Theme.radius-md;
-            drop-shadow-blur: 14px;
-            drop-shadow-color: #40000000;
-            accessible-role: groupbox;
-            accessible-label: "Query syntax help";
-            // Swallow clicks inside the popover so the backdrop doesn't dismiss it.
-            TouchArea { width: 100%; height: 100%; }
-            ScrollView {
-                width: parent.width; height: parent.height;
-                viewport-width: self.visible-width;
-                viewport-height: help-content.preferred-height;
-                help-content := VerticalLayout {
-                    padding: 16px;
-                    spacing: 6px;
+                key-pressed(event) => {
+                    if (event.text == Key.DownArrow) {
+                        self.cursor = min(root.filter-presets.length - 1, self.cursor + 1);
+                        return accept;
+                    }
+                    if (event.text == Key.UpArrow) { self.cursor = max(0, self.cursor - 1); return accept; }
+                    if (event.text == Key.Return || event.text == " ") {
+                        self.choose(root.filter-presets[self.cursor].index);
+                        return accept;
+                    }
+                    return reject;
+                }
+                for preset[index] in root.filter-presets: choice := Rectangle {
+                    property <bool> chosen: preset.index == root.filter-preset;
+                    init => { if (self.chosen) { filter-list.cursor = index; } }
+                    y: index * 28px; height: 28px;
+                    border-radius: Theme.radius-sm;
+                    background: self.chosen ? Theme.accent-soft : preset-touch.has-hover ? Theme.hover : transparent;
+                    border-width: filter-list.has-focus && index == filter-list.cursor ? 1px : 0px;
+                    border-color: Theme.selected-border;
+                    accessible-role: list-item;
+                    accessible-label: preset.label;
+                    accessible-item-selected: self.chosen;
+                    accessible-action-default => { filter-list.choose(preset.index); }
                     HorizontalLayout {
-                        spacing: 8px;
-                        Text {
-                            horizontal-stretch: 1;
-                            text: "Query syntax";
-                            font-size: 15px;
-                            font-weight: 700;
-                            color: Theme.text;
-                            vertical-alignment: center;
+                        padding-left: 8px; padding-right: 8px; spacing: 10px;
+                        FileIcon {
+                            y: (parent.height - self.height) / 2;
+                            kind: preset.kind;
+                            colorize: choice.chosen ? Theme.accent : Theme.text-secondary;
                         }
-                        IconButton {
-                            width: 28px; height: 28px;
-                            accessible-name: "Close query help";
-                            icon: @image-url("icons/close.svg");
-                            icon-size: 14px;
-                            clicked => { root.help-open = false; search.focus(); }
+                        Text {
+                            text: preset.label;
+                            horizontal-stretch: 1;
+                            font-weight: choice.chosen ? 600 : 400;
+                            vertical-alignment: center;
+                            color: choice.chosen ? Theme.accent : Theme.text;
                         }
                     }
-                    Rectangle { height: 1px; background: Theme.divider; }
+                    preset-touch := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { filter-list.choose(preset.index); }
+                    }
+                }
+            }
+            // The query's own type filters match none of the choices.
+            if root.filter-preset >= root.filter-presets.length: Text {
+                text: "Now using the filters typed in the search. Choosing a type replaces them.";
+                wrap: word-wrap;
+                font-size: 12px; color: Theme.text-secondary;
+            }
+        }
+        if root.help-open: RailPopover {
+            title: "Query syntax";
+            widest: 440px;
+            anchor-y: help-button.absolute-position.y;
+            window-width: root.width; window-height: root.height;
                     SyntaxHelpRow { syntax: "ext:pdf"; description: "Filter by extension (e.g. ext:pdf;docx)"; }
                     SyntaxHelpRow { syntax: "folder:"; description: "Match folders only (use file: for files)"; }
                     SyntaxHelpRow { syntax: "path:src"; description: "Match paths containing src"; }
@@ -1653,8 +1623,14 @@ export component AppWindow inherits Window {
                     SyntaxHelpRow { syntax: "ww:"; description: "Match whole words only"; }
                     SyntaxHelpRow { syntax: "case:"; description: "Case-sensitive search"; }
                     SyntaxHelpRow { syntax: "regex:"; description: "Regular expression search"; }
-                }
-            }
+                    Rectangle { height: 1px; background: Theme.divider; }
+                    HorizontalLayout {
+                        alignment: end;
+                        TextButton {
+                            text: "About Toge"; accessible-name: "About Toge";
+                            clicked => { root.close-popovers(); root.about(); }
+                        }
+                    }
         }
         Rectangle {
             visible: root.delete-path != "";

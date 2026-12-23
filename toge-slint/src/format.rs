@@ -16,6 +16,40 @@ pub fn format_size(size: u64) -> String {
     format!("{:.1} {}", value, units[unit_idx])
 }
 
+/// Kind of file by its name, which picks the row's icon in `FileIcon`.
+pub fn file_kind(name: &str, is_dir: bool) -> &'static str {
+    if is_dir {
+        return "folder";
+    }
+    // A leading dot hides a file rather than starting its extension.
+    let Some((_, extension)) = name.rsplit_once('.').filter(|(stem, _)| !stem.is_empty()) else {
+        return match name.to_ascii_lowercase().as_str() {
+            "makefile" | "dockerfile" => "code",
+            "readme" | "license" | "copying" => "text",
+            _ => "file",
+        };
+    };
+    match extension.to_ascii_lowercase().as_str() {
+        "rs" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "py" | "go" | "c" | "h" | "cc" | "cpp"
+        | "hpp" | "java" | "kt" | "swift" | "rb" | "php" | "lua" | "sh" | "bash" | "zsh"
+        | "fish" | "sql" | "html" | "htm" | "css" | "scss" | "slint" | "vue" | "json" | "jsonl"
+        | "toml" | "yaml" | "yml" | "xml" | "nix" | "patch" | "diff" => "code",
+        "txt" | "text" | "md" | "markdown" | "rst" | "tex" | "log" | "csv" | "tsv" | "ini"
+        | "conf" | "cfg" | "doc" | "docx" | "odt" | "rtf" | "ods" | "xls" | "xlsx" | "odp"
+        | "ppt" | "pptx" | "epub" => "text",
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "ico" | "tif" | "tiff" | "avif"
+        | "heic" | "heif" | "svg" | "psd" | "xcf" | "tga" | "ppm" => "image",
+        "mp4" | "mkv" | "webm" | "mov" | "avi" | "m4v" | "mpg" | "mpeg" | "ogv" | "3gp" | "mts"
+        | "m2ts" | "wmv" | "flv" | "vob" => "video",
+        "mp3" | "flac" | "ogg" | "oga" | "wav" | "m4a" | "aac" | "opus" | "aiff" | "aif"
+        | "wma" | "mid" | "midi" | "ac3" => "audio",
+        "pdf" => "pdf",
+        "zip" | "tar" | "gz" | "tgz" | "bz2" | "tbz" | "xz" | "txz" | "zst" | "7z" | "rar"
+        | "cab" | "jar" | "deb" | "rpm" | "iso" => "archive",
+        _ => "file",
+    }
+}
+
 /// Search summary shown in the status bar.
 pub fn search_status(total_count: usize, total_size: u64, size_indexed: bool) -> String {
     if size_indexed {
@@ -320,6 +354,26 @@ mod tests {
     #[test]
     fn format_time_returns_empty_for_zero() {
         assert_eq!(format_time(0), "");
+    }
+
+    #[test]
+    fn file_kind_follows_the_type_and_the_last_extension() {
+        for (name, kind) in [
+            ("main.RS", "code"),
+            ("notes.tar.gz", "archive"),
+            ("Café Report.jpg", "image"),
+            ("report.pdf", "pdf"),
+            ("clip.webm", "video"),
+            ("song.flac", "audio"),
+            ("budget.ods", "text"),
+            ("Makefile", "code"),
+            (".zip", "file"),
+            ("data", "file"),
+            ("trailing.", "file"),
+        ] {
+            assert_eq!(file_kind(name, false), kind, "{name}");
+        }
+        assert_eq!(file_kind("photos.zip", true), "folder");
     }
 
     #[test]

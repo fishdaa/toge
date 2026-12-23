@@ -1,0 +1,255 @@
+import { ListView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { MatchSpan } from "types.slint";
+import { FileIcon } from "components.slint";
+
+// Tints the matched parts of one table cell. The cell draws its text on top;
+// measuring the same text here finds where each match sits.
+component CellHighlights inherits Rectangle {
+    in property <[MatchSpan]> spans;
+    clip: true;
+    for span in root.spans: Rectangle {
+        // Trailing spaces are not measured, so both texts end at the match.
+        x: through.preferred-width - matched.preferred-width;
+        y: (parent.height - self.height) / 2;
+        width: matched.preferred-width;
+        height: matched.preferred-height + 2px;
+        border-radius: 2px;
+        background: Theme.highlight-bg;
+        through := Text { text: span.through; font-size: 13px; visible: false; accessible-role: none; }
+        matched := Text { text: span.text; font-size: 13px; visible: false; accessible-role: none; }
+    }
+}
+
+component HeaderCell inherits Rectangle {
+    in property <string> title;
+    in property <length> inset: 12px;
+    in property <bool> align-right: false;
+    in property <bool> sorted: false;
+    in property <bool> ascending: true;
+    in property <bool> resizable: true;
+    callback clicked <=> touch.clicked;
+    callback resized(length);
+    accessible-role: button;
+    accessible-label: "Sort by " + root.title;
+    accessible-action-default => { touch.clicked(); }
+
+    background: touch.has-hover ? Theme.hover : transparent;
+    touch := TouchArea { }
+    HorizontalLayout {
+        padding-left: root.inset; padding-right: 12px;
+        spacing: 4px;
+        alignment: root.align-right ? end : start;
+        Text {
+            text: root.title;
+            vertical-alignment: center;
+            overflow: elide;
+            font-size: 12px; font-weight: 600;
+            color: root.sorted ? Theme.text : Theme.text-secondary;
+        }
+        if root.sorted: Image {
+            y: (parent.height - self.height) / 2;
+            width: 12px; height: 12px;
+            source: root.ascending ? @image-url("icons/chevron-up.svg") : @image-url("icons/chevron-down.svg");
+            colorize: Theme.accent;
+            accessible-role: none;
+        }
+    }
+    if root.resizable: Rectangle {
+        x: parent.width - 1px; y: 7px;
+        width: 1px; height: parent.height - 14px;
+        background: grip.has-hover || grip.pressed ? Theme.accent : Theme.border;
+    }
+    grip := TouchArea {
+        x: parent.width - self.width;
+        width: root.resizable ? 8px : 0px;
+        enabled: root.resizable;
+        mouse-cursor: col-resize;
+        moved => {
+            if (self.pressed) { root.resized(root.width + self.mouse-x - self.pressed-x); }
+        }
+    }
+}
+
+component CellText inherits Text {
+    vertical-alignment: center;
+    overflow: elide;
+    font-size: 13px;
+    color: Theme.text-secondary;
+}
+
+// The virtualized results list. A row's cells are its name, folder, size and
+// modified time, then the kind of file for its icon.
+export component ResultsTable {
+    in property <[[StandardListViewItem]]> rows;
+    in property <string> query;
+    in-out property <int> current-row: -1;
+    // Rows highlighted along with the current one; none while the start is negative.
+    in property <int> range-start: -1;
+    in property <int> range-end: -1;
+    in property <int> sort-column: -1;
+    in property <bool> sort-ascending: true;
+    in property <bool> enabled <=> list.enabled;
+    in-out property <length> name-width: 220px;
+    in-out property <length> path-width: 340px;
+    in-out property <length> size-width: 90px;
+    out property <length> header-height: 30px;
+    // Where the text of the Name cells starts, after the icon.
+    out property <length> name-inset: 34px;
+    out property <length> visible-width <=> list.visible-width;
+    out property <length> visible-height <=> list.visible-height;
+    in-out property <length> viewport-x <=> list.viewport-x;
+    in-out property <length> viewport-y <=> list.viewport-y;
+    out property <length> viewport-height <=> list.viewport-height;
+    pure callback match-spans(string, string, string, bool) -> [MatchSpan];
+    callback sort(int, bool);
+    callback row-pointer-event(int, PointerEvent, Point);
+
+    // Modified takes whatever the other columns leave.
+    private property <length> modified-width: max(150px,
+        list.visible-width - root.name-width - root.path-width - root.size-width);
+    private property <length> content-width: root.name-width + root.path-width + root.size-width + root.modified-width;
+    private property <length> row-height: list.viewport-height / max(1, root.rows.length);
+
+    min-width: 220px;
+    horizontal-stretch: 1;
+    vertical-stretch: 1;
+    forward-focus: keys;
+    accessible-role: table;
+
+    // Make a row current and scroll it into view.
+    public function set-current-row(index: int) {
+        if (index < 0 || index >= root.rows.length) { return; }
+        root.current-row = index;
+        if (list.viewport-y + index * root.row-height < 0px) {
+            list.viewport-y = -index * root.row-height;
+        }
+        if (list.viewport-y + (index + 1) * root.row-height > list.visible-height) {
+            list.viewport-y = list.visible-height - (index + 1) * root.row-height;
+        }
+    }
+    function toggle-sort(column: int) {
+        root.sort(column, root.sort-column != column || !root.sort-ascending);
+    }
+
+    VerticalLayout {
+        Rectangle {
+            height: root.header-height;
+            clip: true;
+            background: Theme.surface;
+            HeaderCell {
+                x: list.viewport-x; width: root.name-width;
+                title: "Name"; inset: root.name-inset;
+                sorted: root.sort-column == 0; ascending: root.sort-ascending;
+                clicked => { root.toggle-sort(0); }
+                resized(width) => { root.name-width = max(140px, width); }
+            }
+            HeaderCell {
+                x: list.viewport-x + root.name-width; width: root.path-width;
+                title: "Path";
+                sorted: root.sort-column == 1; ascending: root.sort-ascending;
+                clicked => { root.toggle-sort(1); }
+                resized(width) => { root.path-width = max(160px, width); }
+            }
+            HeaderCell {
+                x: list.viewport-x + root.name-width + root.path-width; width: root.size-width;
+                title: "Size"; align-right: true;
+                sorted: root.sort-column == 2; ascending: root.sort-ascending;
+                clicked => { root.toggle-sort(2); }
+                resized(width) => { root.size-width = max(70px, width); }
+            }
+            HeaderCell {
+                x: list.viewport-x + root.name-width + root.path-width + root.size-width; width: root.modified-width;
+                title: "Modified"; resizable: false;
+                sorted: root.sort-column == 3; ascending: root.sort-ascending;
+                clicked => { root.toggle-sort(3); }
+            }
+            Rectangle {
+                y: parent.height - 1px; height: 1px;
+                background: Theme.border;
+            }
+        }
+        list := ListView {
+            viewport-width: max(self.visible-width, root.content-width);
+            for row[index] in root.rows: item := Rectangle {
+                property <bool> current: index == root.current-row;
+                property <string> name: row[0].text;
+                property <string> folder: row[1].text;
+                height: 28px;
+                // ListView uses the rows' minimum width for horizontal scrolling.
+                min-width: root.content-width;
+                accessible-role: list-item;
+                accessible-label: self.name + ", " + self.folder;
+                accessible-item-selected: self.current;
+                background: self.current ? Theme.selected
+                    : root.range-start >= 0 && index >= root.range-start && index <= root.range-end ? Theme.accent-soft
+                    : touch.has-hover ? Theme.hover
+                    : mod(index, 2) == 1 ? Theme.stripe : transparent;
+                border-width: self.current ? 1px : 0px;
+                border-color: Theme.selected-border;
+
+                touch := TouchArea {
+                    pointer-event(event) => {
+                        root.row-pointer-event(index, event, {
+                            x: self.absolute-position.x + self.mouse-x - root.absolute-position.x,
+                            y: self.absolute-position.y + self.mouse-y - root.absolute-position.y,
+                        });
+                    }
+                    clicked => { root.set-current-row(index); }
+                }
+                if item.current: Rectangle {
+                    // Stays at the left edge while the columns scroll.
+                    x: -list.viewport-x; width: 3px;
+                    background: Theme.accent;
+                }
+                // Rows still being fetched have no name yet.
+                if item.name != "": FileIcon {
+                    x: 11px; y: (parent.height - self.height) / 2;
+                    kind: row[4].text;
+                }
+                if root.query != "": CellHighlights {
+                    x: root.name-inset;
+                    width: max(0px, root.name-width - root.name-inset - 12px); height: item.height;
+                    spans: root.match-spans(root.query, item.name, item.folder, false);
+                }
+                if root.query != "": CellHighlights {
+                    x: root.name-width + 12px;
+                    width: max(0px, root.path-width - 24px); height: item.height;
+                    spans: root.match-spans(root.query, item.name, item.folder, true);
+                }
+                CellText {
+                    x: root.name-inset; height: item.height;
+                    width: max(0px, root.name-width - root.name-inset - 12px);
+                    text: item.name;
+                    color: Theme.text;
+                }
+                CellText {
+                    x: root.name-width + 12px; height: item.height;
+                    width: max(0px, root.path-width - 24px);
+                    text: item.folder;
+                }
+                CellText {
+                    x: root.name-width + root.path-width + 8px; height: item.height;
+                    width: max(0px, root.size-width - 20px);
+                    text: row[2].text;
+                    horizontal-alignment: right;
+                }
+                CellText {
+                    x: root.name-width + root.path-width + root.size-width + 12px; height: item.height;
+                    width: max(0px, root.modified-width - 24px);
+                    text: row[3].text;
+                }
+            }
+        }
+    }
+
+    keys := FocusScope {
+        x: 0px;
+        width: 0px; // Do not react on clicks.
+        key-pressed(event) => {
+            if (event.text == Key.UpArrow) { root.set-current-row(root.current-row - 1); return accept; }
+            if (event.text == Key.DownArrow) { root.set-current-row(root.current-row + 1); return accept; }
+            return reject;
+        }
+    }
+}

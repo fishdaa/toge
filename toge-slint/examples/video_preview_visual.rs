@@ -163,7 +163,7 @@ fn main() -> Result<(), slint::PlatformError> {
             ui.get_selected(), ui.get_preview_ready(), ui.get_preview_video_frame(),
             ui.get_preview_message());
         match stage {
-            1 => { click(&ui, 100.0, 122.0); assert_eq!(ui.get_selected(), 0); }
+            1 => { click(&ui, 100.0, 97.0); assert_eq!(ui.get_selected(), 0); }
             3 => {
                 assert!(ui.get_preview_ready());
                 assert!(ui.get_preview_video_active());
@@ -182,38 +182,38 @@ fn main() -> Result<(), slint::PlatformError> {
             7 => {
                 assert!(ui.get_preview_ready());
                 assert!((1..=5).contains(&ui.get_preview_video_frame()));
-                click(&ui, 100.0, 158.0);
+                click(&ui, 100.0, 125.0);
                 assert_eq!(ui.get_selected(), 1);
             }
             8 => {
                 assert!(ui.get_preview_text_ready());
                 assert!(!ui.get_preview_video_active());
                 assert_eq!(ui.get_preview_video_frame(), 0);
-                click(&ui, 100.0, 192.0);
+                click(&ui, 100.0, 153.0);
                 assert_eq!(ui.get_selected(), 2);
             }
             9 => {
                 assert!(!ui.get_preview_ready());
                 assert_eq!(ui.get_preview_video_frame(), 0);
                 assert!(ui.get_preview_message().contains("Cannot inspect video"));
-                click(&ui, 100.0, 122.0);
+                click(&ui, 100.0, 97.0);
             }
             11 => {
                 assert!(ui.get_preview_ready());
-                let position = LogicalPosition::new(size.width - 304.0, 300.0);
+                let position = LogicalPosition::new(size.width - 302.0, 300.0);
                 ui.window().dispatch_event(WindowEvent::PointerPressed { position, button: PointerEventButton::Left });
-                let position = LogicalPosition::new(size.width - 184.0, 300.0);
+                let position = LogicalPosition::new(size.width - 182.0, 300.0);
                 ui.window().dispatch_event(WindowEvent::PointerMoved { position });
                 ui.window().dispatch_event(WindowEvent::PointerReleased { position, button: PointerEventButton::Left });
-                assert!(ui.get_preview_width() <= 185.0);
+                assert!(ui.get_preview_width() <= 225.0);
             }
             12 => { assert!(ui.get_preview_ready()); ui.hide().unwrap(); }
             13 => { ui.show().unwrap(); }
             14 => {
                 assert!(ui.get_preview_video_active());
                 // Reselecting after the window is shown starts a fresh five-frame cycle.
-                click(&ui, 100.0, 158.0);
-                click(&ui, 100.0, 122.0);
+                click(&ui, 100.0, 125.0);
+                click(&ui, 100.0, 97.0);
             }
             16 => {
                 assert!(ui.get_preview_ready());
@@ -223,7 +223,7 @@ fn main() -> Result<(), slint::PlatformError> {
             17 if !poster_test => { slint::quit_event_loop().unwrap(); }
             18 if poster_test => {
                 assert!((1..=5).contains(&ui.get_preview_video_frame()));
-                click(&ui, 100.0, 226.0);
+                click(&ui, 100.0, 181.0);
                 assert_eq!(ui.get_selected(), 3);
             }
             20 if poster_test => {
@@ -236,7 +236,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 assert_eq!(ui.get_preview_video_frame(), 0);
                 assert!(ui.get_preview_message().contains("Cannot inspect video"));
                 println!("PASS: first frame retained after sampling failure");
-                click(&ui, 100.0, 122.0);
+                click(&ui, 100.0, 97.0);
             }
             23 if poster_test => {
                 assert!(ui.get_preview_ready());

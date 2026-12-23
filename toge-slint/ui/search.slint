@@ -1,0 +1,266 @@
+import { Theme } from "theme.slint";
+import { FilterPill } from "types.slint";
+
+component FieldButton {
+    in property <string> accessible-name;
+    in property <bool> active: false;
+    in property <bool> enabled: true;
+    callback clicked;
+    width: 26px; height: 24px;
+    accessible-role: button;
+    accessible-label: root.accessible-name;
+    accessible-action-default => { root.clicked(); }
+    focus-scope := FocusScope {
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == " ") { root.clicked(); return accept; }
+            return reject;
+        }
+    }
+    Rectangle {
+        border-radius: Theme.radius-sm;
+        background: root.active ? Theme.accent-soft : touch.has-hover ? Theme.hover : transparent;
+        border-width: focus-scope.has-focus || root.active ? 1px : 0px;
+        border-color: focus-scope.has-focus ? Theme.accent : Theme.selected-border;
+    }
+    @children
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+        Tooltip { text: @markdown("\{root.accessible-name}"); }
+    }
+}
+
+// Turns one of the search options on or off.
+component OptionToggle inherits FieldButton {
+    in property <string> glyph;
+    accessible-checkable: true;
+    accessible-checked: root.active;
+    Text {
+        width: 100%; height: 100%;
+        text: root.glyph;
+        font-size: 12px; font-weight: 600;
+        horizontal-alignment: center; vertical-alignment: center;
+        color: root.active ? Theme.accent : Theme.text-secondary;
+        accessible-role: none;
+    }
+}
+
+// The search box: icon, text, clear button and the inline search options.
+export component SearchField {
+    in-out property <string> text <=> input.text;
+    in property <string> placeholder-text;
+    in property <bool> enabled: true;
+    in property <bool> match-case;
+    in property <bool> match-whole-word;
+    in property <bool> regex-enabled;
+    in property <bool> match-path;
+    out property <bool> has-focus: input.has-focus;
+    callback edited(string);
+    callback accepted(string);
+    callback cleared();
+    callback option-toggled(string, bool);
+    public function select-all() { input.select-all(); }
+    public function set-selection-offsets(start: int, end: int) { input.set-selection-offsets(start, end); }
+    height: 36px;
+    forward-focus: input;
+
+    // The focus glow, just outside the box.
+    Rectangle {
+        x: -2px; y: -2px;
+        width: parent.width + 4px; height: parent.height + 4px;
+        visible: root.has-focus;
+        border-radius: Theme.radius-md + 2px;
+        border-width: 2px;
+        border-color: Theme.selected-border;
+    }
+    Rectangle {
+        border-radius: Theme.radius-md;
+        background: Theme.input-bg;
+        border-width: 1px;
+        border-color: root.has-focus ? Theme.accent : Theme.border;
+        HorizontalLayout {
+            padding-left: 11px; padding-right: 6px; spacing: 9px;
+            Image {
+                y: (parent.height - self.height) / 2;
+                width: 16px; height: 16px;
+                source: @image-url("icons/search.svg");
+                colorize: root.has-focus ? Theme.accent : Theme.text-muted;
+                accessible-role: none;
+            }
+            view := Rectangle {
+                horizontal-stretch: 1;
+                min-width: 1px;
+                clip: true;
+                accessible-role: text-input;
+                accessible-label: "Search";
+                accessible-enabled: root.enabled;
+                accessible-value: root.text;
+                accessible-placeholder-text: root.placeholder-text;
+                accessible-action-set-value(text) => { root.text = text; root.edited(text); }
+                if root.text == "" && input.preedit-text == "": Text {
+                    width: 100%; height: 100%;
+                    text: root.placeholder-text;
+                    font-size: 14px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    color: Theme.text-muted;
+                    accessible-role: none;
+                }
+                ContextMenuArea {
+                    enabled: root.enabled;
+                    Menu {
+                        MenuItem { title: "Cut"; activated => { input.cut(); } }
+                        MenuItem { title: "Copy"; activated => { input.copy(); } }
+                        MenuItem { title: "Paste"; activated => { input.paste(); } }
+                        MenuItem { title: "Select All"; activated => { input.select-all(); } }
+                    }
+                    input := TextInput {
+                        // How far long text has scrolled to keep the cursor in view.
+                        property <length> scrolled;
+                        x: min(0px, max(parent.width - self.width - self.text-cursor-width, self.scrolled));
+                        width: max(parent.width - self.text-cursor-width, self.preferred-width);
+                        height: 100%;
+                        enabled: root.enabled;
+                        single-line: true;
+                        font-size: 14px;
+                        vertical-alignment: center;
+                        color: root.enabled ? Theme.text : Theme.text-muted;
+                        selection-background-color: Theme.accent;
+                        selection-foreground-color: Theme.accent-fg;
+                        accessible-role: none;
+                        cursor-position-changed(position) => {
+                            if (position.x + self.scrolled < 12px) {
+                                self.scrolled = 12px - position.x;
+                            } else if (position.x + self.scrolled > parent.width - 12px - self.text-cursor-width) {
+                                self.scrolled = parent.width - position.x - 12px - self.text-cursor-width;
+                            }
+                        }
+                        edited => { root.edited(self.text); }
+                        accepted => { root.accepted(self.text); }
+                    }
+                }
+            }
+            if root.text != "" && root.enabled: FieldButton {
+                y: (parent.height - self.height) / 2;
+                accessible-name: "Clear search";
+                clicked => { root.cleared(); }
+                Image {
+                    x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+                    width: 14px; height: 14px;
+                    source: @image-url("icons/close.svg");
+                    colorize: Theme.text-secondary;
+                    accessible-role: none;
+                }
+            }
+            Rectangle {
+                y: 9px;
+                width: 1px; height: parent.height - 18px;
+                background: Theme.border;
+            }
+            HorizontalLayout {
+                spacing: 2px;
+                OptionToggle {
+                    y: (parent.height - self.height) / 2;
+                    glyph: "Aa"; accessible-name: "Match case";
+                    active: root.match-case; enabled: root.enabled;
+                    clicked => { root.option-toggled("case", !self.active); }
+                }
+                OptionToggle {
+                    y: (parent.height - self.height) / 2;
+                    glyph: "ab"; accessible-name: "Match whole words";
+                    active: root.match-whole-word; enabled: root.enabled;
+                    clicked => { root.option-toggled("ww", !self.active); }
+                    // Tells it apart from Match case at a glance.
+                    Rectangle {
+                        x: (parent.width - self.width) / 2; y: parent.height - 6px;
+                        width: 14px; height: 1px;
+                        background: parent.active ? Theme.accent : Theme.text-secondary;
+                    }
+                }
+                OptionToggle {
+                    y: (parent.height - self.height) / 2;
+                    glyph: ".*"; accessible-name: "Use regular expression";
+                    active: root.regex-enabled; enabled: root.enabled;
+                    clicked => { root.option-toggled("regex", !self.active); }
+                }
+                OptionToggle {
+                    y: (parent.height - self.height) / 2;
+                    glyph: "/"; accessible-name: "Match path";
+                    active: root.match-path; enabled: root.enabled;
+                    clicked => { root.option-toggled("path", !self.active); }
+                }
+            }
+        }
+    }
+}
+
+component Pill inherits Rectangle {
+    in property <FilterPill> pill;
+    in property <bool> enabled: true;
+    callback removed;
+    height: 24px;
+    border-radius: 12px;
+    background: Theme.accent-soft;
+    border-width: 1px;
+    border-color: Theme.selected-border;
+    HorizontalLayout {
+        padding-left: 10px; padding-right: 3px; spacing: 5px;
+        Text {
+            text: root.pill.name;
+            font-size: 12px; vertical-alignment: center;
+            color: Theme.text-secondary;
+        }
+        if root.pill.value != "": Text {
+            // One long path must not push the other filters out of the row.
+            max-width: 200px;
+            text: root.pill.value;
+            overflow: elide;
+            font-size: 12px; font-weight: 600; vertical-alignment: center;
+            color: Theme.text;
+        }
+        FieldButton {
+            y: (parent.height - self.height) / 2;
+            width: 18px; height: 18px;
+            enabled: root.enabled;
+            accessible-name: "Remove filter " + root.pill.name + (root.pill.value == "" ? "" : " " + root.pill.value);
+            clicked => { root.removed(); }
+            Image {
+                x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+                width: 11px; height: 11px;
+                source: @image-url("icons/close.svg");
+                colorize: Theme.text-secondary;
+                accessible-role: none;
+            }
+        }
+    }
+}
+
+// The filters in the query, each with a button that removes it.
+export component FilterPills inherits Rectangle {
+    in property <[FilterPill]> pills;
+    in property <bool> enabled: true;
+    callback removed(int);
+    height: root.pills.length > 0 ? 32px : 0px;
+    visible: root.pills.length > 0;
+    clip: true;
+    accessible-role: list;
+    accessible-label: "Active filters";
+    Flickable {
+        x: 10px;
+        width: parent.width - 20px;
+        height: 24px; y: 0px;
+        viewport-width: max(self.width, row.preferred-width);
+        row := HorizontalLayout {
+            x: 0px;
+            width: self.preferred-width;
+            spacing: 6px;
+            for pill[index] in root.pills: Pill {
+                pill: pill;
+                enabled: root.enabled;
+                removed => { root.removed(index); }
+            }
+        }
+    }
+}

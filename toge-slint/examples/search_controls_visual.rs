@@ -60,7 +60,7 @@ mod worker;
 slint::include_modules!();
 
 use slint::platform::{Key, PointerEventButton, WindowEvent};
-use slint::{ComponentHandle, LogicalPosition, LogicalSize};
+use slint::{ComponentHandle, LogicalPosition, LogicalSize, Model};
 use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
@@ -100,11 +100,19 @@ fn replace_query(ui: &AppWindow, text: &str) {
     }
 }
 
-fn focus_control(ui: &AppWindow, tabs: usize) {
-    ui.invoke_focus_search();
-    for _ in 0..tabs {
-        key(ui, Key::Tab.into());
+/// Pick the choice at `place` in the rail's File type popover with the keyboard.
+fn choose_type(ui: &AppWindow, place: usize, preset: i32) {
+    click(ui, LogicalPosition::new(18.0, 94.0));
+    assert!(ui.get_filter_open());
+    for _ in 0..ui.get_filter_presets().row_count() {
+        key(ui, Key::UpArrow.into());
     }
+    for _ in 0..place {
+        key(ui, Key::DownArrow.into());
+    }
+    key(ui, Key::Return.into());
+    assert!(!ui.get_filter_open());
+    assert_eq!(ui.get_filter_preset(), preset);
 }
 
 fn ready(ui: &AppWindow, total: usize) {
@@ -135,16 +143,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             3 => { ready(&ui, 257); assert!(ui.get_match_case()); replace_query(&ui, "case: ww: Report"); }
             4 => { ready(&ui, 256); assert!(ui.get_match_whole_word()); replace_query(&ui, "regex: ^Report-[0-9]+\\.pdf$"); }
             5 => { ready(&ui, 512); assert!(ui.get_regex_enabled()); replace_query(&ui, "case: regex: ^Report-[0-9]+\\.pdf$"); }
-            6 => { ready(&ui, 256); replace_query(&ui, ""); focus_control(&ui, 1); key(&ui, Key::Return.into()); }
-            7 => { key(&ui, Key::DownArrow.into()); assert_eq!(ui.get_filter_preset(), 1); }
-            8 => { ready(&ui, 1026); key(&ui, Key::DownArrow.into()); assert_eq!(ui.get_filter_preset(), 2); }
-            9 => { ready(&ui, 2); key(&ui, Key::DownArrow.into()); assert_eq!(ui.get_filter_preset(), 3); }
-            10 | 12 | 13 => { ready(&ui, 128); key(&ui, Key::DownArrow.into()); }
-            11 => { ready(&ui, 514); key(&ui, Key::DownArrow.into()); }
-            14 => { ready(&ui, 128); key(&ui, Key::Escape.into()); replace_query(&ui, "file: Nested"); }
+            6 => { ready(&ui, 256); replace_query(&ui, ""); }
+            7 => { choose_type(&ui, 5, 1); }
+            8 => { ready(&ui, 1026); choose_type(&ui, 6, 2); }
+            9 => { ready(&ui, 2); choose_type(&ui, 1, 3); }
+            10 => { ready(&ui, 128); choose_type(&ui, 3, 4); }
+            11 => { ready(&ui, 514); choose_type(&ui, 7, 5); }
+            12 => { ready(&ui, 128); choose_type(&ui, 8, 6); }
+            13 => { ready(&ui, 128); choose_type(&ui, 2, 7); }
+            14 => { ready(&ui, 128); replace_query(&ui, "file: Nested"); }
             15 => { ready(&ui, 0); replace_query(&ui, "path: file: Nested"); }
             16 => { ready(&ui, 1); assert!(ui.get_match_path()); replace_query(&ui, &format!("parent:\"{root}\" ext:pdf")); }
-            17 => { ready(&ui, 513); assert_eq!(ui.get_filter_preset(), 9); replace_query(&ui, "attrib:H"); }
+            17 => { ready(&ui, 513); assert_eq!(ui.get_filter_preset(), 10); replace_query(&ui, "attrib:H"); }
             18 => { ready(&ui, 1); replace_query(&ui, "child:foo"); }
             19 => { assert!(ui.get_has_error()); assert!(ui.get_has_query_error()); assert!(ui.get_status().contains("unsupported search filter: child:")); assert!(!ui.get_status().contains("reconnect")); replace_query(&ui, "video:"); }
             20 => { ready(&ui, 128); assert_eq!(ui.get_filter_preset(), 6); replace_query(&ui, "regex:["); }
@@ -176,7 +186,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             27 => { let size = ui.window().size().to_logical(ui.window().scale_factor()); assert!(size.width < 700.0, "narrow fixture width={}", size.width); }
-            28 => { ready(&ui, 1026); println!("PASS: native filter dropdown, typed option synchronization, all presets, quoted parent/hidden filters, error recovery, loading, focus, keyboard navigation, scrolling and narrow layout"); }
+            28 => { ready(&ui, 1026); println!("PASS: file type popover, typed option synchronization, all presets, quoted parent/hidden filters, error recovery, loading, focus, keyboard navigation, scrolling and narrow layout"); }
             30 => { windows::shutdown(); slint::quit_event_loop().unwrap(); }
             _ => {}
         }

@@ -70,3 +70,16 @@ export struct CompletionEntry {
     label: string,
     description: string,
 }
+
+// One choice of the file type popover; `index` is its place in Rust's presets.
+export struct FilterPreset {
+    label: string,
+    kind: string,
+    index: int,
+}
+
+// A filter in the query, such as "size" and ">10mb".
+export struct FilterPill {
+    name: string,
+    value: string,
+}
