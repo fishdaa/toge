@@ -6,6 +6,17 @@ The format is based on Keep a Changelog and the project follows Semantic Version
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-23
+
+### Added
+
+- Add Linux installer and desktop integration (#55)
+
+### Fixed
+
+- perf: cut search-as-you-type latency between the Slint client and toged (#54)
+
+
 ### Changed
 
 - **Search-as-you-type latency:** The Slint client opens a result session directly and receives its first page inline, using one connection and one request per search instead of three and four. It checks on or starts the daemon only when opening fails, and falls back to the previous requests with an older daemon still running after an update. The typing delay drops from 100 ms to 30 ms.
@@ -200,7 +211,8 @@ This version was released without a Git tag.
 - Initial public workspace structure for `needle-core`, `needled`, and `ndl`
 - Initial open source project scaffolding
 
-[Unreleased]: https://github.com/fishdaa/needle/compare/v0.2.3...HEAD
+[Unreleased]: https://github.com/fishdaa/needle/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/fishdaa/needle/compare/v0.2.3...v0.3.0
 [0.2.3]: https://github.com/fishdaa/needle/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/fishdaa/needle/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/fishdaa/needle/compare/v0.2.0...v0.2.1
