@@ -1,5 +1,21 @@
 import { VerticalBox, LineEdit, Button, CheckBox, ComboBox, StandardTableView, AboutSlint, Palette, ScrollView, ListView, Spinner } from "std-widgets.slint";
 
+export global Theme {
+    private property <color> bg: Palette.background;
+    out property <bool> is-dark: Palette.color-scheme == ColorScheme.dark
+        || (Palette.color-scheme == ColorScheme.unknown && bg.red < 128);
+
+    public function set-mode(mode: int) {
+        if (mode == 1) {
+            Palette.color-scheme = ColorScheme.light;
+        } else if (mode == 2) {
+            Palette.color-scheme = ColorScheme.dark;
+        } else {
+            Palette.color-scheme = ColorScheme.unknown;
+        }
+    }
+}
+
 component SearchResultsTable inherits StandardTableView {
     // Columns keep their widths and scroll horizontally at narrow sizes.
     min-width: 220px;
@@ -245,6 +261,7 @@ export component AccessWindow inherits Window {
 export component AboutWindow inherits Window {
     title: "About Toge";
     width: 360px; height: 295px;
+    background: Palette.background;
     in property <string> version: "";
     VerticalBox {
         padding: 24px; spacing: 12px;
@@ -268,6 +285,7 @@ export component OptionsWindow inherits Window {
     background: Palette.background;
     in-out property <int> active-tab: 0;
     // General
+    in-out property <int> theme-index: 0;
     in-out property <bool> autostart-enabled: false;
     in-out property <bool> index-size: true;
     in property <string> live-updates-status: "Checking…";
@@ -290,6 +308,7 @@ export component OptionsWindow inherits Window {
     in property <string> global-status: "";
     private property <string> recording-id: "";
 
+    callback theme-changed(int);
     callback toggle-autostart(bool);
     callback toggle-index-size(bool);
     callback enable-live-updates();
@@ -345,6 +364,33 @@ export component OptionsWindow inherits Window {
                     padding-right: 12px;
                     VerticalLayout {
                         spacing: 8px;
+                        Text { text: "Appearance"; font-size: 16px; font-weight: 700; color: Palette.foreground; }
+                        HorizontalLayout {
+                            spacing: 12px;
+                            Text {
+                                text: "Theme";
+                                color: Palette.foreground;
+                                vertical-alignment: center;
+                            }
+                            ComboBox {
+                                width: 160px;
+                                model: ["System", "Light", "Dark"];
+                                current-index <=> root.theme-index;
+                                selected(_) => { root.theme-changed(self.current-index); }
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                        }
+                        Text {
+                            text: "Follows your desktop theme when set to System.";
+                            font-size: 12px;
+                            color: Palette.foreground;
+                            opacity: 0.65;
+                            wrap: word-wrap;
+                        }
+                    }
+                    Rectangle { height: 1px; background: Palette.foreground; opacity: 0.10; }
+                    VerticalLayout {
+                        spacing: 8px;
                         Text { text: "Startup & indexing"; font-size: 16px; font-weight: 700; color: Palette.foreground; }
                         CheckBox {
                             text: "Start on login (background tray & hotkeys)";
@@ -376,7 +422,7 @@ export component OptionsWindow inherits Window {
                             wrap: word-wrap;
                         }
                         if !root.live-updates-granting && root.live-updates-headroom-note != "": Rectangle {
-                            background: Palette.color-scheme == ColorScheme.dark ? #3a2d14 : #fff4d6;
+                            background: Theme.is-dark ? #3a2d14 : #fff4d6;
                             border-radius: 6px;
                             HorizontalLayout {
                                 padding-left: 10px; padding-right: 10px;
@@ -611,7 +657,7 @@ export component OptionsWindow inherits Window {
 
             if root.error-message != "": Text {
                 text: root.error-message;
-                color: Palette.color-scheme == ColorScheme.dark ? #ff8a80 : #b93535;
+                color: Theme.is-dark ? #ff8a80 : #b93535;
                 wrap: word-wrap;
             }
         }
@@ -662,7 +708,11 @@ export component AppWindow inherits Window {
     out property <bool> preview-text-has-focus: text-focus.has-focus;
     in property <bool> preview-audio-active: false;
     in property <string> preview-audio-details;
-    out property <bool> preview-dark: Palette.color-scheme == ColorScheme.dark;
+    out property <bool> preview-dark: Theme.is-dark;
+    callback preview-theme-changed();
+    changed preview-dark => {
+        root.preview-theme-changed();
+    }
     in-out property <bool> preview-wrap: true;
     in property <string> preview-message: "Select a file";
     in property <bool> preview-pdf-active: false;
@@ -964,7 +1014,7 @@ export component AppWindow inherits Window {
                             width: 31px;
                             height: parent.height - 6px;
                             border-radius: 3px;
-                            background: Palette.color-scheme == ColorScheme.dark ? #2d2d2d : #ffffff;
+                            background: Theme.is-dark ? #2d2d2d : #ffffff;
                             accessible-role: button;
                             accessible-label: "Clear search";
                             Rectangle {
@@ -1078,7 +1128,7 @@ export component AppWindow inherits Window {
             }
             Rectangle { height: 1px; background: Palette.foreground; opacity: 0.10; }
             if root.watcher-degraded && !root.watcher-banner-dismissed: Rectangle {
-                background: Palette.color-scheme == ColorScheme.dark ? #3a2d14 : #fff4d6;
+                background: Theme.is-dark ? #3a2d14 : #fff4d6;
                 VerticalLayout {
                     padding-left: 16px; padding-right: 16px;
                     padding-top: 8px; padding-bottom: 8px;
@@ -1120,7 +1170,7 @@ export component AppWindow inherits Window {
                     if root.watcher-error != "": Text {
                         text: root.watcher-error;
                         font-size: 12px;
-                        color: Palette.color-scheme == ColorScheme.dark ? #ff8a80 : #b93535;
+                        color: Theme.is-dark ? #ff8a80 : #b93535;
                         wrap: word-wrap;
                     }
                 }

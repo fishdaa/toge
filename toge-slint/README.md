@@ -258,9 +258,11 @@ deadline.
 **Options** (from the toolbar or tray menu) opens a separate tabbed
 `OptionsWindow` with three tabs:
 
-- **General**: toggle login autostart (`toge-slint --background` in
-  `$XDG_CONFIG_HOME/autostart/toge.desktop`) and daemon indexing options (such as
-  size and timestamp metadata indexing) saved to `toge/config.toml`.
+- **General**: choose the UI **Theme** (`System`, `Light`, or `Dark`, saved to
+  `toge/slint-ui.toml` and applied live to all windows and syntax-highlighted
+  code previews), toggle login autostart (`toge-slint --background` in
+  `$XDG_CONFIG_HOME/autostart/toge.desktop`), and configure daemon indexing
+  options (such as size metadata indexing) saved to `toge/config.toml`.
 - **Folders**: add or remove watched indexing roots and exclusion rules in
   `toge/config.toml` and trigger a reindex.
 - **Shortcuts**: manage app and global keyboard shortcuts. App shortcuts can be

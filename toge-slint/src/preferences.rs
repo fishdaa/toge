@@ -31,11 +31,71 @@ pub fn valid_widths(widths: ColumnWidths) -> Option<ColumnWidths> {
     Some(valid)
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Theme {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl Theme {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().trim_matches('"').to_ascii_lowercase().as_str() {
+            "system" => Some(Self::System),
+            "light" => Some(Self::Light),
+            "dark" => Some(Self::Dark),
+            _ => None,
+        }
+    }
+
+    pub const fn index(self) -> i32 {
+        match self {
+            Self::System => 0,
+            Self::Light => 1,
+            Self::Dark => 2,
+        }
+    }
+
+    pub const fn from_index(index: i32) -> Self {
+        match index {
+            1 => Self::Light,
+            2 => Self::Dark,
+            _ => Self::System,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::System => "System",
+            Self::Light => "Light",
+            Self::Dark => "Dark",
+        }
+    }
+}
+
+pub fn apply_theme<C>(ui: &C, theme: Theme)
+where
+    C: slint::ComponentHandle,
+    for<'a> crate::Theme<'a>: slint::Global<'a, C>,
+{
+    ui.global::<crate::Theme>().invoke_set_mode(theme.index());
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct UiState {
     pub sort: Option<SortState>,
     pub column_widths: Option<ColumnWidths>,
     pub preview_visible: bool,
+    pub theme: Theme,
 }
 
 impl Default for UiState {
@@ -44,6 +104,7 @@ impl Default for UiState {
             sort: None,
             column_widths: None,
             preview_visible: true,
+            theme: Theme::System,
         }
     }
 }
@@ -65,7 +126,8 @@ impl UiState {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(error) => return Err(error),
         };
-        let (mut column, mut ascending, mut widths, mut preview_visible) = (None, None, None, true);
+        let (mut column, mut ascending, mut widths, mut preview_visible, mut theme) =
+            (None, None, None, true, Theme::System);
         for line in text.lines() {
             let Some((key, value)) = line.split('#').next().unwrap_or_default().split_once('=')
             else {
@@ -89,6 +151,11 @@ impl UiState {
                         preview_visible = visible;
                     }
                 }
+                "theme" => {
+                    if let Some(parsed) = Theme::parse(value) {
+                        theme = parsed;
+                    }
+                }
                 _ => {}
             }
         }
@@ -100,6 +167,7 @@ impl UiState {
             sort,
             column_widths: widths,
             preview_visible,
+            theme,
         })
     }
 
@@ -126,6 +194,7 @@ impl UiState {
             let _ = writeln!(text, "column_widths = [{name}, {path}, {size}]");
         }
         let _ = writeln!(text, "preview_visible = {}", self.preview_visible);
+        let _ = writeln!(text, "theme = \"{}\"", self.theme.as_str());
         let parent = path
             .parent()
             .ok_or_else(|| io::Error::other("Missing settings directory"))?;
@@ -175,6 +244,7 @@ pub fn connect(
         ui.invoke_apply_column_widths(name, path, size);
     }
     ui.set_preview_visible(current.preview_visible);
+    apply_theme(ui, current.theme);
     let weak = slint::ComponentHandle::as_weak(ui);
     let (sort_state, sort_path) = (state.clone(), path.clone());
     ui.on_sort_results(move |column, ascending| {
@@ -306,6 +376,7 @@ mod tests {
             }),
             column_widths: Some([210.0, 320.0, 85.0]),
             preview_visible: false,
+            theme: Theme::System,
         };
         hidden.save(&path).unwrap();
         assert_eq!(UiState::load(&path).unwrap(), hidden);
@@ -330,6 +401,51 @@ mod tests {
             Some(SortState {
                 column: 1,
                 ascending: false
+            })
+        );
+    }
+
+    #[test]
+    fn theme_preference_round_trips_and_defaults_to_system() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("slint-ui.toml");
+        assert_eq!(UiState::load(&path).unwrap().theme, Theme::System);
+
+        for theme in [Theme::Light, Theme::Dark, Theme::System] {
+            let state = UiState {
+                sort: Some(SortState {
+                    column: 2,
+                    ascending: false,
+                }),
+                column_widths: Some([200.0, 310.0, 90.0]),
+                preview_visible: false,
+                theme,
+            };
+            state.save(&path).unwrap();
+            assert_eq!(UiState::load(&path).unwrap(), state);
+        }
+
+        // Unquoted and mixed-case values are accepted; invalid values fall back to System
+        // without discarding other saved fields.
+        std::fs::write(
+            &path,
+            "sort_column = 1\nsort_ascending = true\ntheme = DARK\n",
+        )
+        .unwrap();
+        assert_eq!(UiState::load(&path).unwrap().theme, Theme::Dark);
+
+        std::fs::write(
+            &path,
+            "sort_column = 1\nsort_ascending = true\ntheme = \"sepia\"\n",
+        )
+        .unwrap();
+        let loaded = UiState::load(&path).unwrap();
+        assert_eq!(loaded.theme, Theme::System);
+        assert_eq!(
+            loaded.sort,
+            Some(SortState {
+                column: 1,
+                ascending: true
             })
         );
     }

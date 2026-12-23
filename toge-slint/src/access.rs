@@ -118,6 +118,8 @@ pub fn request(binary: &Path) -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     let ui = crate::AccessWindow::new()?;
+    let theme = crate::preferences::load(&crate::preferences::path()).theme;
+    crate::preferences::apply_theme(&ui, theme);
     let accepted = Arc::new(AtomicBool::new(false));
     ui.on_cancel(|| {
         let _ = slint::quit_event_loop();
