@@ -431,7 +431,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     offscreen::install(output);
 
     let ui = windows::open()?;
-    // Keep banner dismissed so the main-window toolbar & overlays stay front and center.
+    // Keep banner dismissed so the rail & overlays stay front and center.
     ui.set_watcher_banner_dismissed(true);
 
     let dismissed = Rc::new(Cell::new(false));
@@ -486,7 +486,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     assert_eq!(ui.get_query_text(), "Report");
                     assert_eq!(worker::results(&ui).total(), 2);
                     // Click Clear (×) button inside the right edge of the search field.
-                    click(ui.window(), 562.0, 32.0);
+                    click(ui.window(), 742.0, 26.0);
                     assert_eq!(ui.get_query_text(), "");
                 }
                 5 => {
@@ -511,8 +511,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         dismissed.get(),
                         "Escape on empty search must dismiss window"
                     );
-                    // Open Query Help (?) popover via toolbar button.
-                    click(ui.window(), 830.0, 32.0);
+                    // Open Query Help (?) popover from the rail.
+                    click(ui.window(), 18.0, 524.0);
                     assert!(ui.get_help_open());
                 }
                 11 => {
@@ -520,11 +520,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     press_key(ui.window(), Key::Escape.into());
                     assert!(!ui.get_help_open());
                     // Re-open Query Help and dismiss by clicking outside the popover.
-                    click(ui.window(), 830.0, 32.0);
+                    click(ui.window(), 18.0, 524.0);
                     assert!(ui.get_help_open());
                 }
                 12 => {
-                    click(ui.window(), 120.0, 260.0);
+                    click(ui.window(), 560.0, 300.0);
                     assert!(
                         !ui.get_help_open(),
                         "clicking outside must dismiss query help"
@@ -532,7 +532,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 13 => {
                     // Toggle Preview Pane off -> collapse divider & preview pane.
-                    click(ui.window(), 789.0, 32.0);
+                    click(ui.window(), 18.0, 456.0);
                     assert!(!ui.get_preview_visible());
                     let saved = preferences::load(&config_dir_step.join("toge/slint-ui.toml"));
                     assert!(!saved.preview_visible, "preview_visible=false must persist");
@@ -544,7 +544,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 17 => {
                     // Restore width and toggle Preview Pane back on.
                     offscreen::set_active_size(WIDTH, HEIGHT);
-                    click(ui.window(), 789.0, 32.0);
+                    click(ui.window(), 18.0, 456.0);
                     assert!(ui.get_preview_visible());
                     let saved = preferences::load(&config_dir_step.join("toge/slint-ui.toml"));
                     assert!(saved.preview_visible, "preview_visible=true must persist");
@@ -557,8 +557,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 21 => {
                     press_key(ui.window(), Key::Escape.into());
                     assert!(!ui.get_context_menu_open());
-                    // Click Options button in the main toolbar.
-                    click(ui.window(), 869.0, 32.0);
+                    // Click Options button on the rail.
+                    click(ui.window(), 18.0, 558.0);
                     assert!(
                         options_slot.borrow().is_some(),
                         "Options button must open OptionsWindow"

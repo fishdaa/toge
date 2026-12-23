@@ -247,7 +247,7 @@ fn click(ui: &AppWindow, x: f32, y: f32) {
 
 fn select(ui: &AppWindow, index: i32) {
     #[allow(clippy::cast_precision_loss)]
-    click(ui, 100.0, 122.0 + index as f32 * 37.0);
+    click(ui, 100.0, 97.0 + index as f32 * 28.0);
     assert_eq!(ui.get_selected(), index);
 }
 

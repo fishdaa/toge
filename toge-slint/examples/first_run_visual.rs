@@ -469,7 +469,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 9 => {
                     assert!(ui.get_watcher_degraded());
                     // Click "Enable live updates" in the banner (right side, left of Dismiss).
-                    click(&ui, 735.0, 86.0);
+                    click(&ui, 735.0, 77.0);
                     assert!(
                         ui.get_watcher_granting(),
                         "clicking Enable live updates should enter granting state"
@@ -490,7 +490,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 15 => {
                     // Click "Dismiss" button on the right edge of the banner.
-                    click(&ui, 850.0, 86.0);
+                    click(&ui, 850.0, 77.0);
                     assert!(
                         ui.get_watcher_banner_dismissed(),
                         "clicking Dismiss should hide the banner"
@@ -501,7 +501,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ui.set_watcher_banner_dismissed(false);
                 }
                 18 => {
-                    click(&ui, 735.0, 86.0);
+                    click(&ui, 735.0, 77.0);
                     assert!(ui.get_watcher_granting());
                 }
                 21 => {

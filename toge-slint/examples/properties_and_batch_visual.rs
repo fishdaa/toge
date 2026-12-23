@@ -177,11 +177,20 @@ mod offscreen {
             let mut next = Instant::now();
             let mut index = 0;
             let mut pixels = Vec::new();
+            let mut scratch = vec![Rgb8Pixel::default(); (WIDTH * HEIGHT) as usize];
             while !self.quit.load(Ordering::Acquire) {
                 while let Ok(task) = self.receive.try_recv() {
                     task();
                 }
                 slint::platform::update_timers_and_animations();
+                // Like a real window, draw every change, not only the recorded
+                // frames: a ListView places its rows while it is drawn.
+                let window = WINDOWS.with_borrow(|windows| windows.get(ACTIVE.get()).cloned());
+                if let Some(window) = window.filter(|window| window.window().is_visible()) {
+                    window.draw_if_needed(|renderer| {
+                        renderer.render(&mut scratch, WIDTH as usize);
+                    });
+                }
                 if Instant::now() >= next {
                     let window = WINDOWS.with_borrow(|windows| windows[ACTIVE.get()].clone());
                     pixels.clear();
@@ -413,7 +422,7 @@ impl Scene {
                 app.set_selected(find(app, &format!("{old}0006.jpg")));
                 app.set_selection_anchor(find(app, &format!("{old}0001.jpg")));
                 // A row inside the highlighted range keeps it.
-                click(window, 160.0, 122.0, PointerEventButton::Right);
+                click(window, 160.0, 129.0, PointerEventButton::Right);
                 assert!(app.get_context_menu_open());
             }
             10 => {
@@ -478,7 +487,9 @@ impl Scene {
                     app.get_preview_match_line(),
                     i32::try_from(TODO_LINE).unwrap()
                 );
-                let top = f32::from(u16::try_from(TODO_LINE - 3).unwrap()) * 22.0;
+                // The match lands a third of the way down the pane.
+                let top = f32::from(u16::try_from(TODO_LINE - 1).unwrap()) * 22.0
+                    - app.get_preview_text_height() / 3.0;
                 let scrolled = -app.get_preview_text_scroll_y();
                 assert!((scrolled - top).abs() < 2.0, "{scrolled} instead of {top}");
             }

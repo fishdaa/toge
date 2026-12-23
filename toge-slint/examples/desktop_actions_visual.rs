@@ -311,7 +311,7 @@ impl Scene {
 
     /// Select a result and open its context menu with the mouse.
     fn right_click_first_row(&self) {
-        click_with(self.app.window(), 160.0, 122.0, PointerEventButton::Right);
+        click_with(self.app.window(), 160.0, 97.0, PointerEventButton::Right);
         assert!(self.app.get_context_menu_open());
     }
 
@@ -351,13 +351,13 @@ impl Scene {
                     app.get_notice()
                 );
                 assert!(self.log().contains("xdg-open "));
-                // The Export button at the right of the status bar.
-                click(app.window(), 866.0, 567.0);
+                // The Export button on the rail.
+                click(app.window(), 18.0, 490.0);
                 assert!(app.get_export_open());
             }
             5 => {
                 // CSV, the leftmost of the popover's three buttons.
-                click(app.window(), 630.0, 520.0);
+                click(app.window(), 103.0, 541.0);
                 assert!(!app.get_export_open());
             }
             6 => {
@@ -387,7 +387,7 @@ impl Scene {
             10 => {
                 assert!(offscreen::luma() < 70, "dark: {}", offscreen::luma());
                 press(app.window(), Key::Escape);
-                click(app.window(), 866.0, 567.0);
+                click(app.window(), 18.0, 490.0);
             }
             11 => {
                 press(app.window(), Key::Escape);

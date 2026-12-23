@@ -690,6 +690,104 @@ fn perform_action(
 mod tests {
     use super::*;
     #[test]
+    fn open_popovers_block_result_shortcuts_and_escape_closes_only_the_popover() {
+        use slint::platform::{Key, WindowEvent};
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        crate::preview::headless_window(900, 580);
+        let ui = crate::AppWindow::new().unwrap();
+        let row = slint::ModelRc::new(slint::VecModel::from(vec![
+            slint::StandardListViewItem::from(slint::SharedString::from("README")),
+            slint::StandardListViewItem::from(slint::SharedString::from("")),
+            slint::StandardListViewItem::from(slint::SharedString::from("1 KB")),
+            slint::StandardListViewItem::from(slint::SharedString::from("Today")),
+            slint::StandardListViewItem::from(slint::SharedString::from("text")),
+        ]));
+        ui.set_rows(slint::ModelRc::new(slint::VecModel::from(vec![row])));
+        ui.set_selected(0);
+
+        let previewed: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let previewed_cb = previewed.clone();
+        ui.on_preview_requested(move |path, _| previewed_cb.borrow_mut().push(path.to_string()));
+        ui.show().unwrap();
+        let _ = ui.window().take_snapshot().unwrap();
+        assert_eq!(
+            previewed.borrow().last().map(String::as_str),
+            Some("/README")
+        );
+
+        let fired: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let fired_cb = fired.clone();
+        ui.on_action(move |name| fired_cb.borrow_mut().push(name.to_string()));
+        let dismissed = Rc::new(std::cell::Cell::new(false));
+        let dismissed_cb = dismissed.clone();
+        ui.on_dismiss_window(move || dismissed_cb.set(true));
+        ui.on_shortcut_action(move |text, ctrl, alt, shift, meta| {
+            let k = text.as_str();
+            if k == char::from(Key::Delete).to_string() && !ctrl && !alt && !meta {
+                return if shift {
+                    "delete-permanently"
+                } else {
+                    "delete"
+                }
+                .into();
+            }
+            if k == char::from(Key::Return).to_string() && !ctrl && !meta {
+                return if alt { "properties" } else { "open" }.into();
+            }
+            "".into()
+        });
+
+        let press = |key: Key| {
+            let text: slint::SharedString = key.into();
+            ui.window()
+                .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+            ui.window()
+                .dispatch_event(WindowEvent::KeyReleased { text });
+        };
+
+        // Focus the results table first by clicking row 0, then open Help.
+        ui.window().dispatch_event(WindowEvent::PointerPressed {
+            position: slint::LogicalPosition { x: 160.0, y: 120.0 },
+            button: slint::platform::PointerEventButton::Left,
+        });
+        ui.window().dispatch_event(WindowEvent::PointerReleased {
+            position: slint::LogicalPosition { x: 160.0, y: 120.0 },
+            button: slint::platform::PointerEventButton::Left,
+        });
+        let _ = ui.window().take_snapshot().unwrap();
+
+        // Open Help popover: Delete and Return must not fire file actions.
+        ui.set_help_open(true);
+        press(Key::Delete);
+        press(Key::Return);
+        assert!(
+            fired.borrow().is_empty(),
+            "help popover allowed file action: {:?}",
+            fired.borrow()
+        );
+        // Escape closes only the popover, never dismissing the window.
+        press(Key::Escape);
+        assert!(!ui.get_help_open());
+        assert!(!dismissed.get());
+
+        // Same check for Bookmarks popover.
+        ui.invoke_open_bookmarks();
+        assert!(ui.get_bookmarks_open());
+        press(Key::Delete);
+        press(Key::Return);
+        assert!(
+            fired.borrow().is_empty(),
+            "bookmarks popover allowed file action: {:?}",
+            fired.borrow()
+        );
+        press(Key::Escape);
+        assert!(!ui.get_bookmarks_open());
+        assert!(!dismissed.get());
+    }
+
+    #[test]
     fn a_cancelled_export_sends_no_command_and_creates_no_file() {
         use crate::export::{Destination, Format};
         use crate::model::{Command, Results};

@@ -131,7 +131,7 @@ fn click(ui: &AppWindow, x: f32, y: f32) {
 }
 fn select(ui: &AppWindow, index: i32) {
     #[allow(clippy::cast_precision_loss)]
-    click(ui, 100.0, 122.0 + index as f32 * 37.0);
+    click(ui, 100.0, 97.0 + index as f32 * 28.0);
     assert_eq!(ui.get_selected(), index);
 }
 fn scroll(ui: &AppWindow, x: f32, y: f32) {
@@ -222,9 +222,9 @@ fn main() -> Result<(), slint::PlatformError> {
             3 => { assert_pdf_size(&ui); assert_eq!(ui.get_preview_pdf_pages(), 2); }
             4 => {
                 let size = ui.window().size().to_logical(ui.window().scale_factor());
-                let position = LogicalPosition::new(size.width - 304.0, 300.0);
+                let position = LogicalPosition::new(size.width - 302.0, 300.0);
                 ui.window().dispatch_event(WindowEvent::PointerPressed { position, button: PointerEventButton::Left });
-                let position = LogicalPosition::new(size.width - 604.0, 300.0);
+                let position = LogicalPosition::new(size.width - 602.0, 300.0);
                 ui.window().dispatch_event(WindowEvent::PointerMoved { position });
                 ui.window().dispatch_event(WindowEvent::PointerReleased { position, button: PointerEventButton::Left });
                 assert!(ui.get_preview_width() >= 550.0);
@@ -246,7 +246,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 assert_eq!(ui.get_selected(), 1, "preview arrows must not move result selection");
                 scroll(&ui, -160.0, -240.0);
                 let size = ui.window().size().to_logical(ui.window().scale_factor());
-                click(&ui, size.width - 42.0, 134.0);
+                click(&ui, size.width - 30.0, 112.0);
                 assert!(ui.get_preview_wrap(), "Wrap button must switch the code view");
             }
             13 => { click(&ui, 750.0, 300.0); key(&ui, slint::platform::Key::Home.into()); assert!(ui.get_preview_text_scroll_y().abs() < 0.1); select(&ui, 2); }

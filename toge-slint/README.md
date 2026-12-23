@@ -111,19 +111,31 @@ return focus to the search input. Pressing `Escape` dismisses any open overlay
 pressing `Escape` a second time when the search field is empty hides/dismisses
 the window.
 
-The top toolbar provides:
+The activity rail on the left edge holds, from the top:
 
-- **File type filter** (`Everything`, `Files`, `Folders`, `Audio`, `Documents`,
-  `Pictures`, `Video`, `Archives`, and `Code`; choosing a preset replaces existing
-  file-type filters while preserving other query terms and quoted literals, and
-  custom extension filters appear as `Custom`)
-- **Bookmarks** button to save the current search under a name, apply a saved
-  search, or delete one (stored in `toge/bookmarks.toml`; saving an existing name
-  updates it)
-- **Toggle Preview** button (Alt+P) to show or hide the right-hand preview pane
-  (persisted in `toge/slint-ui.toml`)
-- **Query Help** (`ⓘ`) popover with a built-in syntax reference
-- **Options** button (Ctrl+,) to open the tabbed settings window
+- **Search**: focuses the search field
+- **Bookmarks**: saves the current search under a name, applies a saved search, or
+  deletes one (stored in `toge/bookmarks.toml`; saving an existing name updates it)
+- **File type**: `Everything`, `Audio`, `Compressed`, `Document`, `Executable`, `File`,
+  `Folder`, `Picture`, `Video`, or `Code`. A choice replaces the type filters in the
+  query and leaves other terms and quoted literals alone. Up, Down and Enter work too
+
+and, from the bottom: **Options** (Ctrl+,), **Query syntax help** (which also opens
+About), **Export results**, and **Preview** (Alt+P, remembered in
+`toge/slint-ui.toml`).
+
+The search field has a switch for each search option: `Aa` match case (`case:`), `ab`
+whole words (`ww:`), `.*` regular expression (`regex:`), and `/` match the path
+(`path:`). They edit the query, and follow it when you type a modifier yourself.
+
+Filters in the query, such as `ext:`, `dm:`, `size:`, `path:"my dir"` or a chosen file
+type, are listed below the search field. The `×` of a filter removes it from the query.
+When nothing matches, **Clear search** empties the search.
+
+Drag the divider beside the preview pane to resize it, or double-click it for the
+default width. The width is remembered in `toge/slint-ui.toml`. The pane's header has
+buttons to open the file, reveal it in its folder, copy its path, and show Properties;
+they act on the file shown, also when more rows are highlighted.
 
 Matched text is tinted in the Name column, and in the Path column when `path:` is
 part of the search, including what a `regex:` search matched. Only rows on screen
@@ -145,8 +157,6 @@ If the watcher is degraded (for example if `inotify` exceeds
 `max_user_watches`), an in-app warning banner offers **Enable live updates**
 (via Polkit `pkexec`) or **Dismiss**.
 
-The Case, Whole words, Path, and Regex controls are currently hidden; use the
-equivalent query modifiers instead.
 The initial empty query lists indexed entries. Use Up/Down in the table, Enter
 or double-click to open, and Ctrl+L to return to the search field. Right-click a
 row for Open, Open with…, Open folder, Open in terminal, Copy path, Copy filename,
@@ -166,7 +176,7 @@ file, or a folder with all its contents. Enter confirms and Escape cancels. A
 symlink is removed itself, never its target. Rename never replaces an existing
 destination, and a successful rename keeps the renamed item selected. After a
 rename, trash, or permanent delete, the daemon re-reads the affected paths, so the list updates even
-without the filesystem watcher. Click **toge** at the top left to open About.
+without the filesystem watcher. Open About from the query syntax help or the tray menu.
 
 **Properties** (Alt+Enter, also from the search field) shows the current item's name,
 full path, type, size, permissions, owner and group, link target, and created,
@@ -187,7 +197,7 @@ folder of the selected file. **Exclude folder from index** adds that folder's pa
 to the excluded folders in `config.toml` and restarts `toged`; undo it in Options →
 Folders. It refuses folders that contain an indexed folder or your home folder.
 
-**Export…** in the status bar saves all results, in the order shown, as CSV, TSV or
+**Export results** on the rail saves all results, in the order shown, as CSV, TSV or
 JSON. The desktop's file chooser (the FileChooser portal) asks where to save.
 Cancelling or closing it, or leaving it open for five minutes, cancels the export and
 writes nothing. Only when the desktop has no reachable file chooser does the file go
@@ -330,7 +340,7 @@ query. Session requests have a 30-second read timeout; status checks have a
 two-second timeout and retry while the daemon is busy, within the readiness
 deadline.
 
-**Options** (from the toolbar, tray menu, or Ctrl+,) opens a separate tabbed
+**Options** (from the rail, tray menu, or Ctrl+,) opens a separate tabbed
 `OptionsWindow` with four tabs:
 
 - **General**: choose the UI **Theme** (`System`, `Light`, or `Dark`, saved to

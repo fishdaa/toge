@@ -1,27 +1,115 @@
-import { Button, StandardTableView } from "std-widgets.slint";
+import { Button, ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { ShortcutEntry, DiagnosticRow, MatchSpan, BookmarkEntry } from "types.slint";
+import { ShortcutEntry, DiagnosticRow, BookmarkEntry } from "types.slint";
 
-export component SearchResultsTable inherits StandardTableView {
-    // Columns keep their widths and scroll horizontally at narrow sizes.
-    min-width: 220px;
+// Icon for a kind of file as named by `file_kind` in Rust; "any" and "exec"
+// appear in the file type popover only.
+export component FileIcon inherits Image {
+    in property <string> kind;
+    width: 16px; height: 16px;
+    source: root.kind == "folder" ? @image-url("icons/folder.svg")
+        : root.kind == "code" ? @image-url("icons/file-code.svg")
+        : root.kind == "text" ? @image-url("icons/file-text.svg")
+        : root.kind == "image" ? @image-url("icons/file-image.svg")
+        : root.kind == "video" ? @image-url("icons/file-video.svg")
+        : root.kind == "audio" ? @image-url("icons/file-audio.svg")
+        : root.kind == "pdf" ? @image-url("icons/file-pdf.svg")
+        : root.kind == "archive" ? @image-url("icons/file-archive.svg")
+        : root.kind == "exec" ? @image-url("icons/file-exec.svg")
+        : root.kind == "any" ? @image-url("icons/filter.svg")
+        : @image-url("icons/file.svg");
+    colorize: root.kind == "folder" ? Theme.accent : Theme.text-secondary;
+    accessible-role: none;
 }
 
-// Tints the matched parts of one table cell. The cell's text is drawn by the
-// table; measuring the same text here finds where each match sits.
-export component CellHighlights inherits Rectangle {
-    in property <[MatchSpan]> spans;
-    clip: true;
-    for span in root.spans: Rectangle {
-        // Trailing spaces are not measured, so both texts end at the match.
-        x: through.preferred-width - matched.preferred-width;
-        y: (parent.height - self.height) / 2;
-        width: matched.preferred-width;
-        height: matched.preferred-height + 2px;
-        border-radius: 2px;
-        background: Theme.highlight-bg;
-        through := Text { text: span.through; visible: false; accessible-role: none; }
-        matched := Text { text: span.text; visible: false; accessible-role: none; }
+// One button of the activity rail; a bar at the left edge marks an active one.
+export component RailButton {
+    in property <string> accessible-name;
+    in property <image> icon;
+    // Off while a popover is open beside the rail, which the tip would cover.
+    in property <bool> tooltip: true;
+    in property <bool> active: false;
+    in property <bool> enabled: true;
+    callback clicked;
+    height: 32px;
+    accessible-role: button;
+    accessible-label: root.accessible-name;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if (root.enabled) { root.clicked(); } }
+    focus-scope := FocusScope {
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == " ") { root.clicked(); return accept; }
+            return reject;
+        }
+    }
+    Rectangle {
+        x: 4px; y: 1px;
+        width: parent.width - 8px; height: parent.height - 2px;
+        border-radius: Theme.radius-md;
+        border-width: focus-scope.has-focus ? 1.5px : 0px;
+        border-color: Theme.accent;
+        background: root.active ? (touch.has-hover ? Theme.selected : Theme.accent-soft)
+            : touch.pressed ? Theme.selected
+            : touch.has-hover ? Theme.hover : transparent;
+    }
+    if root.active: Rectangle {
+        x: 0px; y: 7px;
+        width: 2px; height: parent.height - 14px;
+        background: Theme.accent;
+    }
+    Image {
+        x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+        width: 18px; height: 18px;
+        source: root.icon;
+        colorize: root.active ? Theme.accent : touch.has-hover ? Theme.text : Theme.text-secondary;
+        opacity: root.enabled ? 1 : 0.4;
+        accessible-role: none;
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+    if root.tooltip: Rectangle {
+        Tooltip { text: @markdown("\{root.accessible-name}"); }
+    }
+}
+
+// A panel that opens beside the rail button at `anchor-y` and never leaves the
+// window. Content taller than the window scrolls.
+export component RailPopover inherits Rectangle {
+    in property <string> title;
+    in property <length> anchor-y;
+    in property <length> widest: 320px;
+    in property <length> window-width;
+    in property <length> window-height;
+    x: 44px;
+    y: max(8px, min(root.anchor-y, root.window-height - self.height - 8px));
+    width: min(root.widest, root.window-width - self.x - 12px);
+    height: min(content.preferred-height, root.window-height - 16px);
+    background: Theme.surface;
+    border-width: 1px;
+    border-color: Theme.border;
+    border-radius: Theme.radius-lg;
+    drop-shadow-blur: 14px;
+    drop-shadow-color: #40000000;
+    accessible-role: groupbox;
+    accessible-label: root.title;
+    // Swallow clicks inside the popover so the backdrop doesn't dismiss it.
+    TouchArea { }
+    ScrollView {
+        viewport-width: self.visible-width;
+        viewport-height: content.preferred-height;
+        content := VerticalLayout {
+            padding: 14px;
+            spacing: 8px;
+            Text {
+                text: root.title;
+                font-size: 15px; font-weight: 700; color: Theme.text;
+            }
+            @children
+        }
     }
 }
 
@@ -29,10 +117,14 @@ export component ToolbarButton {
     in property <string> accessible-name;
     in property <bool> active: false;
     in property <bool> enabled: true;
+    // Without an outline, for buttons that sit in a header.
+    in property <bool> flat: false;
     callback clicked;
     height: 34px;
     accessible-role: button;
     accessible-label: root.accessible-name;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if (root.enabled) { root.clicked(); } }
 
     focus-scope := FocusScope {
         width: 100%; height: 100%;
@@ -49,7 +141,7 @@ export component ToolbarButton {
     Rectangle {
         width: 100%; height: 100%;
         border-radius: Theme.radius-sm;
-        border-width: focus-scope.has-focus ? 1.5px : 1px;
+        border-width: focus-scope.has-focus ? 1.5px : root.flat ? 0px : 1px;
         border-color: focus-scope.has-focus || root.active ? Theme.accent : Theme.border;
         background: !root.enabled ? transparent
             : root.active ? (touch.has-hover ? Theme.selected : Theme.accent-soft)
@@ -62,6 +154,22 @@ export component ToolbarButton {
         enabled: root.enabled;
         mouse-cursor: root.enabled ? pointer : default;
         clicked => { root.clicked(); }
+        Tooltip { text: @markdown("\{root.accessible-name}"); }
+    }
+}
+
+// A small button with a word on it, for bars and headers.
+export component TextButton inherits ToolbarButton {
+    in property <string> text;
+    height: 22px;
+    width: label.preferred-width + 16px;
+    label := Text {
+        x: 8px; height: 100%;
+        text: root.text;
+        font-size: 12px;
+        vertical-alignment: center;
+        color: root.active ? Theme.accent : Theme.text;
+        accessible-role: none;
     }
 }
 

@@ -55,6 +55,7 @@ pub enum Command {
 
 struct Row {
     path: Box<str>,
+    is_dir: bool,
     size: u64,
     modified_unix: i64,
 }
@@ -68,6 +69,7 @@ impl From<SessionRow> for Row {
     fn from(row: SessionRow) -> Self {
         Self {
             path: row.path.into_boxed_str(),
+            is_dir: row.is_dir,
             size: row.size,
             modified_unix: row.modified_unix,
         }
@@ -110,11 +112,13 @@ impl Page {
         } else {
             "—".into()
         };
+        // The table's four columns, then the kind of file for the row's icon.
         let cells = [
             name.to_string(),
             parent.to_string(),
             size,
             crate::format::format_time(row.modified_unix),
+            crate::format::file_kind(name, row.is_dir).into(),
         ];
         ModelRc::new(VecModel::from(
             cells
@@ -284,7 +288,7 @@ impl Results {
         self.placeholder
             .borrow_mut()
             .get_or_insert_with(|| {
-                ModelRc::new(VecModel::from(vec![StandardListViewItem::default(); 4]))
+                ModelRc::new(VecModel::from(vec![StandardListViewItem::default(); 5]))
             })
             .clone()
     }

@@ -402,11 +402,11 @@ fn tint(x: std::ops::Range<usize>, y: std::ops::Range<usize>) -> usize {
     })
 }
 
-const NAME: std::ops::Range<usize> = 12..208;
-const PATH: std::ops::Range<usize> = 232..540;
-const ROWS: std::ops::Range<usize> = 108..540;
-/// Centre of the Bookmarks button, left of the three rightmost buttons.
-const BOOKMARKS: (f32, f32) = (740.0, 32.0);
+const NAME: std::ops::Range<usize> = 72..246;
+const PATH: std::ops::Range<usize> = 270..578;
+const ROWS: std::ops::Range<usize> = 84..540;
+/// Centre of the Bookmarks button on the rail.
+const BOOKMARKS: (f32, f32) = (18.0, 60.0);
 
 type Step = (u64, Box<dyn Fn(&AppWindow)>);
 
@@ -481,7 +481,7 @@ fn flow(theme: preferences::Theme) -> Vec<Step> {
         step(900, |ui| {
             assert_eq!(suggestions(ui)[0], "size:>10mb");
             // Second row of the list, below the search field.
-            click(ui, 160.0, 98.0);
+            click(ui, 160.0, 93.0);
             query(ui, "size:>100mb");
             assert!(suggestions(ui).is_empty());
             key(ui, Key::Return);
@@ -559,7 +559,7 @@ fn flow(theme: preferences::Theme) -> Vec<Step> {
         }),
         step(800, |ui| {
             // With no query there is nothing to save, so the list comes first.
-            click(ui, 640.0, 146.0);
+            click(ui, 160.0, 118.0);
             assert!(!ui.get_bookmarks_open());
             query(ui, "ext:pdf report");
         }),
@@ -569,7 +569,7 @@ fn flow(theme: preferences::Theme) -> Vec<Step> {
             ui.invoke_open_bookmarks();
         }),
         step(500, |ui| {
-            click(ui, 855.0, 146.0);
+            click(ui, 374.0, 118.0);
             assert!(ui.get_bookmarks_open() && bookmark_names(ui).is_empty());
             assert!(bookmarks::load(&bookmarks::path()).unwrap().is_empty());
         }),
@@ -599,7 +599,7 @@ fn flow(theme: preferences::Theme) -> Vec<Step> {
         }),
         step(900, |ui| {
             assert!(tint(NAME, ROWS) > 4000, "the last rows are not highlighted");
-            // The toolbar and popovers still fit at the minimum width.
+            // The rail, pills and popovers still fit at the minimum width.
             ui.window().set_size(LogicalSize::new(560.0, 580.0));
             ui.invoke_select_row(-1);
             ui.invoke_clear_search();

@@ -2654,14 +2654,17 @@ with zipfile.ZipFile(sys.argv[1], 'w') as archive: archive.writestr('word/docume
         }
         assert_eq!(ui.get_preview_match_line(), matching);
         // A third of the way down the pane, unless the text ends before that.
+        let (top, height) = (ui.get_preview_text_top(), ui.get_preview_text_height());
         let wanted = if lines.len() - usize::try_from(matching).unwrap() < 50 {
-            147..541
+            top..top + height
         } else {
-            270..290
+            let third = top + height / 3.0;
+            third - 3.0..third + 3.0
         };
         assert!(
-            tinted(&ui).is_some_and(|y| wanted.contains(&y)),
-            "line {matching} is misplaced after scrolling to {}",
+            tinted(&ui).is_some_and(|y| wanted.contains(&f32::from(u16::try_from(y).unwrap()))),
+            "line {matching} is misplaced at {:?}, not in {wanted:?}, after scrolling to {}",
+            tinted(&ui),
             ui.get_preview_text_scroll_y()
         );
         ui.set_query_text("notes".into());
@@ -2747,5 +2750,10 @@ with zipfile.ZipFile(sys.argv[1], 'w') as archive: archive.writestr('word/docume
         headless_window(560, 580);
         let _ = ui.window().take_snapshot().unwrap();
         assert!(ui.get_preview_width() <= 340.0);
+        assert!(ui.get_preview_width() >= 220.0);
+        // The chosen width is only set aside while the window is narrow.
+        headless_window(900, 580);
+        let _ = ui.window().take_snapshot().unwrap();
+        assert!(ui.get_preview_width() > 400.0);
     }
 }
