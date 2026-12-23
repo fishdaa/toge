@@ -6,6 +6,14 @@ The format is based on Keep a Changelog and the project follows Semantic Version
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-23
+
+### Fixed
+
+- perf(matcher): speed up path: queries with zero permanent RAM (#72)
+- feat(ui): add --version/-V and --help/-h flags to toge-slint (#71)
+
+
 ## [0.3.0] - 2026-12-23
 
 ### Added
@@ -257,7 +265,8 @@ This version was released without a Git tag.
 - Initial public workspace structure for `needle-core`, `needled`, and `ndl`
 - Initial open source project scaffolding
 
-[Unreleased]: https://github.com/fishdaa/toge/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/fishdaa/toge/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/fishdaa/toge/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/fishdaa/toge/compare/v0.2.5...v0.3.0
 [0.2.5]: https://github.com/fishdaa/toge/compare/v0.2.4...v0.2.5
 [0.2.4]: https://github.com/fishdaa/toge/compare/v0.2.3...v0.2.4
