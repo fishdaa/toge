@@ -301,14 +301,26 @@ fn apply_config_to_options(ui: &OptionsWindow, config: &toge_core::config::Confi
 }
 
 /// Keep an open Options window in sync with periodic daemon status polls.
-pub fn sync_options_watcher_status(status: &toge_core::ipc::StatusResponse) {
+pub fn sync_options_watcher_status(status: Option<&toge_core::ipc::StatusResponse>) {
     APP.with_borrow(|app| {
         if let Some(options) = &app.options
             && !options.get_live_updates_granting()
         {
-            apply_live_updates_to_options(options, status);
+            match status {
+                Some(status) => apply_live_updates_to_options(options, status),
+                None => clear_live_updates_on_options(options),
+            }
         }
     });
+}
+
+fn clear_live_updates_on_options(ui: &OptionsWindow) {
+    ui.set_live_updates_status("Background index service is not running yet.".into());
+    ui.set_live_updates_headroom_note("".into());
+    ui.set_live_updates_active(false);
+    ui.set_live_updates_degraded(false);
+    ui.set_live_updates_can_upgrade(false);
+    ui.set_live_updates_action_label("".into());
 }
 
 fn apply_live_updates_to_options(ui: &OptionsWindow, status: &toge_core::ipc::StatusResponse) {
@@ -395,11 +407,7 @@ fn refresh_options_daemon_status(weak: slint::Weak<OptionsWindow>) {
             if let Ok(status) = result {
                 apply_live_updates_to_options(&ui, &status);
             } else {
-                ui.set_live_updates_status("Background index service is not running yet.".into());
-                ui.set_live_updates_headroom_note("".into());
-                ui.set_live_updates_active(false);
-                ui.set_live_updates_degraded(false);
-                ui.set_live_updates_can_upgrade(false);
+                clear_live_updates_on_options(&ui);
             }
         });
     });
