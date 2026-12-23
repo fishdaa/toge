@@ -1257,7 +1257,8 @@ export component AppWindow inherits Window {
                                                 horizontal-alignment: right;
                                                 vertical-alignment: top;
                                                 font-family: root.preview-font-family; font-size: 13px;
-                                                color: Theme.text-muted;
+                                                color: line.number > 0 && line.number == root.preview-match-line
+                                                    ? Theme.text : Theme.text-muted;
                                             }
                                             plain := Text {
                                                 x: 56px; width: parent.width - 64px;
@@ -1386,7 +1387,7 @@ export component AppWindow inherits Window {
                             color: Theme.text-secondary;
                         }
                     }
-                    ToolbarButton {
+                    export-btn := ToolbarButton {
                         width: export-label.preferred-width;
                         height: 20px;
                         active: root.export-open;
@@ -1401,7 +1402,7 @@ export component AppWindow inherits Window {
                         }
                         export-label := HorizontalLayout {
                             padding-left: 8px; padding-right: 8px; spacing: 5px;
-                            property <color> tint: root.rows.length > 0 && !root.busy ? Theme.text-secondary : Theme.text-muted;
+                            property <color> tint: export-btn.enabled ? Theme.text-secondary : Theme.text-muted;
                             Image {
                                 y: (parent.height - self.height) / 2;
                                 width: 12px; height: 12px;
@@ -1446,6 +1447,13 @@ export component AppWindow inherits Window {
                     border-radius: Theme.radius-sm;
                     background: index == root.completion-index ? Theme.selected
                         : completion-touch.has-hover ? Theme.hover : transparent;
+                    border-width: index == root.completion-index ? 1px : 0px;
+                    border-color: Theme.selected-border;
+                }
+                if index == root.completion-index: Rectangle {
+                    x: 0px; y: 4px; width: 3px; height: parent.height - 8px;
+                    border-radius: 1.5px;
+                    background: Theme.accent;
                 }
                 HorizontalLayout {
                     padding-left: 8px; padding-right: 8px; spacing: 12px;
@@ -1471,7 +1479,7 @@ export component AppWindow inherits Window {
                 text: root.completions.length == 1 ? "Tab to insert · Esc to dismiss"
                     : root.completion-index < 0 ? "Tab to choose · Esc to dismiss" : "Enter to insert · Esc to dismiss";
                 overflow: elide;
-                font-size: 11px; color: Theme.text-muted;
+                font-size: 11px; color: Theme.text-secondary;
                 vertical-alignment: center;
             }
         }
@@ -1684,7 +1692,7 @@ export component AppWindow inherits Window {
                         Text {
                             text: root.delete-path;
                             wrap: word-wrap; font-size: 12px;
-                            color: Theme.text-muted;
+                            color: Theme.text-secondary;
                         }
                         HorizontalLayout {
                             alignment: end; spacing: 8px; padding-top: 4px;
