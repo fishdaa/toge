@@ -24,35 +24,12 @@ pub struct Config {
     pub fast_sort_path: bool,
     pub whole_filename_wildcards: bool,
     pub operator_precedence: OperatorOrder,
-    pub keyboard: KeyboardConfig,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OperatorOrder {
     OrAnd,
     AndOr,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct KeyboardConfig {
-    pub new_window_hotkey: String,
-    pub show_window_hotkey: String,
-    pub toggle_window_hotkey: String,
-    pub command_shortcuts: Vec<KeyboardShortcutConfig>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct KeyboardShortcutConfig {
-    pub command_id: String,
-    pub scope: KeyboardScope,
-    pub accelerator: String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum KeyboardScope {
-    Global,
-    SearchEdit,
-    ResultList,
 }
 
 impl Config {
@@ -72,7 +49,6 @@ impl Config {
             fast_sort_path: false,
             whole_filename_wildcards: true,
             operator_precedence: OperatorOrder::OrAnd,
-            keyboard: KeyboardConfig::default(),
         }
     }
 
@@ -87,9 +63,6 @@ impl Config {
     fn parse(text: &str) -> Result<Self, String> {
         let mut cfg = Self::default_config();
         let mut section = String::new();
-        let mut keyboard_shortcuts_global = Vec::new();
-        let mut keyboard_shortcuts_search_edit = Vec::new();
-        let mut keyboard_shortcuts_result_list = Vec::new();
 
         for (line_no, raw) in text.lines().enumerate() {
             let line = strip_toml_comment(raw).trim();
@@ -98,6 +71,10 @@ impl Config {
             }
             if line.starts_with('[') && line.ends_with(']') {
                 section = line[1..line.len() - 1].to_string();
+                continue;
+            }
+
+            if is_legacy_keyboard_section(&section) {
                 continue;
             }
 
@@ -146,33 +123,9 @@ impl Config {
                     "include_only" => cfg.include_only = parse_string_array(value)?,
                     _ => {}
                 },
-                "keyboard" => match key {
-                    "new_window_hotkey" => {
-                        cfg.keyboard.new_window_hotkey = parse_string(value)?;
-                    }
-                    "show_window_hotkey" => {
-                        cfg.keyboard.show_window_hotkey = parse_string(value)?;
-                    }
-                    "toggle_window_hotkey" => {
-                        cfg.keyboard.toggle_window_hotkey = parse_string(value)?;
-                    }
-                    _ => {}
-                },
-                "keyboard.shortcuts" => match key {
-                    "global" => keyboard_shortcuts_global = parse_string_array(value)?,
-                    "search_edit" => keyboard_shortcuts_search_edit = parse_string_array(value)?,
-                    "result_list" => keyboard_shortcuts_result_list = parse_string_array(value)?,
-                    _ => {}
-                },
                 _ => {}
             }
         }
-
-        cfg.keyboard.command_shortcuts = parse_keyboard_shortcuts(
-            keyboard_shortcuts_global,
-            keyboard_shortcuts_search_edit,
-            keyboard_shortcuts_result_list,
-        )?;
 
         Ok(cfg)
     }
@@ -186,14 +139,8 @@ impl Config {
     }
 
     pub fn to_toml(&self) -> String {
-        let global = format_shortcuts(&self.keyboard.command_shortcuts, KeyboardScope::Global);
-        let search_edit =
-            format_shortcuts(&self.keyboard.command_shortcuts, KeyboardScope::SearchEdit);
-        let result_list =
-            format_shortcuts(&self.keyboard.command_shortcuts, KeyboardScope::ResultList);
-
         format!(
-            "[index]\nsize = {size}\ndate_modified = {date_modified}\ndate_created = {date_created}\ndate_accessed = {date_accessed}\npermissions = {permissions}\nfast_extension = {fast_extension}\nwhole_filename_wildcards = {whole_filename_wildcards}\noperator_precedence = {operator_precedence}\n\n[roots]\nauto_detect = {auto_detect}\ninclude = {roots}\n\n[exclude]\nhidden_files = {exclude_hidden}\npatterns = {exclude_patterns}\nfolders = {exclude_folders}\ninclude_only = {include_only}\n\n[keyboard]\nnew_window_hotkey = {new_window_hotkey}\nshow_window_hotkey = {show_window_hotkey}\ntoggle_window_hotkey = {toggle_window_hotkey}\n\n[keyboard.shortcuts]\nglobal = {global}\nsearch_edit = {search_edit}\nresult_list = {result_list}\n",
+            "[index]\nsize = {size}\ndate_modified = {date_modified}\ndate_created = {date_created}\ndate_accessed = {date_accessed}\npermissions = {permissions}\nfast_extension = {fast_extension}\nwhole_filename_wildcards = {whole_filename_wildcards}\noperator_precedence = {operator_precedence}\n\n[roots]\nauto_detect = {auto_detect}\ninclude = {roots}\n\n[exclude]\nhidden_files = {exclude_hidden}\npatterns = {exclude_patterns}\nfolders = {exclude_folders}\ninclude_only = {include_only}\n",
             size = self.index_size,
             date_modified = self.index_date_modified,
             date_created = self.index_date_created,
@@ -217,12 +164,6 @@ impl Config {
             exclude_patterns = format_string_array(&self.exclude_patterns),
             exclude_folders = format_string_array(&self.exclude_folders),
             include_only = format_string_array(&self.include_only),
-            new_window_hotkey = format_string(&self.keyboard.new_window_hotkey),
-            show_window_hotkey = format_string(&self.keyboard.show_window_hotkey),
-            toggle_window_hotkey = format_string(&self.keyboard.toggle_window_hotkey),
-            global = format_string_array(&global),
-            search_edit = format_string_array(&search_edit),
-            result_list = format_string_array(&result_list),
         )
     }
 }
@@ -237,15 +178,11 @@ fn default_home_dir() -> Option<PathBuf> {
         .or_else(|| env::var_os("USERPROFILE").map(PathBuf::from))
 }
 
-impl Default for KeyboardConfig {
-    fn default() -> Self {
-        Self {
-            new_window_hotkey: "Ctrl+N".to_string(),
-            show_window_hotkey: String::new(),
-            toggle_window_hotkey: String::new(),
-            command_shortcuts: Vec::new(),
-        }
-    }
+/// Older versions wrote `[keyboard]` and `[keyboard.shortcuts]` sections that nothing reads any
+/// more. Their contents are skipped unparsed so existing config files keep loading.
+fn is_legacy_keyboard_section(section: &str) -> bool {
+    let section = section.trim();
+    section == "keyboard" || section.starts_with("keyboard.")
 }
 
 fn parse_bool(s: &str) -> Result<bool, String> {
@@ -353,41 +290,6 @@ fn parse_string_array(s: &str) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-fn parse_string(s: &str) -> Result<String, String> {
-    let s = s.trim();
-    if s.len() < 2 || !s.starts_with('"') || !s.ends_with('"') {
-        return Err(format!("expected string, got: {s}"));
-    }
-    unescape_toml_string(&s[1..s.len() - 1])
-}
-
-fn parse_keyboard_shortcuts(
-    global: Vec<String>,
-    search_edit: Vec<String>,
-    result_list: Vec<String>,
-) -> Result<Vec<KeyboardShortcutConfig>, String> {
-    let mut out = Vec::new();
-
-    for (scope, entries) in [
-        (KeyboardScope::Global, global),
-        (KeyboardScope::SearchEdit, search_edit),
-        (KeyboardScope::ResultList, result_list),
-    ] {
-        for entry in entries {
-            let (command_id, accelerator) = entry
-                .split_once('|')
-                .ok_or_else(|| format!("invalid keyboard shortcut entry: {entry}"))?;
-            out.push(KeyboardShortcutConfig {
-                command_id: command_id.trim().to_string(),
-                scope,
-                accelerator: accelerator.trim().to_string(),
-            });
-        }
-    }
-
-    Ok(out)
-}
-
 fn format_string(value: &str) -> String {
     let escaped = value
         .replace('\\', "\\\\")
@@ -405,14 +307,6 @@ fn format_string_array(values: &[String]) -> String {
         .collect::<Vec<_>>()
         .join(", ");
     format!("[{items}]")
-}
-
-fn format_shortcuts(shortcuts: &[KeyboardShortcutConfig], scope: KeyboardScope) -> Vec<String> {
-    shortcuts
-        .iter()
-        .filter(|shortcut| shortcut.scope == scope)
-        .map(|shortcut| format!("{}|{}", shortcut.command_id, shortcut.accelerator))
-        .collect()
 }
 
 #[cfg(test)]

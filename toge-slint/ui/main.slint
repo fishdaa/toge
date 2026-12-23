@@ -36,7 +36,19 @@ export struct ShortcutEntry {
     id: string,
     label: string,
     binding: string,
-    global: bool,
+    // What the desktop granted for a systemwide shortcut; empty when nothing was.
+    desktop: string,
+}
+
+// Shortcut text shown beside the results context menu items.
+export struct ContextMenuHints {
+    open: string,
+    copy-path: string,
+    cut: string,
+    copy: string,
+    rename: string,
+    delete: string,
+    delete-permanently: string,
 }
 
 component ToolbarButton {
@@ -152,6 +164,93 @@ component OptionsTab {
     }
 }
 
+component ShortcutRow {
+    in property <ShortcutEntry> shortcut;
+    in property <bool> recording;
+    callback record();
+    callback clear();
+    HorizontalLayout {
+        spacing: 8px;
+        Text {
+            text: root.shortcut.label;
+            width: 165px;
+            wrap: word-wrap;
+            vertical-alignment: center;
+            color: Palette.foreground;
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            Text {
+                text: root.shortcut.binding == "" ? "Unassigned" : root.shortcut.binding;
+                color: Palette.foreground;
+                opacity: root.shortcut.binding == "" ? 0.55 : 1.0;
+                overflow: elide;
+            }
+            if root.shortcut.desktop != "": Text {
+                text: root.shortcut.desktop;
+                font-size: 12px;
+                font-weight: 600;
+                color: Theme.is-dark ? #7fd1a0 : #1d6b3c;
+                wrap: word-wrap;
+            }
+        }
+        Button {
+            text: root.recording ? "Press keys…" : "Record";
+            width: 100px;
+            clicked => { root.record(); }
+        }
+        Button {
+            text: "Clear";
+            width: 55px;
+            clicked => { root.clear(); }
+        }
+    }
+}
+
+component CommandRow {
+    in property <string> label;
+    in property <string> command;
+    private property <bool> copied: false;
+    HorizontalLayout {
+        spacing: 8px;
+        Text {
+            text: root.label;
+            width: 110px;
+            vertical-alignment: center;
+            color: Palette.foreground;
+        }
+        command-text := TextInput {
+            text: root.command;
+            horizontal-stretch: 1;
+            read-only: true;
+            single-line: true;
+            font-family: "DejaVu Sans Mono";
+            vertical-alignment: center;
+            color: Palette.foreground;
+            selection-background-color: Palette.selection-background;
+            selection-foreground-color: Palette.selection-foreground;
+        }
+        Button {
+            text: root.copied ? "Copied" : "Copy command";
+            width: 126px;
+            accessible-label: "Copy command: " + root.command;
+            clicked => {
+                command-text.select-all();
+                command-text.copy();
+                command-text.clear-selection();
+                root.copied = true;
+                copied-reset.start();
+            }
+        }
+    }
+    copied-reset := Timer {
+        interval: 2s;
+        running: false;
+        triggered => { self.stop(); root.copied = false; }
+    }
+}
+
 component SyntaxHelpRow {
     in property <string> syntax;
     in property <string> description;
@@ -217,6 +316,7 @@ component ContextMenuItem {
             vertical-alignment: center;
             horizontal-alignment: right;
             font-size: 11px;
+            overflow: elide;
         }
     }
     touch-area := TouchArea {
@@ -304,6 +404,9 @@ export component OptionsWindow inherits Window {
     in-out property <string> folders-message: "";
     // Shortcuts
     in property <[ShortcutEntry]> shortcuts;
+    in property <[ShortcutEntry]> global-shortcuts;
+    in property <bool> portal-available: false;
+    in property <bool> can-configure-global: false;
     in-out property <string> error-message: "";
     in property <string> global-status: "";
     private property <string> recording-id: "";
@@ -318,10 +421,17 @@ export component OptionsWindow inherits Window {
     callback add-excluded-folder(string);
     callback remove-excluded-folder(string);
     callback save-shortcut(string, string);
+    callback reset-shortcuts();
+    callback configure-global-shortcuts();
     callback record-shortcut(string, string, bool, bool, bool, bool) -> bool;
 
     forward-focus: recorder;
     public function focus-recorder() { recorder.focus(); }
+    function record(id: string) {
+        root.recording-id = id;
+        root.error-message = "";
+        recorder.focus();
+    }
     recorder := FocusScope {
         width: 100%; height: 100%;
         capture-key-pressed(event) => {
@@ -612,11 +722,20 @@ export component OptionsWindow inherits Window {
             if root.active-tab == 2: VerticalLayout {
                 vertical-stretch: 1;
                 spacing: 12px;
-                Text { text: "Keyboard shortcuts"; font-size: 16px; font-weight: 700; color: Palette.foreground; }
-                Text {
-                    text: root.recording-id == "" ? "Click Record, then press a key combination. Escape cancels; Clear disables it."
-                        : "Press the new key combination now. Escape cancels.";
-                    wrap: word-wrap; color: Palette.foreground;
+                HorizontalLayout {
+                    spacing: 12px;
+                    Text {
+                        text: root.recording-id == "" ? "Click Record, then press a key combination. Escape cancels; Clear disables it."
+                            : "Press the new key combination now. Escape cancels.";
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        vertical-alignment: center;
+                        wrap: word-wrap; color: Palette.foreground;
+                    }
+                    Button {
+                        text: "Reset defaults";
+                        clicked => { root.recording-id = ""; root.reset-shortcuts(); }
+                    }
                 }
                 ScrollView {
                     vertical-stretch: 1;
@@ -624,35 +743,76 @@ export component OptionsWindow inherits Window {
                     VerticalLayout {
                         spacing: 8px;
                         padding-right: 12px;
-                        for shortcut in root.shortcuts: HorizontalLayout {
-                            spacing: 8px;
+                        Text { text: "In-app shortcuts"; font-size: 16px; font-weight: 700; color: Palette.foreground; }
+                        for shortcut in root.shortcuts: ShortcutRow {
+                            shortcut: shortcut;
+                            recording: root.recording-id == shortcut.id;
+                            record => { root.record(shortcut.id); }
+                            clear => { root.recording-id = ""; root.save-shortcut(shortcut.id, ""); }
+                        }
+                        Rectangle { height: 1px; background: Palette.foreground; opacity: 0.10; }
+                        HorizontalLayout {
+                            spacing: 12px;
                             Text {
-                                text: shortcut.label;
-                                width: 165px;
-                                wrap: word-wrap;
-                                vertical-alignment: center;
-                                color: Palette.foreground;
-                            }
-                            Text {
-                                text: shortcut.binding == "" ? "Unassigned" : shortcut.binding;
+                                text: "Systemwide shortcuts";
                                 horizontal-stretch: 1;
+                                font-size: 16px; font-weight: 700;
                                 vertical-alignment: center;
                                 color: Palette.foreground;
                             }
-                            Button {
-                                text: root.recording-id == shortcut.id ? "Press keys…" : "Record";
-                                width: 100px;
-                                clicked => { root.recording-id = shortcut.id; root.error-message = ""; recorder.focus(); }
+                            if root.can-configure-global: Button {
+                                text: "Configure in Desktop…";
+                                clicked => { root.recording-id = ""; root.configure-global-shortcuts(); }
                             }
-                            Button {
-                                text: "Clear";
-                                width: 55px;
-                                clicked => { root.recording-id = ""; root.save-shortcut(shortcut.id, ""); }
+                        }
+                        Text {
+                            text: "These work while Toge is in the background. Your desktop may assign a different key than the one requested.";
+                            font-size: 12px;
+                            color: Palette.foreground;
+                            opacity: 0.65;
+                            wrap: word-wrap;
+                        }
+                        for shortcut in root.global-shortcuts: ShortcutRow {
+                            shortcut: shortcut;
+                            recording: root.recording-id == shortcut.id;
+                            record => { root.record(shortcut.id); }
+                            clear => { root.recording-id = ""; root.save-shortcut(shortcut.id, ""); }
+                        }
+                        if root.global-status != "": Text {
+                            text: root.global-status;
+                            font-size: 12px;
+                            color: Palette.foreground;
+                            opacity: 0.80;
+                            wrap: word-wrap;
+                        }
+                        if !root.portal-available: Rectangle {
+                            height: fallback.preferred-height;
+                            background: Palette.alternate-background;
+                            border-width: 1px;
+                            border-color: Palette.border;
+                            border-radius: 6px;
+                            fallback := VerticalLayout {
+                                width: parent.width;
+                                padding: 12px;
+                                spacing: 8px;
+                                Text {
+                                    text: "Bind keys in your compositor instead";
+                                    font-weight: 700;
+                                    color: Palette.foreground;
+                                }
+                                Text {
+                                    text: "This desktop does not offer systemwide shortcuts to apps. Bind a key to one of these commands in its settings.";
+                                    font-size: 12px;
+                                    color: Palette.foreground;
+                                    opacity: 0.80;
+                                    wrap: word-wrap;
+                                }
+                                CommandRow { label: "Toggle window"; command: "toge-slint --toggle"; }
+                                CommandRow { label: "New window"; command: "toge-slint --new-window"; }
                             }
                         }
                     }
                 }
-                Text { text: root.global-status; color: Palette.foreground; wrap: word-wrap; }
             }
 
             if root.error-message != "": Text {
@@ -757,6 +917,7 @@ export component AppWindow inherits Window {
     private property <bool> has-range: root.selection-anchor >= 0 && root.selected >= 0 && root.range-end > root.range-start;
     in-out property <int> hovered-row: -1;
     in-out property <bool> context-menu-open: false;
+    in property <ContextMenuHints> context-menu-hints;
     in-out property <length> context-menu-x: 0px;
     in-out property <length> context-menu-y: 0px;
     in-out property <int> sort-column: -1;
@@ -801,6 +962,22 @@ export component AppWindow inherits Window {
             table.focus();
         }
         root.preview-visible-changed(root.preview-visible);
+    }
+    // Run an action that works anywhere in the window; false when it is not one.
+    function window-action(action: string) -> bool {
+        if (action == "focus-search") {
+            root.cancel-rename(false); root.help-open = false; search.focus(); search.select-all(); return true;
+        }
+        if (action == "new-window") { root.new-window(); return true; }
+        if (root.rename-row >= 0) { return false; }
+        if (action == "open-options") {
+            root.context-menu-open = false;
+            root.help-open = false;
+            root.open-options();
+            return true;
+        }
+        if (action == "toggle-preview") { root.toggle-preview(); return true; }
+        return false;
     }
     public function select-row(index: int) {
         root.selection-anchor = -1;
@@ -935,17 +1112,20 @@ export component AppWindow inherits Window {
         width: 100%; height: 100%;
         // Up/Down step through results from anywhere in the
         // window, including the search field, without moving keyboard focus.
+        // Window actions are captured too: a text field would type the P of Alt+P.
         capture-key-pressed(event) => {
-            if (root.rename-row >= 0 || root.context-menu-open || root.help-open || root.delete-path != "" || root.rows.length == 0 || root.preview-text-has-focus) { return reject; }
+            if (root.rename-row >= 0 || root.delete-path != "") { return reject; }
             let action = root.shortcut-action(event.text, event.modifiers.control, event.modifiers.alt, event.modifiers.shift, event.modifiers.meta);
-            if (action == "down") {
+            let can-step = !root.context-menu-open && !root.help-open && root.rows.length > 0 && !root.preview-text-has-focus;
+            if (can-step && action == "down") {
                 root.move-to(min(root.rows.length - 1, root.selected + 1), event.modifiers.shift);
                 return accept;
             }
-            if (action == "up") {
+            if (can-step && action == "up") {
                 if (root.selected > 0) { root.move-to(root.selected - 1, event.modifiers.shift); }
                 return accept;
             }
+            if (root.window-action(action)) { return accept; }
             return reject;
         }
         key-pressed(event) => {
@@ -972,10 +1152,8 @@ export component AppWindow inherits Window {
                 return accept;
             }
             let action = root.shortcut-action(event.text, event.modifiers.control, event.modifiers.alt, event.modifiers.shift, event.modifiers.meta);
-            if (action == "focus-search") {
-                root.cancel-rename(false); root.help-open = false; search.focus(); search.select-all(); return accept;
-            }
-            if (action == "new-window") { root.new-window(); return accept; }
+            // Reached during an inline rename, which the capture handler leaves alone.
+            if (root.window-action(action)) { return accept; }
             return reject;
         }
         VerticalLayout {
@@ -1366,7 +1544,8 @@ export component AppWindow inherits Window {
                 if root.context-menu-open: Rectangle {
                     x: max(8px, min(root.context-menu-x, parent.width - self.width - 8px));
                     y: max(8px, min(root.context-menu-y, parent.height - self.height - 8px));
-                    width: 248px; height: min(context-menu-list.preferred-height + 2px, parent.height - 16px);
+                    width: min(max(248px, context-menu-list.preferred-width + 2px), parent.width - 16px);
+                    height: min(context-menu-list.preferred-height + 2px, parent.height - 16px);
                     background: Palette.background;
                     border-width: 1px;
                     border-color: Palette.foreground;
@@ -1382,12 +1561,12 @@ export component AppWindow inherits Window {
                         spacing: 1px;
                         ContextMenuItem {
                             label: "Open";
-                            shortcut: "Enter";
+                            shortcut: root.context-menu-hints.open;
                             activated => { root.context-menu-open = false; root.action("open"); }
                         }
                         ContextMenuItem {
                             label: "Copy path";
-                            shortcut: "Ctrl+Shift+C";
+                            shortcut: root.context-menu-hints.copy-path;
                             activated => { root.context-menu-open = false; root.action("copy-path"); }
                         }
                         ContextMenuItem {
@@ -1399,11 +1578,11 @@ export component AppWindow inherits Window {
                             background: Palette.foreground;
                             opacity: 0.12;
                         }
-                        ContextMenuItem { label: "Cut"; shortcut: "Ctrl+X"; activated => { root.context-menu-open = false; root.action("cut"); } }
-                        ContextMenuItem { label: "Copy"; shortcut: "Ctrl+C"; activated => { root.context-menu-open = false; root.action("copy"); } }
-                        ContextMenuItem { label: "Rename"; shortcut: "F2"; activated => { root.context-menu-open = false; root.action("rename"); } }
-                        ContextMenuItem { label: "Delete"; shortcut: "Del"; activated => { root.context-menu-open = false; root.action("delete"); } }
-                        ContextMenuItem { label: "Delete permanently…"; shortcut: "Shift+Del"; activated => { root.context-menu-open = false; root.action("delete-permanently"); } }
+                        ContextMenuItem { label: "Cut"; shortcut: root.context-menu-hints.cut; activated => { root.context-menu-open = false; root.action("cut"); } }
+                        ContextMenuItem { label: "Copy"; shortcut: root.context-menu-hints.copy; activated => { root.context-menu-open = false; root.action("copy"); } }
+                        ContextMenuItem { label: "Rename"; shortcut: root.context-menu-hints.rename; activated => { root.context-menu-open = false; root.action("rename"); } }
+                        ContextMenuItem { label: "Delete"; shortcut: root.context-menu-hints.delete; activated => { root.context-menu-open = false; root.action("delete"); } }
+                        ContextMenuItem { label: "Delete permanently…"; shortcut: root.context-menu-hints.delete-permanently; activated => { root.context-menu-open = false; root.action("delete-permanently"); } }
                       }
                     }
                 }

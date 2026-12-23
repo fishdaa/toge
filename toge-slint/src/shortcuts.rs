@@ -1,6 +1,7 @@
 //! Configurable application shortcuts. Window shortcuts are handled by the
 //! desktop portal; focused-window shortcuts are matched from Slint key events.
 use slint::platform::Key;
+use std::collections::HashMap;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -24,6 +25,18 @@ pub const DEFINITIONS: &[Definition] = &[
         id: "new-window",
         label: "New window",
         default: "Ctrl+N",
+        global: false,
+    },
+    Definition {
+        id: "open-options",
+        label: "Open options",
+        default: "Ctrl+,",
+        global: false,
+    },
+    Definition {
+        id: "toggle-preview",
+        label: "Toggle preview pane",
+        default: "Alt+P",
         global: false,
     },
     Definition {
@@ -106,28 +119,49 @@ pub const DEFINITIONS: &[Definition] = &[
     },
     Definition {
         id: "toggle-window",
-        label: "Toggle window (systemwide)",
+        label: "Toggle window",
         default: "",
         global: true,
     },
     Definition {
         id: "show-window",
-        label: "Show window (systemwide)",
+        label: "Show window",
         default: "",
         global: true,
     },
     Definition {
         id: "hide-window",
-        label: "Hide window (systemwide)",
+        label: "Hide window",
         default: "",
         global: true,
     },
     Definition {
         id: "global-new-window",
-        label: "New window (systemwide)",
+        label: "New window",
         default: "",
         global: true,
     },
+];
+
+/// Actions that work from anywhere in the window, including the search field.
+const WINDOW_WIDE: &[&str] = &[
+    "focus-search",
+    "new-window",
+    "open-options",
+    "toggle-preview",
+];
+
+/// Punctuation keys: character, spelled-out name, XKB keysym name used by the
+/// desktop portal, and the character typed with Shift on a US layout.
+const PUNCTUATION: &[(char, &str, &str, char)] = &[
+    (',', "comma", "comma", '<'),
+    ('.', "period", "period", '>'),
+    ('/', "slash", "slash", '?'),
+    (';', "semicolon", "semicolon", ':'),
+    ('-', "minus", "minus", '_'),
+    ('=', "equal", "equal", '+'),
+    ('[', "bracketleft", "bracketleft", '{'),
+    (']', "bracketright", "bracketright", '}'),
 ];
 
 #[allow(clippy::struct_excessive_bools)]
@@ -179,6 +213,9 @@ impl Chord {
             k if k == char::from(Key::Escape) => "Escape".into(),
             k if k == char::from(Key::Tab) => "Tab".into(),
             k if k == char::from(Key::Delete) => "Delete".into(),
+            k if k == char::from(Key::Backspace) => "Backspace".into(),
+            k if k == char::from(Key::LeftArrow) => "Left".into(),
+            k if k == char::from(Key::RightArrow) => "Right".into(),
             k if k == char::from(Key::UpArrow) => "Up".into(),
             k if k == char::from(Key::DownArrow) => "Down".into(),
             k if k == char::from(Key::Home) => "Home".into(),
@@ -186,7 +223,12 @@ impl Chord {
             k if k == char::from(Key::PageUp) => "PageUp".into(),
             k if k == char::from(Key::PageDown) => "PageDown".into(),
             k if k.is_ascii_alphanumeric() => k.to_ascii_uppercase().to_string(),
-            _ => return None,
+            // Shift changes the reported character, for example "," to "<".
+            k => PUNCTUATION
+                .iter()
+                .find(|(key, _, _, shifted)| *key == k || (shift && *shifted == k))?
+                .0
+                .to_string(),
         };
         Some(Self {
             control,
@@ -215,6 +257,8 @@ impl Chord {
             "Space" => "space".to_string(),
             "PageUp" => "Page_Up".to_string(),
             "PageDown" => "Page_Down".to_string(),
+            "Backspace" => "BackSpace".to_string(),
+            key if let Some((_, _, keysym, _)) = punctuation(key) => (*keysym).to_string(),
             key if key.len() == 1 => key.to_ascii_lowercase(),
             key => key.to_string(),
         });
@@ -238,6 +282,18 @@ impl Chord {
         parts.push(&self.key);
         parts.join("+")
     }
+
+    /// Whether the chord cannot be mistaken for typing. Shift alone does not count.
+    fn has_modifier_or_function_key(&self) -> bool {
+        self.control || self.alt || self.meta || (self.key.len() > 1 && self.key.starts_with('F'))
+    }
+}
+
+/// Finds a punctuation key by its character or lowercase name.
+fn punctuation(key: &str) -> Option<&'static (char, &'static str, &'static str, char)> {
+    PUNCTUATION
+        .iter()
+        .find(|(symbol, name, _, _)| *name == key || key.chars().eq([*symbol]))
 }
 
 fn valid_key(key: &str) -> bool {
@@ -246,6 +302,7 @@ fn valid_key(key: &str) -> bool {
             .strip_prefix('f')
             .and_then(|number| number.parse::<u8>().ok())
             .is_some_and(|number| (1..=12).contains(&number))
+        || punctuation(key).is_some()
         || matches!(
             key,
             "return"
@@ -254,6 +311,9 @@ fn valid_key(key: &str) -> bool {
                 | "escape"
                 | "tab"
                 | "delete"
+                | "backspace"
+                | "left"
+                | "right"
                 | "up"
                 | "down"
                 | "home"
@@ -276,7 +336,13 @@ fn canonical_key(key: &str) -> String {
         "home" => "Home".into(),
         "end" => "End".into(),
         "delete" => "Delete".into(),
-        _ => key.to_ascii_uppercase(),
+        "backspace" => "Backspace".into(),
+        "left" => "Left".into(),
+        "right" => "Right".into(),
+        _ => punctuation(key).map_or_else(
+            || key.to_ascii_uppercase(),
+            |(symbol, _, _, _)| symbol.to_string(),
+        ),
     }
 }
 
@@ -297,6 +363,35 @@ impl Default for Shortcuts {
 }
 
 impl Shortcuts {
+    /// Restores every binding to its default.
+    pub fn reset_defaults(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Text for a binding, such as `Ctrl+C`; empty when it is unassigned.
+    pub fn binding_display(&self, id: &str) -> String {
+        DEFINITIONS
+            .iter()
+            .zip(&self.bindings)
+            .find(|(definition, _)| definition.id == id)
+            .and_then(|(_, binding)| binding.as_ref())
+            .map_or_else(String::new, Chord::display)
+    }
+
+    /// Shortcut hints for the results context menu.
+    pub fn context_menu_hints(&self) -> crate::ContextMenuHints {
+        let hint = |id| self.binding_display(id).into();
+        crate::ContextMenuHints {
+            open: hint("open"),
+            copy_path: hint("copy-path"),
+            cut: hint("cut"),
+            copy: hint("copy"),
+            rename: hint("rename"),
+            delete: hint("delete"),
+            delete_permanently: hint("delete-permanently"),
+        }
+    }
+
     #[cfg(test)]
     pub fn get(&self, id: &str) -> Option<&Chord> {
         let index = DEFINITIONS
@@ -341,6 +436,27 @@ impl Shortcuts {
             Some(Chord::parse(text).ok_or("Use a key such as Ctrl+L or Shift+Delete")?)
         };
         if let Some(ref chord) = binding
+            && !chord.has_modifier_or_function_key()
+        {
+            if DEFINITIONS[index].global {
+                return Err(
+                    "Systemwide shortcuts require a modifier (Ctrl, Alt, or Meta) or a function key",
+                );
+            }
+            if WINDOW_WIDE.contains(&id) {
+                return Err(
+                    "This shortcut also works while typing, so it requires a modifier (Ctrl, Alt, or Meta) or a function key",
+                );
+            }
+            if matches!(id, "up" | "down")
+                && !matches!(chord.key.as_str(), "Up" | "Down" | "PageUp" | "PageDown")
+            {
+                return Err(
+                    "Previous/Next result also works while typing, so it requires Up, Down, PageUp, PageDown, a modifier (Ctrl, Alt, or Meta), or a function key",
+                );
+            }
+        }
+        if let Some(ref chord) = binding
             && DEFINITIONS.iter().enumerate().any(|(other, definition)| {
                 other != index
                     && definition.global == DEFINITIONS[index].global
@@ -366,18 +482,39 @@ impl Shortcuts {
             .collect()
     }
 
-    pub fn rows(&self) -> Vec<crate::ShortcutEntry> {
+    /// Options rows for the in-app shortcuts.
+    pub fn app_rows(&self) -> Vec<crate::ShortcutEntry> {
+        self.rows(false, &HashMap::new())
+    }
+
+    /// Options rows for the systemwide shortcuts, with the triggers the desktop
+    /// granted by shortcut id.
+    pub fn global_rows(&self, granted: &HashMap<String, String>) -> Vec<crate::ShortcutEntry> {
+        self.rows(true, granted)
+    }
+
+    fn rows(&self, global: bool, granted: &HashMap<String, String>) -> Vec<crate::ShortcutEntry> {
         DEFINITIONS
             .iter()
             .zip(&self.bindings)
-            .map(|(definition, binding)| crate::ShortcutEntry {
-                id: definition.id.into(),
-                label: definition.label.into(),
-                binding: binding
-                    .as_ref()
-                    .map_or_else(String::new, Chord::display)
-                    .into(),
-                global: definition.global,
+            .filter(|(definition, _)| definition.global == global)
+            .map(|(definition, binding)| {
+                // A cleared binding stays granted until the desktop session is replaced.
+                let desktop = binding.as_ref().and_then(|_| granted.get(definition.id));
+                crate::ShortcutEntry {
+                    id: definition.id.into(),
+                    label: definition.label.into(),
+                    binding: self.binding_display(definition.id).into(),
+                    desktop: desktop
+                        .map_or_else(String::new, |trigger| {
+                            if trigger.is_empty() {
+                                "Desktop: active".to_string()
+                            } else {
+                                format!("Desktop: {trigger}")
+                            }
+                        })
+                        .into(),
+                }
             })
             .collect()
     }
@@ -489,5 +626,176 @@ mod tests {
         let swapped = Shortcuts::load(&path);
         assert_eq!(swapped.get("focus-search"), Chord::parse("Ctrl+N").as_ref());
         assert_eq!(swapped.get("new-window"), Chord::parse("Ctrl+L").as_ref());
+    }
+
+    #[test]
+    fn punctuation_and_navigation_keys_parse_and_match_events() {
+        for (input, display, trigger) in [
+            ("Ctrl+,", "Ctrl+,", "CTRL+comma"),
+            ("ctrl+Comma", "Ctrl+,", "CTRL+comma"),
+            ("Alt+Period", "Alt+.", "ALT+period"),
+            ("Ctrl+/", "Ctrl+/", "CTRL+slash"),
+            ("Ctrl+Semicolon", "Ctrl+;", "CTRL+semicolon"),
+            ("Ctrl+-", "Ctrl+-", "CTRL+minus"),
+            ("Ctrl+=", "Ctrl+=", "CTRL+equal"),
+            ("Ctrl+BracketLeft", "Ctrl+[", "CTRL+bracketleft"),
+            ("Ctrl+]", "Ctrl+]", "CTRL+bracketright"),
+            ("Ctrl+Backspace", "Ctrl+Backspace", "CTRL+BackSpace"),
+            ("Alt+Left", "Alt+Left", "ALT+Left"),
+            ("Alt+Right", "Alt+Right", "ALT+Right"),
+        ] {
+            let chord = Chord::parse(input).unwrap();
+            assert_eq!(chord.display(), display);
+            assert_eq!(chord.portal_trigger(), trigger);
+            assert_eq!(Chord::parse(display), Some(chord));
+        }
+        let event = |text: &str, shift| Chord::from_event(text, true, false, shift, false);
+        assert_eq!(event(",", false), Chord::parse("Ctrl+,"));
+        assert_eq!(event("<", true), Chord::parse("Ctrl+Shift+,"));
+        assert_eq!(event("<", false), None);
+        assert_eq!(event("+", true), Chord::parse("Ctrl+Shift+="));
+        for (key, name) in [
+            (Key::Backspace, "Ctrl+Backspace"),
+            (Key::LeftArrow, "Ctrl+Left"),
+            (Key::RightArrow, "Ctrl+Right"),
+        ] {
+            assert_eq!(
+                event(&char::from(key).to_string(), false),
+                Chord::parse(name)
+            );
+        }
+    }
+
+    #[test]
+    fn punctuation_bindings_survive_saving() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shortcuts.conf");
+        let mut shortcuts = Shortcuts::default();
+        shortcuts.set("new-window", "Ctrl+=").unwrap();
+        shortcuts.save(&path).unwrap();
+        let loaded = Shortcuts::load(&path);
+        assert_eq!(loaded.binding_display("new-window"), "Ctrl+=");
+        assert_eq!(loaded.binding_display("open-options"), "Ctrl+,");
+    }
+
+    #[test]
+    fn options_and_preview_have_defaults() {
+        let shortcuts = Shortcuts::default();
+        for (binding, id) in [("Ctrl+,", "open-options"), ("Alt+P", "toggle-preview")] {
+            assert_eq!(shortcuts.action(&Chord::parse(binding).unwrap()), Some(id));
+            assert_eq!(shortcuts.binding_display(id), binding);
+        }
+    }
+
+    #[test]
+    fn new_defaults_yield_to_saved_bindings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shortcuts.conf");
+        std::fs::write(&path, "new-window=Alt+P\n").unwrap();
+        let loaded = Shortcuts::load(&path);
+        assert_eq!(loaded.binding_display("new-window"), "Alt+P");
+        assert_eq!(loaded.binding_display("toggle-preview"), "");
+    }
+
+    #[test]
+    fn systemwide_shortcuts_require_a_modifier_or_function_key() {
+        let mut shortcuts = Shortcuts::default();
+        for binding in ["T", "Shift+T", ",", "Space", "Home"] {
+            assert_eq!(
+                shortcuts.set("toggle-window", binding),
+                Err(
+                    "Systemwide shortcuts require a modifier (Ctrl, Alt, or Meta) or a function key"
+                )
+            );
+        }
+        for binding in ["Ctrl+T", "Alt+T", "Meta+T", "F10", "Shift+F1", ""] {
+            shortcuts.set("toggle-window", binding).unwrap();
+        }
+    }
+
+    #[test]
+    fn window_wide_shortcuts_never_capture_typing() {
+        let mut shortcuts = Shortcuts::default();
+        for id in WINDOW_WIDE {
+            for binding in ["F", "Shift+F", "7", "/", "Shift+/", "Space", "Backspace"] {
+                assert!(shortcuts.set(id, binding).is_err(), "{id}={binding}");
+            }
+            for binding in ["Ctrl+/", "Alt+F", "Meta+7", "F9"] {
+                shortcuts.set(id, binding).unwrap();
+            }
+            shortcuts.set(id, "").unwrap();
+        }
+        // Result shortcuts act only while the table has focus.
+        shortcuts.set("open", "O").unwrap();
+    }
+
+    #[test]
+    fn reset_restores_every_default() {
+        let mut shortcuts = Shortcuts::default();
+        shortcuts.set("copy", "").unwrap();
+        shortcuts.set("rename", "F3").unwrap();
+        shortcuts.set("toggle-window", "Ctrl+Space").unwrap();
+        shortcuts.reset_defaults();
+        for definition in DEFINITIONS {
+            assert_eq!(
+                shortcuts.binding_display(definition.id),
+                definition.default,
+                "{}",
+                definition.id
+            );
+        }
+        assert!(shortcuts.global_entries().is_empty());
+    }
+
+    #[test]
+    fn navigation_shortcuts_reject_typing_and_editing_keys() {
+        let mut shortcuts = Shortcuts::default();
+        for bad in ["/", "a", "Backspace", "Left", "Right", "Space"] {
+            assert!(
+                shortcuts.set("down", bad).is_err(),
+                "down should reject {bad}"
+            );
+            assert!(shortcuts.set("up", bad).is_err(), "up should reject {bad}");
+        }
+        for ok in ["Up", "Down", "PageUp", "PageDown", "Ctrl+J", "Alt+K", "F3"] {
+            let mut copy = Shortcuts::default();
+            copy.set("up", "").unwrap();
+            copy.set("down", "").unwrap();
+            copy.set("page-up", "").unwrap();
+            copy.set("page-down", "").unwrap();
+            assert!(copy.set("down", ok).is_ok(), "down should accept {ok}");
+        }
+    }
+
+    #[test]
+    fn global_rows_show_granted_triggers_for_assigned_shortcuts() {
+        let mut shortcuts = Shortcuts::default();
+        shortcuts.set("toggle-window", "Ctrl+Space").unwrap();
+        shortcuts.set("hide-window", "Ctrl+H").unwrap();
+        shortcuts.set("show-window", "Ctrl+J").unwrap();
+        let granted = HashMap::from([
+            ("toggle-window".to_string(), "Meta+Space".to_string()),
+            ("hide-window".to_string(), String::new()),
+            ("global-new-window".to_string(), "Meta+N".to_string()),
+        ]);
+        let rows: Vec<(String, String)> = shortcuts
+            .global_rows(&granted)
+            .into_iter()
+            .map(|row| (row.id.into(), row.desktop.into()))
+            .collect();
+        let expected = [
+            ("toggle-window", "Desktop: Meta+Space"),
+            ("show-window", ""),
+            ("hide-window", "Desktop: active"),
+            ("global-new-window", ""),
+        ]
+        .map(|(id, desktop)| (id.to_string(), desktop.to_string()));
+        assert_eq!(rows, expected);
+        assert!(
+            shortcuts
+                .app_rows()
+                .iter()
+                .all(|row| row.desktop.is_empty())
+        );
     }
 }
