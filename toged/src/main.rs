@@ -976,7 +976,7 @@ fn handle_query(index_lock: &IndexLock, q: &QueryRequest, index_size: bool) -> R
         Err(e) => return Response::Error(e),
     };
 
-    let (state, ids) = prepare_query_ids(index_lock, &query, index_size);
+    let (state, ids) = prepare_query_ids(index_lock, &query, index_size, true);
     let index = &state.index;
 
     let total = ids.len();
@@ -1077,6 +1077,7 @@ fn prepare_query_ids<'a>(
     index_lock: &'a IndexLock,
     query: &Query,
     index_size: bool,
+    apply_sort: bool,
 ) -> (RwLockReadGuard<'a, IndexState>, Vec<u32>) {
     let (sort_key, ascending) = sort_params(query.sort);
 
@@ -1120,11 +1121,13 @@ fn prepare_query_ids<'a>(
         }
     }
 
-    state
-        .orders
-        .lock()
-        .unwrap()
-        .sort(&state.index, &mut ids, sort_key, ascending);
+    if apply_sort {
+        state
+            .orders
+            .lock()
+            .unwrap()
+            .sort(&state.index, &mut ids, sort_key, ascending);
+    }
 
     (state, ids)
 }
@@ -1312,10 +1315,7 @@ fn stream_results(
         // the query has a selective seed; posting lists are sorted, so order
         // holds. Otherwise every slot is scanned without an ID buffer.
         let (state, ids) = if matched {
-            let (state, mut ids) = prepare_query_ids(index_lock, &query, index_size);
-            if !sorted {
-                ids.sort_unstable();
-            }
+            let (state, ids) = prepare_query_ids(index_lock, &query, index_size, sorted);
             (state, Some(ids))
         } else {
             let state = index_lock.read();
@@ -1442,15 +1442,36 @@ fn highlight_path(path: &str, query: &Query) -> String {
     let parent_end = path.len().saturating_sub(name.len());
     let parent = &path[..parent_end];
 
+    let mut name_lower = String::with_capacity(name.len());
+    let mut byte_to_orig: Vec<(usize, usize)> = Vec::with_capacity(name.len());
+    for (orig_start, ch) in name.char_indices() {
+        let orig_end = orig_start + ch.len_utf8();
+        for lower_ch in ch.to_lowercase() {
+            let mut buf = [0u8; 4];
+            let encoded = lower_ch.encode_utf8(&mut buf);
+            name_lower.push_str(encoded);
+            for _ in 0..encoded.len() {
+                byte_to_orig.push((orig_start, orig_end));
+            }
+        }
+    }
+
     let mut ranges = Vec::new();
     for needle in query.terms.iter().flat_map(term_needles) {
         if needle.is_empty() {
             continue;
         }
         let needle_lower = needle.to_lowercase();
-        let name_lower = name.to_lowercase();
-        for (pos, _) in name_lower.match_indices(&needle_lower) {
-            ranges.push((pos, pos + needle.len()));
+        if needle_lower.is_empty() {
+            continue;
+        }
+        for (pos, matched) in name_lower.match_indices(&needle_lower) {
+            let end_byte = pos + matched.len();
+            if pos < byte_to_orig.len() && end_byte > pos && end_byte <= byte_to_orig.len() {
+                let orig_start = byte_to_orig[pos].0;
+                let orig_end = byte_to_orig[end_byte - 1].1;
+                ranges.push((orig_start, orig_end));
+            }
         }
     }
 
@@ -1482,7 +1503,12 @@ fn apply_highlight_ranges(text: &str, ranges: &mut [(usize, usize)]) -> String {
     let mut result = String::new();
     let mut last = 0;
     for (start, end) in merged {
-        if start > text.len() || end > text.len() || start >= end {
+        if start > text.len()
+            || end > text.len()
+            || start >= end
+            || !text.is_char_boundary(start)
+            || !text.is_char_boundary(end)
+        {
             continue;
         }
         result.push_str(&text[last..start]);

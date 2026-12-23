@@ -97,15 +97,32 @@ impl Format {
     }
 }
 
+/// Neutralize spreadsheet formula triggers (`=`, `+`, `-`, `@`), including
+/// after leading whitespace or control characters, so CSV/TSV exports cannot
+/// execute formulas when opened in spreadsheet apps. JSON exports keep raw values.
+fn neutralize_formula(value: &str) -> std::borrow::Cow<'_, str> {
+    let trimmed =
+        value.trim_start_matches(|c: char| c.is_ascii_control() || c.is_ascii_whitespace());
+    if trimmed.starts_with(['=', '+', '-', '@']) {
+        let mut safe = String::with_capacity(value.len() + 1);
+        safe.push('\'');
+        safe.push_str(value);
+        std::borrow::Cow::Owned(safe)
+    } else {
+        std::borrow::Cow::Borrowed(value)
+    }
+}
+
 /// Quote a field that would otherwise break its row. File names may contain
 /// separators, quotes and line breaks.
 fn push_field(out: &mut String, value: &str, separator: char) {
-    if value.contains([separator, '"', '\n', '\r']) {
+    let safe = neutralize_formula(value);
+    if safe.contains([separator, '"', '\n', '\r']) {
         out.push('"');
-        out.push_str(&value.replace('"', "\"\""));
+        out.push_str(&safe.replace('"', "\"\""));
         out.push('"');
     } else {
-        out.push_str(value);
+        out.push_str(&safe);
     }
 }
 
@@ -146,8 +163,9 @@ fn timestamp(unix: i64) -> String {
     )
 }
 
-/// Create a new file in `dir`, never replacing an existing one.
+/// Create a new owner-only (`0600`) file in `dir`, never replacing an existing one.
 fn create(dir: &Path, stamp: &str, extension: &str) -> io::Result<(PathBuf, File)> {
+    use std::os::unix::fs::OpenOptionsExt;
     for number in 1..100 {
         let suffix = if number == 1 {
             String::new()
@@ -155,7 +173,12 @@ fn create(dir: &Path, stamp: &str, extension: &str) -> io::Result<(PathBuf, File
             format!("-{number}")
         };
         let path = dir.join(format!("toge-export-{stamp}{suffix}.{extension}"));
-        match File::create_new(&path) {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+        {
             Ok(file) => return Ok((path, file)),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error),
@@ -393,5 +416,39 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn csv_and_tsv_neutralize_formula_leading_names_while_json_stays_raw() {
+        let row = SessionRow {
+            path: "/tmp/=1+1".into(),
+            is_dir: false,
+            size: 12,
+            modified_unix: 0,
+        };
+        let mut csv = String::new();
+        Format::Csv.row(&mut csv, &row, true, true);
+        assert!(csv.contains(",'=1+1,file,12,"), "{csv}");
+
+        let mut tsv = String::new();
+        Format::Tsv.row(&mut tsv, &row, true, true);
+        assert!(tsv.contains("\t'=1+1\tfile\t12\t"), "{tsv}");
+
+        let mut json = String::new();
+        Format::Json.row(&mut json, &row, true, true);
+        assert!(json.contains("\"name\":\"=1+1\""), "{json}");
+
+        let mut leading_ctrl = String::new();
+        push_field(&mut leading_ctrl, "\t@SUM(A1)", ',');
+        assert_eq!(leading_ctrl, "'\t@SUM(A1)");
+    }
+
+    #[test]
+    fn export_files_are_created_with_owner_only_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (path, _file) = create(dir.path(), "2026-12-23-120000", "csv").unwrap();
+        let mode = std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
     }
 }

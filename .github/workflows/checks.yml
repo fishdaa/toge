@@ -72,12 +72,13 @@ jobs:
       - name: Test scripts and packaging
         run: python3 -m unittest discover -s scripts/tests
 
-      # `cargo test --all-targets` already built the examples. They render with
-      # Slint's software renderer, so no GPU, display, or desktop session is used.
+      # Build the offscreen Slint visual examples explicitly (`cargo test
+      # --all-targets` builds test harnesses rather than runnable example binaries).
       - name: Check offscreen Slint visuals
         env:
           FRAMES: ${{ runner.temp }}/visual-frames
         run: |
+          cargo build -p toge-slint --example theme_visual --example shortcuts_visual
           for example in theme_visual shortcuts_visual; do
             echo "::group::$example"
             timeout 120 "target/debug/examples/$example" "$FRAMES/$example"

@@ -831,7 +831,7 @@ impl SizeIndexed {
         }
         let value = toge_core::config::Config::load(&self.path)
             .unwrap_or_else(|_| toge_core::config::Config::default_config())
-            .index_size;
+            .sizes_indexed();
         *cached = Some((stamp, value));
         value
     }

@@ -35,6 +35,11 @@ pub enum OperatorOrder {
 }
 
 impl Config {
+    /// Whether file sizes are indexed (directly or via opt-in folder sizes).
+    pub const fn sizes_indexed(&self) -> bool {
+        self.index_size || self.index_folder_sizes
+    }
+
     pub fn default_config() -> Self {
         Self {
             roots: default_roots(),

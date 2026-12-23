@@ -271,7 +271,7 @@ impl Session {
         // Fetched rows refresh their own metadata, so re-reading every
         // zero-size match only pays off when the order depends on size.
         let size_sorted = sort_params(query.sort).0 == SortKey::Size;
-        let (state, ids) = prepare_query_ids(index_lock, &query, index_size && size_sorted);
+        let (state, ids) = prepare_query_ids(index_lock, &query, index_size && size_sorted, true);
         self.ids = ids;
         let index = &state.index;
         self.recount(index);

@@ -1149,3 +1149,10 @@ fn index_excludes_routes_absolute_folders_to_paths() {
     assert!(excludes.is_excluded(Path::new("/tmp/project/skipme/file.txt")));
     assert!(!excludes.is_excluded(Path::new("/tmp/other/skipme/file.txt")));
 }
+
+#[test]
+fn highlight_path_handles_unicode_case_folding_without_panicking() {
+    let query = Query::parse("fuzzy:i").unwrap();
+    let highlighted = highlight_path("/tmp/İ.txt", &query);
+    assert_eq!(highlighted, "/tmp/*İ*.txt");
+}

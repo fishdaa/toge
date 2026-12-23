@@ -89,15 +89,35 @@ pub fn add(path: &Path, name: &str, query: &str) -> Result<Vec<Bookmark>, String
     }
     toge_core::query::Query::parse(query)
         .map_err(|error| format!("This search cannot be saved: {error}"))?;
-    let name = match name.trim() {
-        "" => query,
-        name => name,
-    };
-    let name: String = name.chars().take(MAX_NAME).collect();
     let mut bookmarks = load(path)?;
+    let explicit = !name.trim().is_empty();
+    let base: String = if explicit {
+        name.trim().chars().take(MAX_NAME).collect()
+    } else {
+        query.chars().take(MAX_NAME).collect()
+    };
+    let final_name = if explicit {
+        base
+    } else if let Some(existing) = bookmarks.iter().find(|b| b.query == query) {
+        existing.name.clone()
+    } else {
+        let mut candidate = base.clone();
+        let mut n = 2usize;
+        while bookmarks
+            .iter()
+            .any(|existing| existing.name.to_lowercase() == candidate.to_lowercase())
+        {
+            let suffix = format!(" ({n})");
+            let keep = MAX_NAME.saturating_sub(suffix.chars().count());
+            let prefix: String = base.chars().take(keep).collect();
+            candidate = format!("{prefix}{suffix}");
+            n += 1;
+        }
+        candidate
+    };
     let bookmark = Bookmark {
         query: query.to_string(),
-        name,
+        name: final_name,
     };
     match bookmarks
         .iter_mut()
@@ -194,5 +214,19 @@ mod tests {
             assert!(remove(&path, "a").is_err(), "{bad}");
             assert_eq!(std::fs::read_to_string(&path).unwrap(), bad);
         }
+    }
+
+    #[test]
+    fn long_unnamed_bookmarks_with_same_prefix_do_not_overwrite_each_other() {
+        let (_dir, path) = store();
+        let prefix = "a".repeat(MAX_NAME);
+        let q1 = format!("{prefix}_one");
+        let q2 = format!("{prefix}_two");
+        add(&path, "", &q1).unwrap();
+        let all = add(&path, "", &q2).unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].query, q1);
+        assert_eq!(all[1].query, q2);
+        assert_ne!(all[0].name, all[1].name);
     }
 }

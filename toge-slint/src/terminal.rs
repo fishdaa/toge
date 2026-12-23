@@ -44,25 +44,34 @@ fn directory_args(terminal: &str, dir: &Path) -> Vec<OsString> {
     }
 }
 
-fn find_program(name: &str, path_var: Option<&OsStr>) -> Option<PathBuf> {
+fn absolutize(path: PathBuf, cwd: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path
+    } else {
+        cwd.join(path)
+    }
+}
+
+fn find_program(name: &str, path_var: Option<&OsStr>, cwd: &Path) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
     let runnable = |path: &Path| {
         path.metadata()
             .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
     };
     if name.contains('/') {
-        let path = PathBuf::from(name);
+        let path = absolutize(PathBuf::from(name), cwd);
         return runnable(&path).then_some(path);
     }
     std::env::split_paths(path_var?)
-        .map(|dir| dir.join(name))
+        .map(|dir| absolutize(dir, cwd).join(name))
         .find(|path| runnable(path))
 }
 
 /// The program and arguments that open a terminal in `dir`: `preferred` (the
 /// value of `$TERMINAL`, which may carry arguments), else an installed one.
-fn resolve(
+fn resolve_from(
     dir: &Path,
+    cwd: &Path,
     preferred: Option<&str>,
     path_var: Option<&OsStr>,
 ) -> Option<(PathBuf, Vec<OsString>)> {
@@ -72,7 +81,7 @@ fn resolve(
         .chain(PROBED.iter().map(|name| vec![*name]))
         .find_map(|words| {
             let (name, own_args) = words.split_first()?;
-            let program = find_program(name, path_var)?;
+            let program = find_program(name, path_var, cwd)?;
             let kind = Path::new(name).file_name()?.to_str()?;
             let mut args: Vec<OsString> = own_args.iter().map(OsString::from).collect();
             args.extend(directory_args(kind, dir));
@@ -80,11 +89,22 @@ fn resolve(
         })
 }
 
+#[cfg(test)]
+fn resolve(
+    dir: &Path,
+    preferred: Option<&str>,
+    path_var: Option<&OsStr>,
+) -> Option<(PathBuf, Vec<OsString>)> {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+    resolve_from(dir, &cwd, preferred, path_var)
+}
+
 pub fn open(dir: &Path) -> io::Result<()> {
     let preferred = std::env::var("TERMINAL").ok();
     let path_var = std::env::var_os("PATH");
-    let (program, args) =
-        resolve(dir, preferred.as_deref(), path_var.as_deref()).ok_or_else(|| {
+    let cwd = std::env::current_dir()?;
+    let (program, args) = resolve_from(dir, &cwd, preferred.as_deref(), path_var.as_deref())
+        .ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotFound,
                 "No terminal emulator found. Set $TERMINAL to the one you use.",
@@ -162,5 +182,42 @@ mod tests {
         ] {
             assert_eq!(directory_args(terminal, dir), expected, "{terminal}");
         }
+    }
+
+    #[test]
+    fn relative_terminal_and_path_resolve_against_original_cwd_not_target_dir() {
+        let orig_cwd = tempfile::tempdir().unwrap();
+        let target_dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(orig_cwd.path().join("bin")).unwrap();
+        std::fs::create_dir(target_dir.path().join("bin")).unwrap();
+        let expected = install(&orig_cwd.path().join("bin"), "kitty", 0o755);
+        let _decoy = install(&target_dir.path().join("bin"), "kitty", 0o755);
+
+        let (program, args) = resolve_from(
+            target_dir.path(),
+            orig_cwd.path(),
+            Some("./bin/kitty"),
+            None,
+        )
+        .unwrap();
+        assert!(program.is_absolute());
+        assert_eq!(program, expected);
+        assert_eq!(
+            args,
+            vec![
+                OsString::from("--directory"),
+                target_dir.path().as_os_str().to_os_string()
+            ]
+        );
+
+        let (path_program, _) = resolve_from(
+            target_dir.path(),
+            orig_cwd.path(),
+            None,
+            Some(OsStr::new("./bin")),
+        )
+        .unwrap();
+        assert!(path_program.is_absolute());
+        assert_eq!(path_program, expected);
     }
 }
