@@ -26,10 +26,17 @@ const MENU: [Option<(&str, Action)>; 7] = [
 ];
 
 static RESIDENT: AtomicBool = AtomicBool::new(false);
+static BACKGROUND: AtomicBool = AtomicBool::new(false);
 
-/// Whether the tray icon is registered, so the GUI may run without windows.
+/// Keep the GUI resident when no windows are open, even before or without a
+/// `StatusNotifierItem` host (used by `--background` login startup).
+pub fn set_background(enabled: bool) {
+    BACKGROUND.store(enabled, Ordering::Relaxed);
+}
+
+/// Whether the GUI should remain running without open windows.
 pub fn resident() -> bool {
-    RESIDENT.load(Ordering::Relaxed)
+    RESIDENT.load(Ordering::Relaxed) || BACKGROUND.load(Ordering::Relaxed)
 }
 
 struct Tray;
@@ -74,11 +81,13 @@ impl ksni::Tray for Tray {
         // the last window quit while nothing can show it.
         eprintln!("Toge tray icon unavailable: {reason:?}");
         RESIDENT.store(false, Ordering::Relaxed);
-        let _ = slint::invoke_from_event_loop(|| {
-            if windows::count() == 0 {
-                let _ = slint::quit_event_loop();
-            }
-        });
+        if !BACKGROUND.load(Ordering::Relaxed) {
+            let _ = slint::invoke_from_event_loop(|| {
+                if windows::count() == 0 {
+                    let _ = slint::quit_event_loop();
+                }
+            });
+        }
         true
     }
 }
@@ -113,6 +122,7 @@ pub fn start() {
 /// Remove the tray icon before the process exits.
 pub fn stop() {
     RESIDENT.store(false, Ordering::Relaxed);
+    BACKGROUND.store(false, Ordering::Relaxed);
     if let Some(handle) = HANDLE.lock().unwrap().take() {
         handle.shutdown().wait();
     }
@@ -137,5 +147,15 @@ mod tests {
             ]
         );
         assert!(MENU[MENU.len() - 2].is_none(), "Quit is set apart");
+    }
+
+    #[test]
+    fn background_mode_keeps_instance_resident_without_tray_host() {
+        set_background(false);
+        assert!(!resident());
+        set_background(true);
+        assert!(resident());
+        set_background(false);
+        assert!(!resident());
     }
 }

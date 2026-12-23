@@ -25,6 +25,35 @@ pub fn search_status(total_count: usize, total_size: u64, size_indexed: bool) ->
     }
 }
 
+/// Live daemon progress message shown while the daemon is starting or indexing.
+pub fn daemon_busy_status(status: &toge_core::ipc::StatusResponse) -> String {
+    let label = match status.status {
+        toge_core::ipc::DaemonStatus::Starting => "Starting",
+        toge_core::ipc::DaemonStatus::LoadingConfig => "Loading config",
+        toge_core::ipc::DaemonStatus::LoadingIndex => "Loading index",
+        toge_core::ipc::DaemonStatus::Indexing => "Indexing",
+        toge_core::ipc::DaemonStatus::StartingWatcher => "Starting watcher",
+        toge_core::ipc::DaemonStatus::Ready => "Ready",
+        toge_core::ipc::DaemonStatus::Error => "Error",
+    };
+    let message = status.status_message.trim();
+    let base = if message.is_empty()
+        || message.eq_ignore_ascii_case(label)
+        || message.eq_ignore_ascii_case(&format!("{:?}", status.status))
+    {
+        format!("{label}…")
+    } else if message.starts_with(label) {
+        message.to_string()
+    } else {
+        format!("{label}: {message}")
+    };
+    if status.indexed_count > 0 {
+        format!("{base} ({} indexed)", group_digits(status.indexed_count))
+    } else {
+        base
+    }
+}
+
 /// Daemon summary shown in the status bar.
 pub fn index_status(status: &toge_core::ipc::StatusResponse) -> String {
     let count = format!("{} indexed", group_digits(status.indexed_count));
@@ -172,5 +201,41 @@ mod tests {
             index_status(&status),
             "Live updates unavailable | 999 indexed"
         );
+    }
+
+    #[test]
+    fn daemon_busy_status_format() {
+        let mut status = toge_core::ipc::StatusResponse {
+            indexed_count: 0,
+            status: toge_core::ipc::DaemonStatus::LoadingIndex,
+            status_message: "Checking for cached index".into(),
+            watcher_healthy: false,
+            watched_dir_count: 0,
+            watch_failure_count: 0,
+            watch_overflow_count: 0,
+            watcher_log: Vec::new(),
+            last_updated_unix: 0,
+            build_duration_ms: 0,
+        };
+        assert_eq!(
+            daemon_busy_status(&status),
+            "Loading index: Checking for cached index"
+        );
+        status.status = toge_core::ipc::DaemonStatus::Indexing;
+        status.status_message = "Indexing 1/2: /home/user".into();
+        status.indexed_count = 14_520;
+        assert_eq!(
+            daemon_busy_status(&status),
+            "Indexing 1/2: /home/user (14,520 indexed)"
+        );
+        status.status_message = "Scanning /home".into();
+        assert_eq!(
+            daemon_busy_status(&status),
+            "Indexing: Scanning /home (14,520 indexed)"
+        );
+        status.status = toge_core::ipc::DaemonStatus::Starting;
+        status.status_message = String::new();
+        status.indexed_count = 0;
+        assert_eq!(daemon_busy_status(&status), "Starting…");
     }
 }

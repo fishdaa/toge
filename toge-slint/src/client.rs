@@ -1,5 +1,6 @@
 // Client for the toged IPC wire protocol.
 use std::env;
+use std::ffi::OsStr;
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -27,20 +28,102 @@ fn default_state_dir() -> PathBuf {
         .join("toge")
 }
 
-fn daemon_command(sock: &Path) -> Command {
-    if let Ok(current) = env::current_exe()
-        && let Some(bin_dir) = current.parent()
-    {
+fn resolve_daemon_binary(
+    current_exe: Option<&Path>,
+    path_var: Option<&OsStr>,
+) -> io::Result<PathBuf> {
+    if let Some(bin_dir) = current_exe.and_then(Path::parent) {
         let sibling = bin_dir.join("toged");
-        if sibling.exists() {
-            let mut cmd = Command::new(sibling);
-            cmd.arg("--socket").arg(sock);
-            return cmd;
+        if sibling.is_file() {
+            return Ok(sibling);
         }
     }
-    let mut cmd = Command::new("toged");
+    if let Some(paths) = path_var {
+        for dir in env::split_paths(paths) {
+            let candidate = dir.join("toged");
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        "Could not locate the toged binary.",
+    ))
+}
+
+/// Resolve the `toged` executable using the same lookup order as [`daemon_command`]:
+/// sibling binary next to `toge-slint` first, then `PATH`.
+pub fn daemon_binary() -> io::Result<PathBuf> {
+    let current = env::current_exe().ok();
+    let path_var = env::var_os("PATH");
+    resolve_daemon_binary(current.as_deref(), path_var.as_deref())
+}
+
+fn daemon_command(sock: &Path) -> Command {
+    let program = daemon_binary().unwrap_or_else(|_| PathBuf::from("toged"));
+    let mut cmd = Command::new(program);
     cmd.arg("--socket").arg(sock);
     cmd
+}
+
+/// Ask a running daemon to exit cleanly. Succeeds if no daemon is listening.
+pub fn quit(sock: &Path) -> io::Result<()> {
+    let mut stream = match connect(sock, STATUS_TIMEOUT) {
+        Ok(stream) => stream,
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            return Ok(());
+        }
+        Err(error) => return Err(error),
+    };
+    send_request(&mut stream, &Request::Quit)?;
+    match read_response(&mut stream)? {
+        Response::Ok => Ok(()),
+        Response::Error(error) => Err(io::Error::other(error)),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unexpected response type",
+        )),
+    }
+}
+
+fn wait_until_stopped(sock: &Path, timeout: Duration) -> io::Result<()> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match status(sock) {
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                return Ok(());
+            }
+            Ok(_) | Err(_) if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(50));
+            }
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "Existing background service did not stop in time.",
+                ));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Stop the running daemon (if any) and start a fresh one so newly granted
+/// file capabilities take effect.
+pub fn restart_daemon(sock: &Path) -> io::Result<()> {
+    quit(sock)?;
+    wait_until_stopped(sock, Duration::from_secs(5))?;
+    ensure_daemon_running(sock)
 }
 
 pub fn ensure_daemon_running(sock: &Path) -> io::Result<()> {
@@ -410,6 +493,66 @@ mod tests {
             |_| Ok(()),
         );
         assert_eq!(result.err().unwrap().to_string(), "superseded");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn resolve_daemon_binary_prefers_sibling_then_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let sibling_dir = dir.path().join("bin");
+        let path_dir = dir.path().join("path-bin");
+        std::fs::create_dir_all(&sibling_dir).unwrap();
+        std::fs::create_dir_all(&path_dir).unwrap();
+
+        let fake_exe = sibling_dir.join("toge-slint");
+        let path_toged = path_dir.join("toged");
+        std::fs::write(&path_toged, "").unwrap();
+
+        // Missing sibling falls back to PATH.
+        let found = resolve_daemon_binary(Some(&fake_exe), Some(path_dir.as_os_str())).unwrap();
+        assert_eq!(found, path_toged);
+
+        // Present sibling wins over PATH.
+        let sibling_toged = sibling_dir.join("toged");
+        std::fs::write(&sibling_toged, "").unwrap();
+        let found = resolve_daemon_binary(Some(&fake_exe), Some(path_dir.as_os_str())).unwrap();
+        assert_eq!(found, sibling_toged);
+
+        // Missing in both locations reports NotFound.
+        let empty = dir.path().join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        let err = resolve_daemon_binary(Some(&empty.join("toge-slint")), Some(empty.as_os_str()))
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn quit_sends_quit_request_and_ignores_missing_daemon() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.sock");
+        // Missing daemon is treated as already stopped.
+        assert!(quit(&path).is_ok());
+
+        let listener = UnixListener::bind(&path).unwrap();
+        let path_for_server = path.clone();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut len_buf = [0u8; 8];
+            stream.read_exact(&mut len_buf).unwrap();
+            let len = usize::try_from(u64::from_le_bytes(len_buf)).unwrap();
+            let mut body = vec![0u8; len];
+            stream.read_exact(&mut body).unwrap();
+            assert_eq!(Request::decode(&body).unwrap(), Request::Quit);
+            let reply = Response::Ok.encode();
+            stream
+                .write_all(&(reply.len() as u64).to_le_bytes())
+                .unwrap();
+            stream.write_all(&reply).unwrap();
+            drop(listener);
+            let _ = std::fs::remove_file(&path_for_server);
+        });
+        assert!(quit(&path).is_ok());
+        assert!(wait_until_stopped(&path, Duration::from_secs(2)).is_ok());
         server.join().unwrap();
     }
 }

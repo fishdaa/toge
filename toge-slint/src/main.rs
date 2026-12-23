@@ -32,7 +32,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         [arg] => instance::Request::from_arg(arg.to_str()),
         _ => None,
     }
-    .ok_or("Usage: toge-slint [--new-window | --toggle | --hide]")?;
+    .ok_or("Usage: toge-slint [--new-window | --toggle | --hide | --background]")?;
     let socket = instance::socket_path();
     match instance::send(&socket, request) {
         Ok(true) => return Ok(()),
@@ -48,7 +48,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listener = instance::bind(&socket)
         .inspect_err(|error| eprintln!("Toge single-instance socket unavailable: {error}"))
         .ok();
-    windows::open()?;
+    if request == instance::Request::Background {
+        // Initialize the Slint backend on the main thread before background
+        // threads can invoke callbacks into the event loop, without opening
+        // or flashing a window.
+        slint::BackendSelector::new().select()?;
+        tray::set_background(true);
+        let daemon_socket = client::socket_path();
+        std::thread::spawn(move || {
+            if let Err(error) = client::ensure_daemon_running(&daemon_socket) {
+                eprintln!("Could not start toged in background: {error}");
+            }
+        });
+    } else {
+        windows::open()?;
+    }
     let owns_socket = listener.is_some();
     if let Some(listener) = listener {
         instance::serve(listener, |request| {

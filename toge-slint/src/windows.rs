@@ -6,6 +6,10 @@ use slint::ComponentHandle;
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+static GRANTING_LIVE_UPDATES: AtomicBool = AtomicBool::new(false);
 
 struct Entry {
     id: u64,
@@ -34,6 +38,7 @@ pub fn handle(request: Request) {
         Request::NewWindow => open().map(|_| ()),
         Request::Toggle => toggle(),
         Request::Hide => hide(),
+        Request::Background => Ok(()),
     };
     if let Err(error) = result {
         eprintln!("Could not open a Toge window: {error}");
@@ -108,6 +113,10 @@ pub fn open() -> Result<AppWindow, slint::PlatformError> {
     });
     ui.on_about(show_about);
     ui.on_new_window(|| handle(Request::NewWindow));
+    ui.on_enable_live_updates(enable_live_updates);
+    if GRANTING_LIVE_UPDATES.load(Ordering::Relaxed) {
+        ui.set_watcher_granting(true);
+    }
     crate::search_controls::connect(&ui);
     crate::preview::connect(&ui);
     let id = APP.with_borrow_mut(|app| {
@@ -293,6 +302,96 @@ pub fn set_global_shortcut_status(status: &str) {
             options.set_global_status(status.into());
         }
     });
+}
+
+fn enable_live_updates() {
+    if GRANTING_LIVE_UPDATES
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    APP.with_borrow(|app| {
+        for entry in &app.windows {
+            entry.ui.set_watcher_granting(true);
+            entry.ui.set_watcher_error("".into());
+        }
+    });
+    let socket = crate::client::socket_path();
+    std::thread::spawn(move || {
+        let outcome = (|| -> std::io::Result<Option<toge_core::ipc::StatusResponse>> {
+            let binary = crate::client::daemon_binary()?;
+            crate::access::grant_live_updates(&binary)?;
+            crate::client::restart_daemon(&socket)?;
+            Ok(wait_for_watcher_status(&socket, Duration::from_secs(5)))
+        })();
+        let _ = slint::invoke_from_event_loop(move || {
+            GRANTING_LIVE_UPDATES.store(false, Ordering::Release);
+            APP.with_borrow(|app| match outcome {
+                Ok(status) => {
+                    let (index_status, degraded, error) = match status {
+                        Some(ref s) if worker::watcher_degraded(s) => (
+                            Some(crate::format::index_status(s)),
+                            true,
+                            "Live updates could not start. Kernel policy or container restrictions may block fanotify.",
+                        ),
+                        Some(ref s) => (Some(crate::format::index_status(s)), false, ""),
+                        None => (None, false, ""),
+                    };
+                    for entry in &app.windows {
+                        entry.ui.set_watcher_granting(false);
+                        entry.ui.set_watcher_degraded(degraded);
+                        entry.ui.set_watcher_error(error.into());
+                        if let Some(ref text) = index_status {
+                            entry.ui.set_index_status(text.clone().into());
+                        }
+                        entry.ui.set_has_error(false);
+                        entry.ui.set_has_query_error(false);
+                        entry
+                            .mailbox
+                            .submit(entry.ui.get_query_text().to_string(), true);
+                    }
+                }
+                Err(error) => {
+                    let message = error.to_string();
+                    for entry in &app.windows {
+                        entry.ui.set_watcher_granting(false);
+                        entry.ui.set_watcher_error(message.clone().into());
+                    }
+                }
+            });
+        });
+    });
+}
+
+/// Briefly wait for the restarted daemon to finish startup and watcher setup
+/// so we can reflect its live watcher status right away.
+fn wait_for_watcher_status(
+    socket: &std::path::Path,
+    timeout: Duration,
+) -> Option<toge_core::ipc::StatusResponse> {
+    use toge_core::ipc::DaemonStatus;
+    let deadline = Instant::now() + timeout;
+    let mut last = None;
+    loop {
+        if let Ok(status) = crate::client::status(socket) {
+            let settling = matches!(
+                status.status,
+                DaemonStatus::Starting
+                    | DaemonStatus::LoadingConfig
+                    | DaemonStatus::LoadingIndex
+                    | DaemonStatus::StartingWatcher
+            );
+            last = Some(status);
+            if !settling {
+                return last;
+            }
+        }
+        if Instant::now() >= deadline {
+            return last;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 fn update_shortcut(

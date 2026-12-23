@@ -14,6 +14,8 @@ pub enum Request {
     Toggle,
     /// Hide the current window if it is visible.
     Hide,
+    /// Start resident in the tray/background without opening a window.
+    Background,
 }
 
 impl Request {
@@ -23,6 +25,7 @@ impl Request {
             Some("--new-window") => Some(Self::NewWindow),
             Some("--toggle") => Some(Self::Toggle),
             Some("--hide") => Some(Self::Hide),
+            Some("--background") => Some(Self::Background),
             Some(_) => None,
         }
     }
@@ -32,12 +35,19 @@ impl Request {
             Self::NewWindow => "new-window",
             Self::Toggle => "toggle",
             Self::Hide => "hide",
+            Self::Background => "background",
         }
     }
     fn parse(word: &str) -> Option<Self> {
-        [Self::Show, Self::NewWindow, Self::Toggle, Self::Hide]
-            .into_iter()
-            .find(|request| request.word() == word)
+        [
+            Self::Show,
+            Self::NewWindow,
+            Self::Toggle,
+            Self::Hide,
+            Self::Background,
+        ]
+        .into_iter()
+        .find(|request| request.word() == word)
     }
 }
 
@@ -202,6 +212,10 @@ mod tests {
         );
         assert_eq!(Request::from_arg(Some("--toggle")), Some(Request::Toggle));
         assert_eq!(Request::from_arg(Some("--hide")), Some(Request::Hide));
+        assert_eq!(
+            Request::from_arg(Some("--background")),
+            Some(Request::Background)
+        );
         assert_eq!(Request::from_arg(Some("--bogus")), None);
     }
 
@@ -214,7 +228,12 @@ mod tests {
         serve(bind(&path).unwrap(), move |request| {
             tx.send(request).unwrap();
         });
-        for request in [Request::Toggle, Request::NewWindow, Request::Show] {
+        for request in [
+            Request::Toggle,
+            Request::NewWindow,
+            Request::Show,
+            Request::Background,
+        ] {
             assert!(send(&path, request).unwrap());
             assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), request);
         }
