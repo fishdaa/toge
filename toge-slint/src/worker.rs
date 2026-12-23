@@ -221,7 +221,6 @@ fn wait_until_ready(
         let health = crate::format::index_health(Some(&status));
         let degraded = watcher_degraded(&status);
         let (banner_text, action_label) = crate::format::watcher_banner_copy(&status);
-        mailbox.mark_status_dirty();
         let m = mailbox.clone();
         let id = q.id;
         let _ = ui.upgrade_in_event_loop(move |ui| {
@@ -229,6 +228,7 @@ fn wait_until_ready(
                 ui.set_status(message.into());
                 ui.set_index_status(summary.into());
                 ui.set_index_health(health);
+                m.mark_status_dirty();
                 if !ui.get_watcher_granting() {
                     ui.set_watcher_degraded(degraded);
                     if degraded {
