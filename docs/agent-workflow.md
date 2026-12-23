@@ -30,7 +30,8 @@ Where a change belongs:
 ```bash
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace --all-targets
+cargo test --workspace --lib --bins --tests
+cargo test --workspace --doc
 python3 -m unittest discover -s scripts/tests
 ```
 

@@ -1,9 +1,12 @@
 use super::{AtomicU64, Command, Duration, Kind, Ordering, Path, ScratchDir, fs, kind, run_stdout};
 use std::sync::OnceLock;
+use toge_core::matcher::ContentMatcher;
+use toge_core::query::Query;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 const MAX_COLUMNS: usize = 1_024;
 
+#[derive(Clone)]
 pub(super) struct TextPreview {
     pub lines: Vec<Line>,
     pub source: String,
@@ -13,10 +16,30 @@ pub(super) struct TextPreview {
     pub wrap: bool,
 }
 
+#[derive(Clone)]
 pub(super) struct Line {
     pub number: i32,
     pub text: String,
     pub tokens: Vec<crate::PreviewToken>,
+}
+
+impl TextPreview {
+    pub(super) fn memory(&self) -> usize {
+        self.source.len()
+            + self
+                .lines
+                .iter()
+                .map(|line| {
+                    size_of::<Line>()
+                        + line.text.len()
+                        + line
+                            .tokens
+                            .iter()
+                            .map(|token| size_of::<crate::PreviewToken>() + token.text.len())
+                            .sum::<usize>()
+                })
+                .sum::<usize>()
+    }
 }
 
 pub(super) fn model(lines: Vec<Line>) -> slint::ModelRc<crate::PreviewLine> {
@@ -30,6 +53,36 @@ pub(super) fn model(lines: Vec<Line>) -> slint::ModelRc<crate::PreviewLine> {
             })
             .collect::<Vec<_>>(),
     ))
+}
+
+/// Last line of a text that was cut short, added by the loaders.
+const LIMIT_NOTE: &str = "\n... Preview limited to the first 64 KiB";
+
+/// Number of the first line holding any of the `content:` texts of the query
+/// `raw`, compared as the daemon compares them.
+pub(super) fn first_match(source: &str, raw: &str) -> Option<usize> {
+    let query = Query::parse(raw).ok().filter(Query::filters_content)?;
+    let matchers: Vec<_> = query
+        .content
+        .iter()
+        .map(|text| {
+            ContentMatcher::new(&Query {
+                content: vec![text.clone()],
+                match_case: query.match_case,
+                ..Query::default()
+            })
+        })
+        .collect();
+    source
+        .strip_suffix(LIMIT_NOTE)
+        .unwrap_or(source)
+        .split('\n')
+        .position(|line| {
+            matchers
+                .iter()
+                .any(|matcher| matcher.matches(line.as_bytes()))
+        })
+        .map(|index| index + 1)
 }
 
 fn font_family() -> &'static str {
@@ -313,6 +366,23 @@ mod tests {
         {
             assert!(tokens.iter().any(|token| token.color != tokens[0].color));
         }
+    }
+    #[test]
+    fn content_queries_find_their_first_line() {
+        let text = "Intro\nfn main() {}\r\n// TODO: tidy\n// todo later\nÉté";
+        assert_eq!(first_match(text, "content:todo"), Some(3));
+        assert_eq!(first_match(text, "case: content:todo"), Some(4));
+        assert_eq!(first_match(text, "ext:rs content:\"main() {\""), Some(2));
+        assert_eq!(first_match(text, "content:éTÉ"), Some(5));
+        // The first line with any of several texts.
+        assert_eq!(first_match(text, "content:todo content:intro"), Some(1));
+        for raw in ["", "todo", "content:absent", "content:", "content:\"un"] {
+            assert_eq!(first_match(text, raw), None, "{raw}");
+        }
+        // The note about a cut text is not part of the file.
+        let cut = format!("one\n{LIMIT_NOTE}");
+        assert_eq!(first_match(&cut, "content:preview"), None);
+        assert_eq!(first_match(&cut, "content:one"), Some(1));
     }
     #[test]
     fn plain_text_wraps_and_long_lines_are_bounded() {

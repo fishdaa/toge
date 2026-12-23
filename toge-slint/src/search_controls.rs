@@ -2,9 +2,11 @@
 use slint::ComponentHandle;
 use toge_core::query::{Query, SearchMode};
 
-const PRESETS: [&str; 8] = [
-    "", "file:", "folder:", "audio:", "doc:", "pic:", "video:", "zip:",
+/// In the order of the toolbar's drop-down, where "Custom" follows the last one.
+const PRESETS: [&str; 9] = [
+    "", "file:", "folder:", "audio:", "doc:", "pic:", "video:", "zip:", CODE,
 ];
+const CODE: &str = "ext:rs;ts;tsx;js;jsx;py;go;c;h;cpp;hpp;java;kt;sh;toml;yaml;yml;json;sql;md";
 
 /// Keep quoted values and quoted literal modifiers together while editing.
 fn tokens(raw: &str) -> Vec<&str> {
@@ -138,14 +140,15 @@ fn preset_index(raw: &str) -> i32 {
         .into_iter()
         .filter(|token| modifier(token).is_some_and(|(name, _)| type_filter(&name)))
         .collect();
-    match types.as_slice() {
+    let index = match types.as_slice() {
         [] => 0,
         [token] => PRESETS
             .iter()
             .position(|preset| token.eq_ignore_ascii_case(preset))
-            .map_or(8, |index| i32::try_from(index).unwrap()),
-        _ => 8,
-    }
+            .unwrap_or(PRESETS.len()),
+        _ => PRESETS.len(),
+    };
+    i32::try_from(index).unwrap()
 }
 
 pub fn connect(ui: &crate::AppWindow) {
@@ -238,8 +241,21 @@ mod tests {
         let raw = set_preset(&raw, 0);
         assert_eq!(preset_index(&raw), 0);
         assert!(Query::parse(&raw).unwrap().ext.is_none());
-        assert_eq!(preset_index("ext:pdf"), 8);
-        assert_eq!(set_preset("ext:pdf", 8), "ext:pdf");
+        assert_eq!(preset_index("ext:pdf"), 9);
+        assert_eq!(set_preset("ext:pdf", 9), "ext:pdf");
+    }
+
+    #[test]
+    fn code_preset_is_recognized_and_replaced_as_a_whole() {
+        let raw = set_preset("folder: main", 8);
+        assert_eq!(raw, format!("main {CODE}"));
+        assert_eq!(preset_index(&raw), 8);
+        assert_eq!(preset_index("ext:rs"), 9);
+        assert_eq!(set_preset(&raw, 0), "main");
+        let extensions = Query::parse(&raw).unwrap().ext.unwrap();
+        for extension in ["rs", "tsx", "py", "hpp", "yml", "md"] {
+            assert!(extensions.contains(&extension.into()), "{extension}");
+        }
     }
 
     #[test]
@@ -252,23 +268,25 @@ mod tests {
             ("image.avif", false),
             ("clip.webm", false),
             ("data.zip", false),
+            ("main.rs", false),
         ] {
             index.insert(&format!("/fixture/{name}"), dir);
         }
         for (preset, expected) in [
-            (1, vec![1, 2, 3, 4, 5]),
+            (1, vec![1, 2, 3, 4, 5, 6]),
             (2, vec![0]),
             (3, vec![1]),
             (4, vec![2]),
             (5, vec![3]),
             (6, vec![4]),
             (7, vec![5]),
+            (8, vec![6]),
         ] {
             let raw = set_preset("", preset);
             assert_eq!(match_query(&index, &Query::parse(&raw).unwrap()), expected);
             assert_eq!(
                 match_query(&index, &Query::parse(&set_preset(&raw, 0)).unwrap()).len(),
-                6
+                7
             );
         }
     }

@@ -114,7 +114,7 @@ the window.
 The top toolbar provides:
 
 - **File type filter** (`Everything`, `Files`, `Folders`, `Audio`, `Documents`,
-  `Pictures`, `Video`, and `Archives`; choosing a preset replaces existing
+  `Pictures`, `Video`, `Archives`, and `Code`; choosing a preset replaces existing
   file-type filters while preserving other query terms and quoted literals, and
   custom extension filters appear as `Custom`)
 - **Bookmarks** button to save the current search under a name, apply a saved
@@ -126,8 +126,8 @@ The top toolbar provides:
 - **Options** button (Ctrl+,) to open the tabbed settings window
 
 Matched text is tinted in the Name column, and in the Path column when `path:` is
-part of the search. Only rows on screen are examined, so large result lists scroll
-as before. Regular expression matches are not tinted.
+part of the search, including what a `regex:` search matched. Only rows on screen
+are examined, so large result lists scroll as before.
 
 Alt+Up and Alt+Down in the search field step through the last 50 searches and back
 to what was being typed. Searches are remembered on Enter or after a short pause,
@@ -150,7 +150,8 @@ equivalent query modifiers instead.
 The initial empty query lists indexed entries. Use Up/Down in the table, Enter
 or double-click to open, and Ctrl+L to return to the search field. Right-click a
 row for Open, Open with…, Open folder, Open in terminal, Copy path, Copy filename,
-Cut, Copy, Rename, Delete, Delete permanently, and Exclude folder from index. Ctrl+C copies
+Cut, Copy, Rename, Batch rename (with two or more items highlighted), Delete, Delete
+permanently, Exclude folder from index, and Properties. Ctrl+C copies
 the file, Ctrl+X cuts it, and Ctrl+Shift+C copies its path. Paste files in your file
 manager; Cut moves the source only when pasted. File clipboard formats support
 GNOME and KDE file managers. Shift+arrow, Shift+Home/End and Shift+PageUp/PageDown
@@ -167,6 +168,18 @@ destination, and a successful rename keeps the renamed item selected. After a
 rename, trash, or permanent delete, the daemon re-reads the affected paths, so the list updates even
 without the filesystem watcher. Click **toge** at the top left to open About.
 
+**Properties** (Alt+Enter, also from the search field) shows the current item's name,
+full path, type, size, permissions, owner and group, link target, and created,
+modified, and accessed times. **Compute SHA-256** hashes a file in the background;
+the same button cancels it, then copies the result. For a symbolic link the dialog
+describes the link itself, and the hash is that of the file it points to.
+
+**Batch rename…** replaces text in the names of up to 1,000 highlighted items. The
+text is matched literally, including letter case. The dialog lists every name before
+and after, and does not rename anything while a new name is invalid, already exists,
+or is given to two items. If a rename fails, the earlier ones are undone. Items may
+swap or shift names.
+
 **Open with…** shows the desktop's app chooser through the OpenURI portal, or opens
 the default app when there is no portal. **Open in terminal** starts `$TERMINAL`,
 or else the first installed terminal it knows, in the selected folder or the
@@ -175,8 +188,11 @@ to the excluded folders in `config.toml` and restarts `toged`; undo it in Option
 Folders. It refuses folders that contain an indexed folder or your home folder.
 
 **Export…** in the status bar saves all results, in the order shown, as CSV, TSV or
-JSON to `toge-export-<time>` in your Downloads folder (`XDG_DOWNLOAD_DIR`, or the
-home folder without one). Sizes are in bytes. Times are UTC in CSV and TSV, and
+JSON. The desktop's file chooser (the FileChooser portal) asks where to save.
+Cancelling or closing it, or leaving it open for five minutes, cancels the export and
+writes nothing. Only when the desktop has no reachable file chooser does the file go
+to `toge-export-<time>` in your Downloads folder (`XDG_DOWNLOAD_DIR`, or the home
+folder without one). Only you can read the file. Sizes are in bytes. Times are UTC in CSV and TSV, and
 Unix seconds in JSON.
 
 Dragging files out to other apps is not available: Slint 1.17.1 only supports
@@ -185,11 +201,33 @@ drags within its own windows. Use Copy, then paste in the other app.
 Clicking a row moves keyboard focus to the table. Up/Down, PageUp/PageDown and
 Home/End then move the selection, loading distant rows as needed.
 
-The resizable right pane previews common images, SVG, PDF pages, and DOC,
-DOCX, ODT, and RTF documents. PDFs render at the viewport's physical pixel
+The resizable right pane previews common images, SVG, PDF pages, DOC, DOCX, ODT,
+and RTF documents, folders, and archives. PDFs render at the viewport's physical pixel
 width, including display scaling, and re-render after resizing settles.
 The visible page appears before adjacent pages are prefetched. Scroll through
-pages; there are no zoom or Fit controls.
+pages or use the Previous/Next buttons beside the `Page X / Y` indicator; there
+are no zoom or Fit controls.
+
+A line below images and videos shows the source dimensions (and duration for
+videos), format, and file size. Dimensions are omitted when the renderer does not
+report them, as for SVG.
+
+Folders show how many items, subfolders, and files they contain, the total size of
+the files directly inside, and the children, most recently changed first. At most
+200 entries are read; counts then end in `+`, and "most recent" covers only those.
+Links are listed but not followed.
+
+ZIP, 7z, and TAR archives (plain, gzip, bzip2, xz, or zstd) show the number of
+entries, their unpacked size, and the first 200 entries. Nothing is extracted.
+Compressed TARs are read only as far as needed for those entries.
+
+Each window keeps up to 24 finished previews, within 32 MiB, in memory. Returning
+to an unchanged file shows its preview at once, without the 75 ms wait that lets
+keyboard navigation settle. A changed modification time or size discards the entry.
+Folder listings are refreshed after the cached one appears. Videos are not cached.
+
+With a `content:` search, a text preview scrolls to the first matching line, tints
+it, and names its number above the text. Only the previewed part of the file counts.
 
 Text and code show line numbers and preserve indentation. Code starts with
 wrapping off and supports horizontal scrolling; prose starts with wrapping on.
@@ -220,7 +258,9 @@ be at least as wide as the viewport. Toge reads this cache without modifying it.
 
 Previews use installed tools:
 
-- Images: FFmpeg (`ffprobe` and `ffmpeg`), then ImageMagick (`magick` or
+- PNG, JPEG, GIF, WebP, and BMP images: decoded in the app, without any tool. Files
+  that fail to decode go to the tools below.
+- Other images: FFmpeg (`ffprobe` and `ffmpeg`), then ImageMagick (`magick` or
   `convert`) or GraphicsMagick (`gm`).
 - SVG: `resvg` or `rsvg-convert` first, then the image backends.
 - Video stills: FFmpeg decodes the first frame, then five samples once, within 640 × 640 pixels, and
@@ -235,6 +275,8 @@ Previews use installed tools:
 - Office text when page rendering is unavailable: Python 3's standard library,
   then `unzip` with `xmllint` for DOCX/ODT; `catdoc` for DOC/RTF.
 - Sheet data: Python 3's standard library.
+- ZIP and TAR listings: Python 3's standard library (with `zstd` for `.tar.zst`),
+  then `unzip` or `tar`. 7z listings: 7-Zip (`7z`, `7zz`, or `7za`).
 - Code colors: optional `bat` or `batcat`; no Rust syntax-parser dependency.
   Fontconfig (`fc-match`) selects the installed monospace font.
 

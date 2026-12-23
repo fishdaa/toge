@@ -187,6 +187,44 @@ fn create(dir: &Path, stamp: &str, extension: &str) -> io::Result<(PathBuf, File
     Err(io::Error::from(io::ErrorKind::AlreadyExists))
 }
 
+/// The name offered in the desktop's file chooser.
+pub fn suggested_name(format: Format) -> String {
+    let stamp = timestamp(OffsetDateTime::now_utc().unix_timestamp());
+    format!("toge-export-{stamp}.{}", format.extension())
+}
+
+/// Where an export goes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Destination {
+    /// A new file in this folder.
+    Folder(PathBuf),
+    /// This file. The file chooser already asked before replacing one.
+    File(PathBuf),
+}
+
+impl Destination {
+    /// Create the file to write, and say where it belongs once complete.
+    fn create(&self, extension: &str) -> io::Result<(PathBuf, PathBuf, File)> {
+        let stamp = timestamp(OffsetDateTime::now_utc().unix_timestamp());
+        match self {
+            Self::Folder(folder) => {
+                let (path, file) = create(folder, &stamp, extension)?;
+                Ok((path.clone(), path, file))
+            }
+            Self::File(path) => {
+                if path.is_dir() {
+                    return Err(io::Error::from(io::ErrorKind::IsADirectory));
+                }
+                // Written beside its destination, so that a failed export
+                // leaves a file that is being replaced alone.
+                let folder = path.parent().unwrap_or(Path::new("/"));
+                let (partial, file) = create(folder, &stamp, "part")?;
+                Ok((partial, path.clone(), file))
+            }
+        }
+    }
+}
+
 /// Write every row of the session. `None` means that the results were rebuilt
 /// midway, so that the rows written so far do not belong together.
 fn write_rows<S: Read + Write>(
@@ -226,23 +264,26 @@ fn write_rows<S: Read + Write>(
     Ok(Some(written))
 }
 
-/// Export the session's results, in their current order, to a new file in
-/// `dir`. Returns its path and the number of rows. No file is left on failure.
+/// Export the session's results, in their current order, to `destination`.
+/// Returns the file's path and the number of rows. The file is only readable by
+/// its owner, and no new file is left on failure.
 pub fn export<S: Read + Write>(
     session: &mut SessionClient<S>,
-    dir: &Path,
+    destination: &Destination,
     format: Format,
     size_indexed: bool,
     current: impl Fn() -> bool,
 ) -> io::Result<(PathBuf, usize)> {
-    let stamp = timestamp(OffsetDateTime::now_utc().unix_timestamp());
-    let (path, mut file) = create(dir, &stamp, format.extension())?;
+    let (written, path, mut file) = destination.create(format.extension())?;
     let result = (|| {
         for _ in 0..ATTEMPTS {
             file.set_len(0)?;
             file.seek(SeekFrom::Start(0))?;
             let mut out = BufWriter::new(&mut file);
             if let Some(rows) = write_rows(session, &mut out, format, size_indexed, &current)? {
+                if written != path {
+                    std::fs::rename(&written, &path)?;
+                }
                 return Ok(rows);
             }
         }
@@ -253,7 +294,7 @@ pub fn export<S: Read + Write>(
     match result {
         Ok(rows) => Ok((path, rows)),
         Err(error) => {
-            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(&written);
             Err(error)
         }
     }
@@ -384,11 +425,55 @@ mod tests {
         SessionClient::open(client, open).unwrap()
     }
 
+    fn folder(dir: &tempfile::TempDir) -> Destination {
+        Destination::Folder(dir.path().to_path_buf())
+    }
+
+    #[test]
+    fn a_chosen_file_is_replaced_only_by_a_complete_export() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let chosen = dir.path().join("my results.csv");
+        std::fs::write(&chosen, "old").unwrap();
+        let destination = Destination::File(chosen.clone());
+        let mut session = serve(2500, 0);
+        assert!(export(&mut session, &destination, Format::Csv, true, || false).is_err());
+        assert_eq!(std::fs::read_to_string(&chosen).unwrap(), "old");
+        let (path, rows) = export(&mut session, &destination, Format::Csv, true, || true).unwrap();
+        assert_eq!((path, rows), (chosen.clone(), 2500));
+        assert_eq!(
+            std::fs::read_to_string(&chosen).unwrap().lines().count(),
+            2501
+        );
+        let mode = std::fs::metadata(&chosen).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        // The partial file is gone.
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        assert!(
+            export(
+                &mut session,
+                &Destination::File(dir.path().into()),
+                Format::Csv,
+                true,
+                || true
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn suggested_names_carry_the_time_and_format() {
+        let name = suggested_name(Format::Tsv);
+        let (stem, extension) = name.rsplit_once('.').unwrap();
+        assert!(stem.starts_with("toge-export-2") && extension == "tsv");
+        assert!(!name.contains(['/', ' ', ':']));
+    }
+
     #[test]
     fn export_restarts_after_a_rebuild_and_writes_every_row_once() {
         let dir = tempfile::tempdir().unwrap();
         let mut session = serve(2500, 1);
-        let (path, rows) = export(&mut session, dir.path(), Format::Csv, true, || true).unwrap();
+        let (path, rows) = export(&mut session, &folder(&dir), Format::Csv, true, || true).unwrap();
         assert_eq!(rows, 2500);
         let text = std::fs::read_to_string(path).unwrap();
         assert_eq!(text.lines().count(), 2501);
@@ -401,15 +486,15 @@ mod tests {
     fn failed_exports_leave_no_file() {
         let dir = tempfile::tempdir().unwrap();
         let mut session = serve(2500, usize::MAX);
-        let error = export(&mut session, dir.path(), Format::Json, true, || true).unwrap_err();
+        let error = export(&mut session, &folder(&dir), Format::Json, true, || true).unwrap_err();
         assert!(error.to_string().contains("keep changing"));
-        let error = export(&mut session, dir.path(), Format::Json, true, || false).unwrap_err();
+        let error = export(&mut session, &folder(&dir), Format::Json, true, || false).unwrap_err();
         assert!(error.to_string().contains("search changed"));
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
         assert!(
             export(
                 &mut session,
-                &dir.path().join("no"),
+                &Destination::Folder(dir.path().join("no")),
                 Format::Csv,
                 true,
                 || true

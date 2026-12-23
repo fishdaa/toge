@@ -28,6 +28,11 @@ const NAMES: &[&str] = &[
     "batcat",
     "python3",
     "unzip",
+    "tar",
+    "zstd",
+    "7z",
+    "7zz",
+    "7za",
     "xmllint",
     "catdoc",
 ];

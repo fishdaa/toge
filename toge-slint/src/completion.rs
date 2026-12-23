@@ -95,6 +95,7 @@ const FILTERS: &[Filter] = &[
     ),
     filter("path", "Text anywhere in the path", &[]),
     filter("parent", "Directly inside a folder", &[]),
+    filter("content", "Text inside files", &[]),
     filter(
         "depth",
         "Number of parent folders",
@@ -290,6 +291,7 @@ mod tests {
         assert_eq!(labels("DE"), ["depth:"]);
         assert_eq!(labels("pa"), ["path:", "parent:"]);
         assert_eq!(labels("report fi"), ["file:"]);
+        assert_eq!(labels("con"), ["content:"]);
         assert!(labels("report ").is_empty());
         assert!(labels("fishing").is_empty());
     }
@@ -299,6 +301,9 @@ mod tests {
         let dates = labels("dm:");
         assert_eq!(dates[..2], ["dm:today", "dm:yesterday"]);
         assert_eq!(labels("dm:to"), ["dm:today"]);
+        assert_eq!(labels("dm:this"), ["dm:thisweek", "dm:thismonth"]);
+        assert_eq!(labels("dm:last"), ["dm:lastweek", "dm:lastmonth"]);
+        assert!(labels("content:").is_empty());
         assert!(labels("dm:today").is_empty());
         assert_eq!(
             labels("sort:mod"),
@@ -321,7 +326,7 @@ mod tests {
         }
         for name in [
             "ext", "dm", "size", "sort", "path", "parent", "depth", "attrib", "folder", "file",
-            "case", "ww", "regex", "audio", "doc", "pic", "video", "zip",
+            "case", "ww", "regex", "content", "audio", "doc", "pic", "video", "zip",
         ] {
             assert!(labels(name).contains(&format!("{name}:")), "{name}");
         }

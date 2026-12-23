@@ -39,10 +39,20 @@ def needs(*tools):
     return unittest.skipIf(missing, f"missing {', '.join(missing)}")
 
 
+class CommandError(subprocess.CalledProcessError):
+    def __str__(self):
+        return f"{super().__str__()}\nstdout:\n{self.stdout}\nstderr:\n{self.stderr}"
+
+
 def run(*args, **kwargs):
-    return subprocess.run(
-        [str(arg) for arg in args], check=True, capture_output=True, text=True, **kwargs
+    result = subprocess.run(
+        [str(arg) for arg in args], capture_output=True, text=True, **kwargs
     )
+    if result.returncode != 0:
+        raise CommandError(
+            result.returncode, [str(arg) for arg in args], result.stdout, result.stderr
+        )
+    return result
 
 
 def workspace_version():
@@ -122,9 +132,20 @@ class PackagingTest(unittest.TestCase):
         self.root = pathlib.Path(self.tmp.name)
         self.bin = self.root / "bin"
         self.bin.mkdir()
-        # Real ELF files, because dpkg-shlibdeps inspects them.
-        for name in ("toge", "toged", "toge-slint"):
-            shutil.copy(shutil.which("env"), self.bin / name)
+        # Real dynamically linked ELF binaries so dpkg-shlibdeps, rpmbuild
+        # %check (`--version`), and AppImage execution work regardless of
+        # whether the host's coreutils uses multicall argv[0] dispatch.
+        compiler = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+        if compiler:
+            src = self.root / "fixture.c"
+            src.write_text('#include <stdio.h>\nint main(void) { puts("toge-test-fixture"); return 0; }\n')
+            base = self.root / "fixture-bin"
+            run(compiler, src, "-o", base)
+            for name in ("toge", "toged", "toge-slint"):
+                shutil.copy(base, self.bin / name)
+        else:
+            for name in ("toge", "toged", "toge-slint"):
+                shutil.copy(shutil.which("env"), self.bin / name)
 
     def files_below(self, root):
         return {str(p.relative_to(root)) for p in root.rglob("*") if p.is_file()}
@@ -216,6 +237,92 @@ class PackagingTest(unittest.TestCase):
         expected = {f"{p}.gz" if p.endswith("toge.1") else p for p in INSTALLED}
         expected |= {"usr/share/doc/toge/copyright", "usr/share/doc/toge/changelog.gz"}
         self.assertEqual(self.files_below(self.root / "x"), expected)
+
+    @needs("rpmbuild", "rpm", "desktop-file-validate")
+    def test_rpm_packages_prebuilt_binaries(self):
+        out = self.root / "out"
+        run(PACKAGING / "rpm/build-rpm.sh", self.bin, out)
+        (rpm,) = out.glob("*.rpm")
+        version = workspace_version().replace("-", "~")
+        self.assertEqual(rpm.name, f"toge-{version}-1.{os.uname().machine}.rpm")
+        files = run("rpm", "-qpl", rpm).stdout.splitlines()
+        listed = {path.lstrip("/").removesuffix(".gz") for path in files}
+        self.assertLessEqual(INSTALLED, listed)
+        self.assertIn("libc.so.6", run("rpm", "-qp", "--requires", rpm).stdout)
+
+    @unittest.skipUnless(os.environ.get("APPIMAGETOOL"), "APPIMAGETOOL is not set")
+    def test_appimage_builds_and_runs(self):
+        out = self.root / "out"
+        run(PACKAGING / "appimage/build-appimage.sh", self.bin, out)
+        (image,) = out.glob("*.AppImage")
+        self.assertEqual(image.name, f"toge-{workspace_version()}-{os.uname().machine}.AppImage")
+        env = {**os.environ, "APPIMAGE_EXTRACT_AND_RUN": "1"}
+        out_text = run(image, "--version", env=env).stdout
+        self.assertTrue(
+            "toge-test-fixture" in out_text or "coreutils" in out_text,
+            f"unexpected --version output: {out_text!r}",
+        )
+
+    def fake_repo(self, *names):
+        """A checkout whose package builders are stubs writing one named file."""
+        repo = self.root / "repo"
+        script = repo / "scripts/release/package-native.sh"
+        script.parent.mkdir(parents=True)
+        shutil.copy(REPO / "scripts/release/package-native.sh", script)
+        for builder, name in zip(
+            ("deb/build-deb.sh", "rpm/build-rpm.sh", "appimage/build-appimage.sh"), names
+        ):
+            path = repo / "packaging" / builder
+            path.parent.mkdir(parents=True)
+            command = f'echo "$1" >"$2/{name}"' if name else ":"
+            path.write_text(f'#!/bin/sh\nmkdir -p "$2"\n{command}\n')
+            path.chmod(0o755)
+        return repo, script
+
+    def test_native_packages_get_verifiable_checksums(self):
+        names = ("toge_1.0.0_amd64.deb", "toge-1.0.0-1.x86_64.rpm", "toge-1.0.0-x86_64.AppImage")
+        repo, script = self.fake_repo(*names)
+        (repo / "dist").mkdir()
+        (repo / "dist/toge-v1.0.0-linux-x86_64.tar.gz").touch()
+        run(script, env={**os.environ, "APPIMAGETOOL": "unused"})
+        expected = {*names, *(f"{name}.sha256" for name in names)}
+        expected.add("toge-v1.0.0-linux-x86_64.tar.gz")
+        self.assertEqual(self.files_below(repo / "dist"), expected)
+        for name in names:
+            run("sha256sum", "-c", f"{name}.sha256", cwd=repo / "dist")
+
+    def test_native_packaging_fails_when_a_package_is_missing(self):
+        _, script = self.fake_repo("toge.deb", None, "toge.AppImage")
+        with self.assertRaises(subprocess.CalledProcessError):
+            run(script, env={**os.environ, "APPIMAGETOOL": "unused"})
+
+    def fetch_appimagetool(self, machine):
+        """Run the fetch script with stub `curl` and `uname` commands."""
+        stubs = self.root / "stubs"
+        stubs.mkdir()
+        for name, body in (
+            ("uname", f"echo {machine}"),
+            ("curl", 'while [ "$1" != -o ]; do shift; done; echo tampered >"$2"'),
+        ):
+            (stubs / name).write_text(f"#!/bin/sh\n{body}\n")
+            (stubs / name).chmod(0o755)
+        return subprocess.run(
+            [PACKAGING / "appimage/fetch-appimagetool.sh", self.root / "tools"],
+            env={**os.environ, "PATH": f"{stubs}:{os.environ['PATH']}"},
+            capture_output=True,
+            text=True,
+        )
+
+    def test_fetched_appimagetool_must_match_its_checksum(self):
+        result = self.fetch_appimagetool("aarch64")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("FAILED", result.stderr + result.stdout)
+        self.assertFalse((self.root / "tools").exists())
+
+    def test_fetching_appimagetool_rejects_unknown_architectures(self):
+        result = self.fetch_appimagetool("riscv64")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("no pinned appimagetool for riscv64", result.stderr)
 
 
 class SyntaxTest(unittest.TestCase):

@@ -2,6 +2,10 @@
 #
 # The build downloads crates from crates.io, so it needs network access
 # (for example `mock --enable-network` or COPR's "Enable internet access").
+#
+# `--with prebuilt` packages existing binaries instead; packaging/rpm/build-rpm.sh
+# uses it and defines toge_root (the checkout) and toge_bin_dir.
+%bcond_with prebuilt
 
 # The release profile carries no debug information to split out.
 %global debug_package %{nil}
@@ -12,15 +16,19 @@ Release:        1%{?dist}
 Summary:        Fast local file search with a daemon, CLI, and desktop client
 License:        Apache-2.0
 URL:            https://github.com/fishdaa/toge
+%if %{without prebuilt}
 Source0:        %{url}/archive/refs/tags/v%{version}/%{name}-%{version}.tar.gz
+%endif
 ExclusiveArch:  x86_64 aarch64
 
+%if %{without prebuilt}
 BuildRequires:  cargo >= 1.92
 BuildRequires:  rust >= 1.92
 BuildRequires:  gcc
 BuildRequires:  desktop-file-utils
 BuildRequires:  pkgconfig(fontconfig)
 BuildRequires:  pkgconfig(xkbcommon)
+%endif
 
 # Loaded at run time by the desktop client, so not detected automatically.
 Requires:       libwayland-client
@@ -43,13 +51,21 @@ Toge indexes local files in a background daemon and searches them instantly
 from a command line client or a Slint desktop client.
 
 %prep
+%if %{with prebuilt}
+%setup -q -c -T
+cp -R "%{toge_root}/packaging" .
+cp "%{toge_root}/LICENSE" "%{toge_root}/README.md" "%{toge_root}/CHANGELOG.md" .
+%else
 %autosetup
+%endif
 
 %build
+%if %{without prebuilt}
 cargo build --release --locked --target-dir target -p toge -p toged -p toge-slint
+%endif
 
 %install
-sh packaging/install-files.sh %{buildroot} target/release %{_prefix}
+sh packaging/install-files.sh %{buildroot} "%{?toge_bin_dir}%{!?toge_bin_dir:target/release}" %{_prefix}
 
 %check
 desktop-file-validate %{buildroot}%{_datadir}/applications/toge.desktop

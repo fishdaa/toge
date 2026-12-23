@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Stage dist/Toge.AppDir from already built release binaries and turn it into an
-# AppImage. Set APPIMAGETOOL to use an appimagetool that is not on PATH.
+# AppImage. Set APPIMAGETOOL to use an appimagetool that is not on PATH, and
+# APPIMAGE_RUNTIME to embed a local runtime instead of downloading the latest.
+# fetch-appimagetool.sh downloads pinned copies of both.
 
 set -euo pipefail
 
@@ -35,4 +37,8 @@ ln -s toge.svg "$appdir/.DirIcon"
 
 version="$(sed -n 's/^version = "\(.*\)"/\1/p' "$root/Cargo.toml" | head -n1)"
 arch="$(uname -m)"
-ARCH="$arch" "$tool" "$appdir" "$out_dir/toge-${version}-${arch}.AppImage"
+args=()
+[[ -z "${APPIMAGE_RUNTIME:-}" ]] || args+=(--runtime-file "$APPIMAGE_RUNTIME")
+# appimagetool is an AppImage itself; extracting it avoids needing FUSE, which
+# CI runners and containers lack.
+ARCH="$arch" APPIMAGE_EXTRACT_AND_RUN=1 "$tool" "${args[@]}" "$appdir" "$out_dir/toge-${version}-${arch}.AppImage"

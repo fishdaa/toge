@@ -10,7 +10,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 
-mod fuzzy;
+pub(crate) mod fuzzy;
 
 struct CompiledTerms {
     items: Vec<CompiledTerm>,
@@ -179,6 +179,14 @@ enum CompiledTerm {
     Or(Vec<CompiledTerm>),
 }
 
+/// Compile a regex term, or `None` if it is invalid.
+pub(crate) fn term_regex(pattern: &str, match_case: bool) -> Option<Regex> {
+    RegexBuilder::new(pattern)
+        .case_insensitive(!match_case)
+        .build()
+        .ok()
+}
+
 // Case-insensitive needles are lowercased once here rather than per entry.
 fn compile_terms(terms: &[TextTerm], match_case: bool) -> Vec<CompiledTerm> {
     let cased = |text: &String| {
@@ -194,9 +202,7 @@ fn compile_terms(terms: &[TextTerm], match_case: bool) -> Vec<CompiledTerm> {
             TextTerm::Substring(s) => CompiledTerm::Substring(cased(s)),
             TextTerm::Wildcard(p) => CompiledTerm::Wildcard(cased(p)),
             TextTerm::Regex(p) => CompiledTerm::Regex(
-                RegexBuilder::new(p)
-                    .case_insensitive(!match_case)
-                    .build()
+                term_regex(p, match_case)
                     .expect("regex patterns should be validated during query parsing"),
             ),
             TextTerm::Fuzzy(s) => CompiledTerm::Fuzzy(Box::new(FuzzyNeedle::new(&cased(s)))),
@@ -251,11 +257,40 @@ impl QueryMatcher {
     }
 }
 
+/// Tests file contents against the `content:` texts of a query. Works on bytes,
+/// so text in another encoding still matches where it is ASCII. Letter case is
+/// ignored, for every script, unless the query matches case.
+pub struct ContentMatcher {
+    needles: Vec<regex::bytes::Regex>,
+}
+
+impl ContentMatcher {
+    pub fn new(query: &Query) -> Self {
+        let needles = query
+            .content
+            .iter()
+            .map(|text| {
+                regex::bytes::RegexBuilder::new(&regex::escape(text))
+                    .case_insensitive(!query.match_case)
+                    .build()
+                    .expect("content texts should be length-checked during query parsing")
+            })
+            .collect();
+        Self { needles }
+    }
+
+    /// Whether `contents` holds every text.
+    pub fn matches(&self, contents: &[u8]) -> bool {
+        self.needles.iter().all(|needle| needle.is_match(contents))
+    }
+}
+
 /// Lazily yield matching IDs in index order, using memory independent of index size.
 /// This scans entries rather than materializing trigram candidates. Dropping the
 /// iterator cancels the scan. Metadata is read as stored in the index.
 /// Duplicate filters (`dupe:`, `sizedupe:`) have to see every match before
 /// yielding any, so those queries collect their matches up front.
+/// `content:` is not applied; see [`ContentMatcher`].
 pub fn iter_query<'a>(index: &'a Index, query: &Query) -> impl Iterator<Item = u32> + 'a {
     let (collected, scan) = if query.filters_duplicates() {
         (match_query(index, query), None)
@@ -744,7 +779,7 @@ fn word_spans(text: &str) -> impl Iterator<Item = &str> {
         .filter(|word| !word.is_empty())
 }
 
-fn is_word_char(ch: char) -> bool {
+pub(crate) fn is_word_char(ch: char) -> bool {
     ch.is_alphanumeric() || ch == '_'
 }
 

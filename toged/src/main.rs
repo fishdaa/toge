@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuar
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 use toge_core::config::Config;
+use toge_core::highlight::Highlighter;
 use toge_core::index::{Entry, EntryRef, Index, Metadata, entry_id};
 use toge_core::ipc::{
     DaemonStatus, MAX_IPC_MESSAGE_SIZE, MAX_STREAM_FRAME_SIZE, QueryRequest, Request, Response,
@@ -31,7 +32,10 @@ use toge_core::walker::{
     walk,
 };
 
+mod content;
 mod session;
+
+use content::match_contents;
 
 /// Daemon state shared by every connection and background thread.
 ///
@@ -70,6 +74,14 @@ impl Daemon {
         }
     }
 
+    /// Let `content:` searches read files below `roots`, as configured and as
+    /// resolved. Without this they read none.
+    fn with_roots(mut self, roots: &[PathBuf]) -> Self {
+        let roots: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
+        self.index.roots = with_resolved(&roots);
+        self
+    }
+
     fn status(&self) -> MutexGuard<'_, StatusState> {
         self.status.lock().unwrap()
     }
@@ -95,6 +107,8 @@ struct IndexState {
 struct IndexLock {
     state: RwLock<IndexState>,
     count: AtomicUsize,
+    /// The directories `content:` searches may read below.
+    roots: Vec<PathBuf>,
 }
 
 /// Exclusive access to the index; publishes the entry count when dropped.
@@ -133,6 +147,7 @@ impl IndexLock {
                 orders: Mutex::new(OrderCache::default()),
                 generation: 0,
             }),
+            roots: Vec::new(),
         }
     }
 
@@ -922,7 +937,15 @@ fn mark_watcher_ready(daemon: &Daemon, watcher_status: WatcherStatus, log_messag
     append_watcher_log(&mut st, log_message);
 }
 
-fn handle_request(req: Request, state_dir: &Path, config: &Config, daemon: &Daemon) -> Response {
+/// Answer a request that takes a single response. `client` is watched during
+/// long scans, which stop once it hangs up.
+fn handle_request(
+    req: Request,
+    state_dir: &Path,
+    config: &Config,
+    daemon: &Daemon,
+    client: Option<&UnixStream>,
+) -> Response {
     match req {
         Request::Flush => {
             let state = daemon.index.read();
@@ -958,7 +981,7 @@ fn handle_request(req: Request, state_dir: &Path, config: &Config, daemon: &Daem
             if !daemon.is_ready() {
                 return Response::Error("daemon not ready".into());
             }
-            handle_query(&daemon.index, &q, config.index_size)
+            handle_query(&daemon.index, &q, config.index_size, client)
         }
         Request::StreamQuery(_)
         | Request::OpenSession(_)
@@ -970,13 +993,33 @@ fn handle_request(req: Request, state_dir: &Path, config: &Config, daemon: &Daem
     }
 }
 
-fn handle_query(index_lock: &IndexLock, q: &QueryRequest, index_size: bool) -> Response {
+fn handle_query(
+    index_lock: &IndexLock,
+    q: &QueryRequest,
+    index_size: bool,
+    client: Option<&UnixStream>,
+) -> Response {
     let query = match parse_query(&q.raw, index_size) {
         Ok(query) => query,
         Err(e) => return Response::Error(e),
     };
 
-    let (state, ids) = prepare_query_ids(index_lock, &query, index_size, true);
+    let (state, ids) = if query.filters_content() {
+        match match_contents(
+            index_lock,
+            &query,
+            index_size,
+            true,
+            client,
+            0,
+            &mut |_, _| Ok(()),
+        ) {
+            Ok(matches) => (matches.state, matches.ids),
+            Err(e) => return Response::Error(e.to_string()),
+        }
+    } else {
+        prepare_query_ids(index_lock, &query, index_size, true)
+    };
     let index = &state.index;
 
     let total = ids.len();
@@ -986,9 +1029,10 @@ fn handle_query(index_lock: &IndexLock, q: &QueryRequest, index_size: bool) -> R
     let end = offset.saturating_add(q.max_results).min(total);
     let page = &ids[offset..end];
 
+    let highlighter = q.highlight.then(|| Highlighter::new(&query));
     let rows = page
         .iter()
-        .map(|&id| result_row(index.entry(id), &query, q.highlight))
+        .map(|&id| result_row(index.entry(id), highlighter.as_ref()))
         .collect();
 
     Response::Results(ResultsResponse {
@@ -1072,7 +1116,7 @@ fn refresh_copy(
 }
 
 /// Match and sort `query`, returning the IDs with the shared index lock they
-/// are valid under.
+/// are valid under. Does not apply `content:`, which [`match_contents`] adds.
 fn prepare_query_ids<'a>(
     index_lock: &'a IndexLock,
     query: &Query,
@@ -1147,12 +1191,11 @@ fn missing_query_dates(entry: &Entry, query: &Query) -> bool {
         || (query.date_accessed.is_some() && entry.accessed == 0)
 }
 
-fn result_row(entry: EntryRef<'_>, query: &Query, highlight: bool) -> ResultRow {
+fn result_row(entry: EntryRef<'_>, highlighter: Option<&Highlighter>) -> ResultRow {
     let path = entry.path();
-    let display_path = if highlight && !query.terms.is_empty() {
-        highlight_path(&path, query)
-    } else {
-        path
+    let display_path = match highlighter {
+        Some(highlighter) => highlight_path(&path, highlighter),
+        None => path,
     };
     ResultRow {
         path: display_path,
@@ -1295,13 +1338,15 @@ fn stream_results(
         }
     };
     let matcher = QueryMatcher::new(query.clone());
+    let highlighter = request.query.highlight.then(|| Highlighter::new(&query));
     let needs_dates = query.date_modified.is_some()
         || query.date_created.is_some()
         || query.date_accessed.is_some();
     // Sorted streams already hold only matches, and so do streams of
-    // duplicates, which are only known once every match has been seen.
+    // duplicates, which are only known once every match has been seen, and
+    // of contents, which are not read under the lock.
     let sorted = request.order == StreamOrder::Sorted;
-    let matched = sorted || query.filters_duplicates();
+    let matched = sorted || query.filters_duplicates() || query.filters_content();
     let mut summary = StreamSummary {
         id: request.query.id,
         total_count: 0,
@@ -1310,11 +1355,24 @@ fn stream_results(
     };
     let mut budget = STREAM_LOCK_BUDGET;
     let (mut cursor, mut epoch, mut count) = {
-        let started = Instant::now();
+        let mut started = Instant::now();
         // Index-order streams visit only trigram/extension candidates when
         // the query has a selective seed; posting lists are sorted, so order
         // holds. Otherwise every slot is scanned without an ID buffer.
-        let (state, ids) = if matched {
+        let (state, ids) = if query.filters_content() {
+            let matches = match_contents(
+                index_lock,
+                &query,
+                index_size,
+                sorted,
+                Some(stream),
+                0,
+                &mut |_, _| Ok(()),
+            )?;
+            // Reading files took no lock time.
+            started = Instant::now();
+            (matches.state, Some(matches.ids))
+        } else if matched {
             let (state, ids) = prepare_query_ids(index_lock, &query, index_size, sorted);
             (state, Some(ids))
         } else {
@@ -1388,11 +1446,7 @@ fn stream_results(
                 {
                     continue;
                 }
-                rows.push(result_row(
-                    index.view(&entry),
-                    &query,
-                    request.query.highlight,
-                ));
+                rows.push(result_row(index.view(&entry), highlighter.as_ref()));
                 summary.returned_count += 1;
                 if rows.len() == STREAM_BATCH_SIZE {
                     break;
@@ -1437,50 +1491,9 @@ fn handle_stream_request(
     stream_results(stream, request, &daemon.index, config.index_size)
 }
 
-fn highlight_path(path: &str, query: &Query) -> String {
-    let name = path.rsplit('/').next().unwrap_or(path);
-    let parent_end = path.len().saturating_sub(name.len());
-    let parent = &path[..parent_end];
-
-    let mut name_lower = String::with_capacity(name.len());
-    let mut byte_to_orig: Vec<(usize, usize)> = Vec::with_capacity(name.len());
-    for (orig_start, ch) in name.char_indices() {
-        let orig_end = orig_start + ch.len_utf8();
-        for lower_ch in ch.to_lowercase() {
-            let mut buf = [0u8; 4];
-            let encoded = lower_ch.encode_utf8(&mut buf);
-            name_lower.push_str(encoded);
-            for _ in 0..encoded.len() {
-                byte_to_orig.push((orig_start, orig_end));
-            }
-        }
-    }
-
-    let mut ranges = Vec::new();
-    for needle in query.terms.iter().flat_map(term_needles) {
-        if needle.is_empty() {
-            continue;
-        }
-        let needle_lower = needle.to_lowercase();
-        if needle_lower.is_empty() {
-            continue;
-        }
-        for (pos, matched) in name_lower.match_indices(&needle_lower) {
-            let end_byte = pos + matched.len();
-            if pos < byte_to_orig.len() && end_byte > pos && end_byte <= byte_to_orig.len() {
-                let orig_start = byte_to_orig[pos].0;
-                let orig_end = byte_to_orig[end_byte - 1].1;
-                ranges.push((orig_start, orig_end));
-            }
-        }
-    }
-
-    let highlighted = apply_highlight_ranges(name, &mut ranges);
-    if highlighted == name {
-        path.to_string()
-    } else {
-        format!("{parent}{highlighted}")
-    }
+/// `path` with the parts that matched the query between `*`s.
+fn highlight_path(path: &str, highlighter: &Highlighter) -> String {
+    apply_highlight_ranges(path, &mut highlighter.spans(path, true))
 }
 
 fn apply_highlight_ranges(text: &str, ranges: &mut [(usize, usize)]) -> String {
@@ -1519,32 +1532,6 @@ fn apply_highlight_ranges(text: &str, ranges: &mut [(usize, usize)]) -> String {
     }
     result.push_str(&text[last..]);
     result
-}
-
-fn term_needles(term: &toge_core::query::TextTerm) -> Vec<String> {
-    match term {
-        toge_core::query::TextTerm::Substring(s) | toge_core::query::TextTerm::Fuzzy(s) => {
-            vec![s.clone()]
-        }
-        toge_core::query::TextTerm::Wildcard(p) => {
-            let clean: String = p.chars().filter(|c| *c != '*' && *c != '?').collect();
-            if clean.is_empty() {
-                Vec::new()
-            } else {
-                vec![clean]
-            }
-        }
-        toge_core::query::TextTerm::Regex(p) => {
-            let clean: String = p.chars().filter(|c| c.is_alphanumeric()).collect();
-            if clean.is_empty() {
-                Vec::new()
-            } else {
-                vec![clean]
-            }
-        }
-        toge_core::query::TextTerm::Not(_) => Vec::new(),
-        toge_core::query::TextTerm::Or(items) => items.iter().flat_map(term_needles).collect(),
-    }
 }
 
 fn sort_params(sort: toge_core::query::Sort) -> (SortKey, bool) {
@@ -1595,6 +1582,13 @@ fn write_response(stream: &mut UnixStream, resp: &Response) -> io::Result<()> {
     Ok(())
 }
 
+/// Whether `req` is a single-response query that reads file contents.
+fn scans_contents(req: &Request) -> bool {
+    // The text check spares other queries from being parsed twice.
+    matches!(req, Request::Query(q) if q.raw.to_ascii_lowercase().contains("content:")
+        && Query::parse(&q.raw).is_ok_and(|query| query.filters_content()))
+}
+
 fn serve(
     state_dir: &Path,
     config_dir: &Path,
@@ -1641,16 +1635,16 @@ fn serve(
         let daemon = Arc::clone(daemon);
         // Sessions stay open until the client leaves, and streams wait on
         // their reader, so Quit shuts their sockets down to unblock them;
-        // other requests finish on their own.
-        let session_socket = matches!(
+        // `content:` scans may run for minutes. Other requests finish on
+        // their own.
+        let interruptible = matches!(
             req,
             Request::OpenSession(_)
                 | Request::OpenSessionPreview(_)
                 | Request::OpenSessionPage { .. }
                 | Request::StreamQuery(_)
-        )
-        .then(|| s.try_clone().ok())
-        .flatten();
+        ) || scans_contents(&req);
+        let session_socket = interruptible.then(|| s.try_clone().ok()).flatten();
         let handle = thread::spawn(move || match req {
             Request::StreamQuery(request) => {
                 // Transport failures close the connection. EOF without Done
@@ -1668,7 +1662,7 @@ fn serve(
                 let _ = session::serve_session_with_page(&mut s, &open, &env, &daemon, rows);
             }
             req => {
-                let resp = handle_request(req, &state_dir, &config, &daemon);
+                let resp = handle_request(req, &state_dir, &config, &daemon, Some(&s));
                 let _ = write_response(&mut s, &resp);
             }
         });
@@ -1730,18 +1724,6 @@ fn main() {
         let _ = fs::remove_file(state_dir.join("index.bin"));
     }
 
-    let daemon = Arc::new(Daemon::new(
-        Index::new(),
-        DaemonStatus::Starting,
-        "Initializing daemon",
-    ));
-
-    {
-        let mut st = daemon.status();
-        st.status = DaemonStatus::LoadingConfig;
-        st.status_message = "Loading configuration".to_string();
-    }
-
     let mut config = config_path
         .as_deref()
         .map_or_else(
@@ -1752,11 +1734,12 @@ fn main() {
     // Folder sizes are sums of file sizes, so they need those indexed.
     config.index_size |= config.index_folder_sizes;
 
-    {
-        let mut st = daemon.status();
-        st.status = DaemonStatus::LoadingIndex;
-        st.status_message = "Checking for cached index".to_string();
-    }
+    let daemon = Daemon::new(
+        Index::new(),
+        DaemonStatus::LoadingIndex,
+        "Checking for cached index",
+    );
+    let daemon = Arc::new(daemon.with_roots(&discover_roots(&config)));
 
     let socket = socket_path.unwrap_or_else(|| state_dir.join("toged.sock"));
 
@@ -1824,20 +1807,22 @@ struct WatchScope {
     own_dirs: Vec<PathBuf>,
 }
 
+/// `dirs` as given, and as resolved where that differs.
+fn with_resolved(dirs: &[&Path]) -> Vec<PathBuf> {
+    let mut all = Vec::new();
+    for dir in dirs {
+        all.push(dir.to_path_buf());
+        if let Ok(resolved) = fs::canonicalize(dir)
+            && resolved != *dir
+        {
+            all.push(resolved);
+        }
+    }
+    all
+}
+
 impl WatchScope {
     fn new(roots: &[PathBuf], excludes: Excludes, state_dir: &Path, config_dir: &Path) -> Self {
-        let with_resolved = |dirs: &[&Path]| {
-            let mut all = Vec::new();
-            for dir in dirs {
-                all.push(dir.to_path_buf());
-                if let Ok(resolved) = fs::canonicalize(dir)
-                    && resolved != *dir
-                {
-                    all.push(resolved);
-                }
-            }
-            all
-        };
         let roots: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
         Self {
             roots: with_resolved(&roots),

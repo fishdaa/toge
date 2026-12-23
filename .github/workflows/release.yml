@@ -47,8 +47,12 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
+            desktop-file-utils \
+            dpkg-dev \
+            file \
             libfontconfig1-dev \
-            libxkbcommon-dev
+            libxkbcommon-dev \
+            rpm
 
       - name: Cache cargo artifacts
         uses: Swatinem/rust-cache@v2
@@ -65,6 +69,10 @@ jobs:
       - name: Package release artifacts
         run: scripts/release/package-artifacts.sh "${{ inputs.tag || github.ref_name }}" stable
 
+      # Before anything is published, so a packaging failure stops the release.
+      - name: Package .deb, .rpm, and .AppImage
+        run: scripts/release/package-native.sh
+
       - name: Publish stable crates
         if: ${{ env.CARGO_REGISTRY_TOKEN != '' }}
         run: scripts/release/publish-crates.sh stable
@@ -78,9 +86,14 @@ jobs:
           generate_release_notes: true
           prerelease: false
           make_latest: true
+          fail_on_unmatched_files: true
           files: |
             dist/toge-*.tar.gz
             dist/toge-*.sha256
+            dist/toge_*.deb
+            dist/toge_*.deb.sha256
+            dist/toge-*.rpm
+            dist/toge-*.AppImage
 
   package-binaries-arm64:
     if: ${{ !contains(inputs.tag || github.ref_name, '-') }}

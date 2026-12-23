@@ -82,6 +82,12 @@ pub const DEFINITIONS: &[Definition] = &[
         global: false,
     },
     Definition {
+        id: "properties",
+        label: "Properties",
+        default: "Alt+Return",
+        global: false,
+    },
+    Definition {
         id: "delete",
         label: "Move to Trash",
         default: "Delete",
@@ -163,6 +169,7 @@ const WINDOW_WIDE: &[&str] = &[
     "toggle-preview",
     "history-previous",
     "history-next",
+    "properties",
 ];
 
 /// Punctuation keys: character, spelled-out name, XKB keysym name used by the
@@ -403,6 +410,7 @@ impl Shortcuts {
             rename: hint("rename"),
             delete: hint("delete"),
             delete_permanently: hint("delete-permanently"),
+            properties: hint("properties"),
         }
     }
 
@@ -695,10 +703,26 @@ mod tests {
     #[test]
     fn options_and_preview_have_defaults() {
         let shortcuts = Shortcuts::default();
-        for (binding, id) in [("Ctrl+,", "open-options"), ("Alt+P", "toggle-preview")] {
+        for (binding, id) in [
+            ("Ctrl+,", "open-options"),
+            ("Alt+P", "toggle-preview"),
+            ("Alt+Return", "properties"),
+        ] {
             assert_eq!(shortcuts.action(&Chord::parse(binding).unwrap()), Some(id));
             assert_eq!(shortcuts.binding_display(id), binding);
         }
+    }
+
+    #[test]
+    fn alt_enter_shows_properties_and_plain_enter_still_opens() {
+        let shortcuts = Shortcuts::default();
+        let enter = char::from(Key::Return).to_string();
+        let action =
+            |alt| shortcuts.action(&Chord::from_event(&enter, false, alt, false, false).unwrap());
+        assert_eq!(action(true), Some("properties"));
+        assert_eq!(action(false), Some("open"));
+        assert_eq!(Chord::parse("Alt+Enter"), Chord::parse("Alt+Return"));
+        assert_eq!(shortcuts.context_menu_hints().properties, "Alt+Return");
     }
 
     #[test]

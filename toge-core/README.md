@@ -10,7 +10,7 @@ Slint client:
 - query parsing, matching, and result sorting
 - config loading
 - IPC request and response types
-- ANSI highlighting helpers
+- match highlighting: the matched parts of a result, and ANSI rendering
 - Linux watcher abstractions (`InotifyWatcher` unprivileged default, `FanotifyWatcher` with `DirHandleCache`)
 
 ## Modules
@@ -90,11 +90,40 @@ need one other file with the same name *and* size. Names ignore case unless
 `case:` is set. Files of size 0 are never size duplicates, because 0 also stands for
 a size that was not indexed; the daemon rejects `sizedupe:` when size indexing is off.
 
+`dm:`, `dc:` and `da:` (date modified, created, accessed) take a day such as
+`2025-01-31` or one of `today`, `yesterday`, `thisweek`, `lastweek`, `thismonth` and
+`lastmonth`. Weeks start on Monday, and days begin at midnight UTC.
+
+`content:text` keeps files containing the text; quote it when it has spaces, as in
+`content:"exact phrase"`. It is taken literally, ignores letter case unless `case:` is
+set, and may be repeated to require several texts, each up to 1,024 bytes. The index
+holds no contents, so `matcher` functions ignore this filter (`Query::filters_content`
+tells): read the matching files and test them with `matcher::ContentMatcher`, as the
+daemon does. See the [toged README](../toged/README.md#content-search) for which files
+it reads.
+
 `child:`, `empty:`, `diacritics:`, and readonly/system attribute filters return
 explicit unsupported-filter errors. The current index does not store the
 information needed to evaluate them reliably. Empty extension filters and
 unterminated quoted values also return errors. Regex matching respects `case:`
 and `nocase:`.
+
+## Highlighting
+
+`highlight::match_spans(text, &query, is_path)` returns the byte ranges of a name or
+path that a query matched, sorted, merged and always on character boundaries. It
+covers plain, whole-word, wildcard, `fuzzy:` and regex terms as well as the text of a
+`path:` filter. Build a `highlight::Highlighter` once to mark many results:
+
+```rust
+use toge_core::{highlight::match_spans, query::Query};
+
+let query = Query::parse(r"regex:\d+").unwrap();
+assert_eq!(match_spans("img-042.png", &query, false), [(4, 7)]);
+```
+
+For a path split over several columns, pass the whole path with `is_path` set and cut
+the ranges at the column borders, since a match may run across a `/`.
 
 ## Streaming queries
 
@@ -145,7 +174,7 @@ EOF without that summary is an interrupted stream, not successful completion.
 A callback error stops consumption; close/drop the socket to cancel the daemon.
 
 `StreamOrder::Index` explicitly ignores sorting and never buffers or sorts
-matches, except for `dupe:` and `sizedupe:`, which need all of them. Queries with a selective seed (an `ext:` filter or a substring of three
+matches, except for `dupe:` and `sizedupe:`, which need all of them, and `content:`. Queries with a selective seed (an `ext:` filter or a substring of three
 or more characters) first collect candidate IDs from the extension and trigram
 posting lists via `matcher::candidate_ids`, so their extra memory grows with the
 number of candidates. Seedless queries, like `matcher::iter_query`, use O(1)

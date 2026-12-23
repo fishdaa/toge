@@ -11,12 +11,19 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
+#[path = "preview/cache.rs"]
+mod cache;
+#[path = "preview/listing.rs"]
+mod listing;
+#[path = "preview/raster.rs"]
+mod raster;
 #[path = "preview/spreadsheet.rs"]
 mod spreadsheet;
 #[path = "preview/text.rs"]
 mod text;
 #[path = "preview/tools.rs"]
 mod tools;
+use cache::{Key, PreviewCache};
 use std::time::{Duration, Instant};
 
 const MAX_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
@@ -47,12 +54,18 @@ struct Request {
     preserve_wrap: bool,
 }
 
+#[derive(Clone)]
 enum Preview {
-    Image(Pixels),
+    Image {
+        pixels: Pixels,
+        details: String,
+    },
     Video {
         pixels: Pixels,
         frame: usize,
+        details: String,
     },
+    Listing(listing::Listing),
     Pdf {
         page: u32,
         pages: u32,
@@ -72,8 +85,39 @@ enum Preview {
     },
 }
 
+impl Preview {
+    /// A cached text keeps its colors, but the Wrap choice belongs to the request.
+    fn for_request(mut self, request: &Request) -> Self {
+        if let Self::FormattedText { preserve_wrap, .. } = &mut self {
+            *preserve_wrap = request.preserve_wrap;
+        }
+        self
+    }
+
+    /// Approximate heap use, for the cache budget.
+    fn memory(&self) -> usize {
+        let image = |pixels: &Pixels| pixels.as_bytes().len();
+        match self {
+            Self::Image { pixels, .. } | Self::Video { pixels, .. } => image(pixels),
+            Self::Listing(listing) => listing.memory(),
+            Self::Pdf {
+                previous,
+                current,
+                next,
+                ..
+            } => {
+                image(current) + previous.as_ref().map_or(0, image) + next.as_ref().map_or(0, image)
+            }
+            Self::Text(text) => text.len(),
+            Self::FormattedText { contents, .. } => contents.memory(),
+            Self::Audio { pixels, details } => details.len() + pixels.as_ref().map_or(0, image),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
+    Archive,
     Raster,
     Svg,
     Pdf,
@@ -119,8 +163,49 @@ fn kind(path: &str) -> Kind {
         | "yaml" | "yml" | "xml" | "html" | "htm" | "css" | "js" | "jsx" | "ts" | "tsx" | "rs"
         | "py" | "sh" | "bash" | "zsh" | "c" | "h" | "cc" | "cpp" | "hpp" | "go" | "java"
         | "kt" | "swift" | "rb" | "php" | "sql" | "ini" | "conf" | "config" | "env" => Kind::Text,
+        _ if listing::archive_type(file).is_some() => Kind::Archive,
         _ => Kind::Unsupported,
     }
+}
+
+/// Whether the rendered preview contains colors chosen for the light or dark theme.
+fn is_themed(path: &str) -> bool {
+    matches!(kind(path), Kind::Text | Kind::Document | Kind::Spreadsheet)
+}
+
+// Kept here because the visual examples include this file without the app's modules.
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "one decimal is shown; precision loss needs sizes above 2^52 bytes"
+)]
+fn format_bytes(size: u64) -> String {
+    if size < 1024 {
+        return format!("{size} B");
+    }
+    let mut value = size as f64 / 1024.0;
+    let mut unit = 0;
+    let units = ["KB", "MB", "GB", "TB", "PB", "EB"];
+    while value >= 1024.0 && unit + 1 < units.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    format!("{value:.1} {}", units[unit])
+}
+
+/// "PNG · 2.4 MB"
+fn file_details(format: &str, size: u64) -> String {
+    let size = format_bytes(size);
+    if format.is_empty() {
+        size
+    } else {
+        format!("{} · {size}", format.to_uppercase())
+    }
+}
+
+/// Format from the file extension, and file size.
+fn path_details(path: &Path) -> String {
+    let extension = path.extension().and_then(|ext| ext.to_str()).unwrap_or("");
+    file_details(extension, fs::metadata(path).map_or(0, |info| info.len()))
 }
 
 type Pending = Arc<Mutex<Option<(u64, Result<Preview, &'static str>)>>>;
@@ -165,13 +250,29 @@ fn publish(
             return;
         }
         match result {
-            Ok(Preview::Video { pixels, frame }) => {
+            Ok(Preview::Video {
+                pixels,
+                frame,
+                details,
+            }) => {
+                ui.set_preview_details(details.into());
                 ui.set_preview_image(slint::Image::from_rgba8(pixels));
                 ui.set_preview_video_frame(i32::try_from(frame + 1).unwrap_or(1));
                 ui.set_preview_ready(true);
                 ui.set_preview_message("".into());
             }
-            Ok(Preview::Image(pixels)) => {
+            Ok(Preview::Listing(listing)) => {
+                // A folder may be named like a PDF or a video.
+                ui.set_preview_pdf_active(false);
+                ui.set_preview_video_active(false);
+                ui.set_preview_audio_active(false);
+                ui.set_preview_details(listing.summary.into());
+                ui.set_preview_entries(listing::model(listing.entries));
+                ui.set_preview_listing_ready(true);
+                ui.set_preview_message("".into());
+            }
+            Ok(Preview::Image { pixels, details }) => {
+                ui.set_preview_details(details.into());
                 ui.set_preview_image(slint::Image::from_rgba8(pixels));
                 ui.set_preview_ready(true);
                 ui.set_preview_message(if ui.get_preview_video_active() {
@@ -226,6 +327,8 @@ fn publish(
                 ui.set_preview_text(text::model(contents.lines));
                 ui.set_preview_text_ready(true);
                 ui.set_preview_message("".into());
+                // Keep the reader's place when only the colors changed.
+                show_content_match(&ui, !preserve_wrap);
             }
             Ok(Preview::Audio { pixels, details }) => {
                 ui.set_preview_audio_details(details.into());
@@ -247,6 +350,7 @@ fn publish(
                     return;
                 }
                 ui.set_preview_ready(false);
+                ui.set_preview_listing_ready(false);
                 ui.set_preview_video_frame(0);
                 ui.set_preview_message(message.into());
             }
@@ -255,7 +359,29 @@ fn publish(
     .is_ok()
 }
 
+/// Mark the first line of the shown text that the query's `content:` filter
+/// matches, and scroll to it if asked.
+fn show_content_match(ui: &crate::AppWindow, jump: bool) {
+    let line = if ui.get_preview_text_ready() {
+        text::first_match(&ui.get_preview_copy_text(), &ui.get_query_text())
+    } else {
+        None
+    };
+    let line = line.and_then(|line| i32::try_from(line).ok()).unwrap_or(0);
+    let moved = ui.get_preview_match_line() != line;
+    ui.set_preview_match_line(line);
+    if line > 0 && (jump || moved) {
+        ui.invoke_jump_to_preview_match();
+    }
+}
+
 pub fn connect(ui: &crate::AppWindow) {
+    let weak = ui.as_weak();
+    ui.on_preview_query_changed(move || {
+        if let Some(ui) = weak.upgrade() {
+            show_content_match(&ui, false);
+        }
+    });
     let (send, receive) = mpsc::channel::<Request>();
     let serial = Arc::new(AtomicU64::new(0));
     let weak = ui.as_weak();
@@ -266,96 +392,109 @@ pub fn connect(ui: &crate::AppWindow) {
     let worker_pending = pending.clone();
     std::thread::spawn(move || {
         let mut pdf_cache = PdfCache::default();
-        while let Ok(mut request) = receive.recv() {
+        let mut cache = PreviewCache::default();
+        'requests: while let Ok(mut request) = receive.recv() {
+            // Set when a cached folder listing is on screen and only needs a refresh.
+            let mut shown = None;
             // Wait briefly for keyboard navigation to settle, retaining only the
             // last selection. A decode already in progress is discarded by serial.
-            while let Ok(next) = receive.recv_timeout(SETTLE) {
-                request = next;
-            }
-            if worker_serial.load(Ordering::Acquire) != request.serial {
-                continue;
-            }
-            if kind(&request.path) == Kind::Video {
-                let result = cycle_video_frames(&request, &worker_serial, |frame| {
-                    publish(
-                        &weak,
-                        &worker_pending,
-                        &worker_serial,
-                        request.serial,
-                        Ok(frame),
-                    )
-                });
-                if let Err(message) = result {
-                    publish(
-                        &weak,
-                        &worker_pending,
-                        &worker_serial,
-                        request.serial,
-                        Err(message),
-                    );
-                }
-                continue;
-            }
-            if kind(&request.path) == Kind::Pdf {
-                let result =
-                    stream_pdf_preview(&request, &worker_serial, &mut pdf_cache, |preview| {
-                        publish(
+            // Cached previews need no work, so they skip the wait.
+            let key = loop {
+                shown.take();
+                let mut key = None;
+                if worker_serial.load(Ordering::Acquire) == request.serial {
+                    key = Key::new(&request);
+                    if let Some(preview) = cache.find(&request.path, key.as_ref()) {
+                        if !publish(
                             &weak,
                             &worker_pending,
                             &worker_serial,
                             request.serial,
-                            Ok(preview),
-                        )
-                    });
+                            Ok(preview.clone().for_request(&request)),
+                        ) {
+                            break 'requests;
+                        }
+                        // A folder's time does not change when a file inside it grows.
+                        if !key.as_ref().is_some_and(Key::is_folder) {
+                            continue 'requests;
+                        }
+                        shown = Some(preview);
+                    }
+                }
+                match receive.recv_timeout(SETTLE) {
+                    Ok(next) => request = next,
+                    Err(_) => break key,
+                }
+            };
+            let id = request.serial;
+            if worker_serial.load(Ordering::Acquire) != id {
+                continue;
+            }
+            let send = |result| publish(&weak, &worker_pending, &worker_serial, id, result);
+            let path = Path::new(&request.path);
+            let file_kind = if path.is_dir() {
+                None
+            } else {
+                Some(kind(&request.path))
+            };
+            if file_kind == Some(Kind::Video) {
+                let result = cycle_video_frames(&request, &worker_serial, |frame| send(Ok(frame)));
                 if let Err(message) = result {
-                    publish(
-                        &weak,
-                        &worker_pending,
-                        &worker_serial,
-                        request.serial,
-                        Err(message),
-                    );
+                    send(Err(message));
+                }
+                continue;
+            }
+            if file_kind == Some(Kind::Pdf) {
+                let mut latest = None;
+                let result =
+                    stream_pdf_preview(&request, &worker_serial, &mut pdf_cache, |preview| {
+                        latest = Some(preview.clone());
+                        send(Ok(preview))
+                    });
+                match result {
+                    Err(message) => {
+                        send(Err(message));
+                    }
+                    Ok(()) => {
+                        if worker_serial.load(Ordering::Acquire) == id
+                            && let (Some(key), Some(preview)) = (key, latest)
+                        {
+                            cache.insert(key, preview);
+                        }
+                    }
                 }
                 continue;
             }
             if matches!(
-                kind(&request.path),
-                Kind::Raster | Kind::Svg | Kind::Document | Kind::Spreadsheet
-            ) && let Some(pixels) = tools::cached_thumbnail(Path::new(&request.path), 128)
+                file_kind,
+                Some(Kind::Raster | Kind::Svg | Kind::Document | Kind::Spreadsheet)
+            ) && let Some(pixels) = tools::cached_thumbnail(path, 128)
             {
-                publish(
-                    &weak,
-                    &worker_pending,
-                    &worker_serial,
-                    request.serial,
-                    Ok(Preview::Image(pixels)),
-                );
+                send(Ok(Preview::Image {
+                    pixels,
+                    details: path_details(path),
+                }));
             }
-            let result = load(&request.path, request.page, request.serial, &worker_serial);
-            let result = result.map(|preview| match preview {
+            let result = load(&request.path, id, &worker_serial).map(|preview| match preview {
                 Preview::Text(contents) => Preview::FormattedText {
-                    contents: text::prepare(
-                        &contents,
-                        Path::new(&request.path),
-                        request.dark,
-                        request.serial,
-                        &worker_serial,
-                    ),
+                    contents: text::prepare(&contents, path, request.dark, id, &worker_serial),
                     dark: request.dark,
                     preserve_wrap: request.preserve_wrap,
                 },
                 other => other,
             });
-            if worker_serial.load(Ordering::Acquire) != request.serial {
+            if worker_serial.load(Ordering::Acquire) != id {
                 continue;
             }
-            if !publish(
-                &weak,
-                &worker_pending,
-                &worker_serial,
-                request.serial,
-                result,
-            ) {
+            if let (Some(Preview::Listing(old)), Ok(Preview::Listing(new))) = (&shown, &result)
+                && old == new
+            {
+                continue;
+            }
+            if let (Some(key), Ok(preview)) = (key, &result) {
+                cache.insert(key, preview.clone());
+            }
+            if !send(result) {
                 break;
             }
         }
@@ -386,9 +525,7 @@ pub fn connect(ui: &crate::AppWindow) {
             return;
         };
         let path = theme_path.borrow().clone();
-        if path.is_empty()
-            || !matches!(kind(&path), Kind::Text | Kind::Document | Kind::Spreadsheet)
-        {
+        if path.is_empty() || !is_themed(&path) {
             return;
         }
         let id = serial_theme.fetch_add(1, Ordering::AcqRel) + 1;
@@ -419,10 +556,14 @@ pub fn connect(ui: &crate::AppWindow) {
         pending.lock().unwrap().take();
         ui.set_preview_ready(false);
         ui.set_preview_text_ready(false);
+        ui.set_preview_listing_ready(false);
+        ui.set_preview_entries(slint::ModelRc::default());
+        ui.set_preview_details("".into());
         ui.set_preview_text(slint::ModelRc::default());
         ui.set_preview_copy_text("".into());
         ui.set_preview_text_columns(0);
         ui.set_preview_text_label("".into());
+        ui.set_preview_match_line(0);
         ui.set_preview_audio_details("".into());
         ui.set_preview_image(slint::Image::default());
         ui.set_preview_pdf_previous_image(slint::Image::default());
@@ -458,7 +599,9 @@ pub fn connect(ui: &crate::AppWindow) {
                 Kind::Spreadsheet => "Loading spreadsheet…",
                 Kind::Audio => "Loading audio details…",
                 Kind::Text => "Loading text…",
-                Kind::Unsupported => "Preview unavailable for this file type",
+                Kind::Archive => "Loading archive…",
+                // This may be a folder; the worker finds out.
+                Kind::Unsupported => "Loading preview…",
             };
             ui.set_preview_message(message.into());
             {
@@ -531,20 +674,33 @@ type PdfPage = Pixels;
 #[derive(Default)]
 struct PdfCache {
     path: PathBuf,
-    stamp: Option<(u64, std::time::SystemTime)>,
+    stamp: Option<cache::Stamp>,
     width: u32,
     pages: u32,
     images: BTreeMap<u32, PdfPage>,
 }
 
-fn load(path: &str, _page: u32, request: u64, serial: &AtomicU64) -> Result<Preview, &'static str> {
+fn load(path: &str, request: u64, serial: &AtomicU64) -> Result<Preview, &'static str> {
     let path = Path::new(path);
     let metadata = std::fs::metadata(path).map_err(|_| "File is unavailable")?;
+    if metadata.is_dir() {
+        return listing::load_folder(path, request, serial);
+    }
     if !metadata.is_file() {
-        return Err("Folder preview unavailable");
+        return Err("Preview unavailable for this file type");
     }
     match kind(path.to_str().unwrap_or("")) {
-        Kind::Raster | Kind::Svg => load_image(path, request, serial).map(Preview::Image),
+        Kind::Raster | Kind::Svg => load_image(path, request, serial).map(|image| {
+            let mut details = file_details(&image.format, metadata.len());
+            if let Some((width, height)) = image.source {
+                details = format!("{width} × {height} · {details}");
+            }
+            Preview::Image {
+                pixels: image.pixels,
+                details,
+            }
+        }),
+        Kind::Archive => listing::load_archive(path, request, serial),
         Kind::Pdf => unreachable!("PDF uses the progressive worker"),
         Kind::Video => unreachable!("video uses the frame cycle worker"),
         Kind::Document => load_document(path, request, serial),
@@ -552,7 +708,10 @@ fn load(path: &str, _page: u32, request: u64, serial: &AtomicU64) -> Result<Prev
         Kind::Audio => load_audio(path, request, serial),
         Kind::Text => load_text(path).map(Preview::Text),
         Kind::Unsupported => tools::cached_thumbnail(path, 128)
-            .map(Preview::Image)
+            .map(|pixels| Preview::Image {
+                pixels,
+                details: path_details(path),
+            })
             .ok_or("Preview unavailable for this file type"),
     }
 }
@@ -753,6 +912,8 @@ fn scaled_dimensions(width: u32, height: u32) -> (u32, u32) {
 struct VideoInfo {
     width: u32,
     height: u32,
+    /// Size as displayed, before downscaling.
+    source: (u32, u32),
     duration: f32,
 }
 
@@ -788,14 +949,28 @@ fn parse_video_info(text: &str) -> Result<VideoInfo, &'static str> {
     if rotation.rem_euclid(180) == 90 {
         std::mem::swap(&mut width, &mut height);
     }
+    let source = (width, height);
     let largest = width.max(height).max(VIDEO_SIDE);
     width = (width * VIDEO_SIDE / largest).max(1);
     height = (height * VIDEO_SIDE / largest).max(1);
     Ok(VideoInfo {
         width,
         height,
+        source,
         duration,
     })
+}
+
+/// "1:02:03" or "0:07"
+fn format_duration(seconds: f32) -> String {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let seconds = seconds.round() as u64;
+    let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes}:{seconds:02}")
+    }
 }
 
 fn random_seed() -> u64 {
@@ -939,10 +1114,16 @@ fn cycle_video_frames(
     let scratch = ScratchDir::new().map_err(|_| "Cannot prepare video preview")?;
     let info = inspect_video(path, &scratch, request.serial, serial, false)?;
     let first = decode_video_frame(path, &info, 0.0, &scratch, request.serial, serial)?;
-    if !emit(Preview::Image(first)) {
+    let resolution = format!("{} × {}", info.source.0, info.source.1);
+    let file = path_details(path);
+    if !emit(Preview::Image {
+        pixels: first,
+        details: format!("{resolution} · {file}"),
+    }) {
         return Ok(());
     }
     let info = inspect_video(path, &scratch, request.serial, serial, true)?;
+    let details = format!("{resolution} · {} · {file}", format_duration(info.duration));
     let positions = sample_positions(info.duration, random_seed());
     let mut frames = Vec::with_capacity(VIDEO_FRAMES);
     let mut first_shown = Instant::now();
@@ -956,6 +1137,7 @@ fn cycle_video_frames(
             if !emit(Preview::Video {
                 pixels: pixels.clone(),
                 frame: 0,
+                details: details.clone(),
             }) {
                 return Ok(());
             }
@@ -977,6 +1159,7 @@ fn cycle_video_frames(
         if !emit(Preview::Video {
             pixels: frames[index].clone(),
             frame: index,
+            details: details.clone(),
         }) {
             return Ok(());
         }
@@ -985,7 +1168,14 @@ fn cycle_video_frames(
     }
 }
 
-fn load_image(path: &Path, request: u64, serial: &AtomicU64) -> Result<Pixels, &'static str> {
+struct LoadedImage {
+    pixels: Pixels,
+    /// Size of the source image, when known.
+    source: Option<(u32, u32)>,
+    format: String,
+}
+
+fn load_image(path: &Path, request: u64, serial: &AtomicU64) -> Result<LoadedImage, &'static str> {
     let max_file_bytes = if kind(path.to_str().unwrap_or("")) == Kind::Svg {
         MAX_SVG_BYTES
     } else {
@@ -994,14 +1184,26 @@ fn load_image(path: &Path, request: u64, serial: &AtomicU64) -> Result<Pixels, &
     if fs::metadata(path).map_err(|_| "File is unavailable")?.len() > max_file_bytes {
         return Err("Image too large to preview");
     }
+    let format = path.extension().and_then(|ext| ext.to_str()).unwrap_or("");
+    let loaded = |pixels, source| LoadedImage {
+        pixels,
+        source,
+        format: format.to_owned(),
+    };
+    let svg = kind(path.to_str().unwrap_or("")) == Kind::Svg;
+    if !svg && let Some(image) = raster::load(path, request, serial)? {
+        return Ok(LoadedImage {
+            pixels: image.pixels,
+            source: Some((image.width, image.height)),
+            format: image.format.to_owned(),
+        });
+    }
     let scratch = ScratchDir::new().map_err(|_| "Cannot prepare image preview")?;
-    if kind(path.to_str().unwrap_or("")) == Kind::Svg
-        && let Ok(pixels) = tools::render_svg(path, &scratch, request, serial)
-    {
-        return Ok(pixels);
+    if svg && let Ok(pixels) = tools::render_svg(path, &scratch, request, serial) {
+        return Ok(loaded(pixels, None));
     }
     let mut last_error = match load_image_ffmpeg(path, &scratch, request, serial) {
-        Ok(pixels) => return Ok(pixels),
+        Ok((pixels, source)) => return Ok(loaded(pixels, Some(source))),
         Err("Image dimensions too large to preview") => {
             return Err("Image dimensions too large to preview");
         }
@@ -1015,7 +1217,7 @@ fn load_image(path: &Path, request: u64, serial: &AtomicU64) -> Result<Pixels, &
     }
     for executable in ["magick", "convert", "gm"] {
         match load_image_magick(path, &scratch, executable, request, serial) {
-            Ok(pixels) => return Ok(pixels),
+            Ok(pixels) => return Ok(loaded(pixels, None)),
             Err(error) if error != "ImageMagick unavailable" => last_error = error,
             Err(_) => {}
         }
@@ -1031,9 +1233,9 @@ fn load_image_ffmpeg(
     scratch: &ScratchDir,
     request: u64,
     serial: &AtomicU64,
-) -> Result<Pixels, &'static str> {
-    let (width, height) = dimensions(path, scratch, request, serial)?;
-    let (width, height) = scaled_dimensions(width, height);
+) -> Result<(Pixels, (u32, u32)), &'static str> {
+    let source = dimensions(path, scratch, request, serial)?;
+    let (width, height) = scaled_dimensions(source.0, source.1);
     let output = scratch.join("frame.pam");
     let mut command = Command::new("ffmpeg");
     command.args(["-nostdin", "-v", "error", "-threads", "1", "-i"]);
@@ -1059,7 +1261,8 @@ fn load_image_ffmpeg(
         "Install FFmpeg to preview images",
         "Cannot decode image",
     )?;
-    parse_pam(&read_output(&output, MAX_RENDER_BYTES)?)
+    let pixels = parse_pam(&read_output(&output, MAX_RENDER_BYTES)?)?;
+    Ok((pixels, source))
 }
 
 fn load_image_magick(
@@ -1138,10 +1341,7 @@ fn stream_pdf_preview(
     if !metadata.is_file() || metadata.len() > MAX_PDF_BYTES {
         return Err("PDF too large to preview");
     }
-    let stamp = metadata
-        .modified()
-        .ok()
-        .map(|mtime| (metadata.len(), mtime));
+    let stamp = cache::Stamp::new(&metadata);
     let changed = cache.path != path || cache.stamp != stamp || stamp.is_none();
     if changed || cache.width != request.width {
         if changed {
@@ -1594,10 +1794,16 @@ fn load_document(path: &Path, request: u64, serial: &AtomicU64) -> Result<Previe
     if matches!(extension.as_str(), "doc" | "docx" | "odt")
         && let Ok(pixels) = load_embedded_document_thumbnail(path, request, serial)
     {
-        return Ok(Preview::Image(pixels));
+        return Ok(Preview::Image {
+            pixels,
+            details: path_details(path),
+        });
     }
     if let Some(pixels) = render_document_page(path, request, serial) {
-        return Ok(Preview::Image(pixels));
+        return Ok(Preview::Image {
+            pixels,
+            details: path_details(path),
+        });
     }
     if serial.load(Ordering::Acquire) != request {
         return Err("Document preview cancelled");
@@ -1639,7 +1845,7 @@ fn load_embedded_document_thumbnail(
         "Office thumbnailer unavailable",
         "No embedded document thumbnail",
     )?;
-    let pixels = load_image(&thumbnail, request, serial)?;
+    let pixels = load_image(&thumbnail, request, serial)?.pixels;
     // Some document templates contain an empty placeholder thumbnail.
     // Prefer readable text to displaying a blank page for those files.
     let visible_pixels = pixels
@@ -1851,6 +2057,24 @@ fn load_text(path: &Path) -> Result<String, &'static str> {
     Ok(text)
 }
 
+/// Give this test thread its own offscreen window of this size.
+#[cfg(test)]
+pub fn headless_window(width: u32, height: u32) {
+    use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+    use slint::platform::{Platform, PlatformError, WindowAdapter};
+    use std::rc::Rc;
+    thread_local! { static WINDOW: Rc<MinimalSoftwareWindow> = MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer); }
+    struct TestPlatform;
+    impl Platform for TestPlatform {
+        fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
+            Ok(WINDOW.with(Rc::clone))
+        }
+    }
+    // Tests share one process-wide platform; each test thread gets its own window.
+    let _ = slint::platform::set_platform(Box::new(TestPlatform));
+    WINDOW.with(|window| window.set_size(slint::PhysicalSize::new(width, height)));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1936,7 +2160,9 @@ mod tests {
         ] {
             assert_eq!(kind(name), Kind::Video, "{name}");
         }
-        assert_eq!(kind("archive.zip"), Kind::Unsupported);
+        assert_eq!(kind("archive.zip"), Kind::Archive);
+        assert_eq!(kind("archive.tar.gz"), Kind::Archive);
+        assert_eq!(kind("program.bin"), Kind::Unsupported);
     }
 
     #[test]
@@ -1946,6 +2172,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!((info.width, info.height), (360, 640));
+        assert_eq!(info.source, (1080, 1920));
+        assert_eq!(format_duration(info.duration), "1:02");
+        assert_eq!(format_duration(3_725.0), "1:02:05");
         let positions = sample_positions(info.duration, 1234);
         assert!(
             positions
@@ -2020,7 +2249,8 @@ mod tests {
         let mut seen = Vec::new();
         let mut poster_seen = false;
         cycle_video_frames(&request, &serial, |preview| {
-            if let Preview::Image(pixels) = preview {
+            if let Preview::Image { pixels, details } = preview {
+                assert!(details.starts_with("32 × 24 · MKV · "), "{details}");
                 assert!(seen.is_empty());
                 assert!(!poster_seen);
                 assert_eq!((pixels.width(), pixels.height()), (32, 24));
@@ -2028,9 +2258,15 @@ mod tests {
                 poster_seen = true;
                 return true;
             }
-            let Preview::Video { pixels, frame } = preview else {
+            let Preview::Video {
+                pixels,
+                frame,
+                details,
+            } = preview
+            else {
                 panic!("video expected")
             };
+            assert!(details.starts_with("32 × 24 · 0:02 · MKV · "), "{details}");
             assert!(
                 poster_seen,
                 "first frame must appear before seeking for samples"
@@ -2252,22 +2488,6 @@ with zipfile.ZipFile(sys.argv[1], 'w') as archive: archive.writestr('word/docume
         );
     }
 
-    fn headless_window(width: u32, height: u32) {
-        use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
-        use slint::platform::{Platform, PlatformError, WindowAdapter};
-        use std::rc::Rc;
-        thread_local! { static WINDOW: Rc<MinimalSoftwareWindow> = MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer); }
-        struct TestPlatform;
-        impl Platform for TestPlatform {
-            fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
-                Ok(WINDOW.with(Rc::clone))
-            }
-        }
-        // Tests share one process-wide platform; each test thread gets its own window.
-        let _ = slint::platform::set_platform(Box::new(TestPlatform));
-        WINDOW.with(|window| window.set_size(slint::PhysicalSize::new(width, height)));
-    }
-
     fn preview_row(name: &str, folder: &str) -> slint::ModelRc<slint::StandardListViewItem> {
         let item = |text: &str| {
             let mut item = slint::StandardListViewItem::default();
@@ -2388,6 +2608,93 @@ with zipfile.ZipFile(sys.argv[1], 'w') as archive: archive.writestr('word/docume
             0,
             "preview navigation must not move the selected result"
         );
+    }
+
+    /// Show `lines`, search for the text of the line numbered `matching`, and
+    /// check that it ends up in view.
+    fn assert_match_is_scrolled_into_view(lines: &[String], matching: i32) {
+        headless_window(900, 580);
+        let ui = crate::AppWindow::new().unwrap();
+        connect(&ui);
+        ui.set_rows(slint::ModelRc::new(slint::VecModel::from(vec![
+            preview_row("notes.txt", "/tmp"),
+        ])));
+        ui.set_selected(0);
+        ui.show().unwrap();
+        let _ = ui.window().take_snapshot().unwrap();
+        let contents = lines.join("\n");
+        let text = text::prepare(
+            &contents,
+            Path::new("notes.txt"),
+            false,
+            1,
+            &AtomicU64::new(1),
+        );
+        ui.set_preview_copy_text(text.source.into());
+        ui.set_preview_text(text::model(text.lines));
+        ui.set_preview_text_ready(true);
+        let tinted = |ui: &crate::AppWindow| {
+            let shot = ui.window().take_snapshot().unwrap();
+            // The match's tint is the only yellow area of the preview pane.
+            shot.as_slice()
+                .chunks(900)
+                .map(|row| &row[620..880])
+                .enumerate()
+                .skip(120)
+                .find(|(_, row)| row.iter().filter(|p| p.r > p.b.saturating_add(25)).count() > 100)
+                .map(|(y, _)| y)
+        };
+        assert_eq!(tinted(&ui), None);
+        // Editing the query is enough; the file stays selected.
+        ui.set_query_text("content:needle".into());
+        for _ in 0..30 {
+            slint::platform::update_timers_and_animations();
+            let _ = ui.window().take_snapshot().unwrap();
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(ui.get_preview_match_line(), matching);
+        // A third of the way down the pane, unless the text ends before that.
+        let wanted = if lines.len() - usize::try_from(matching).unwrap() < 50 {
+            147..541
+        } else {
+            270..290
+        };
+        assert!(
+            tinted(&ui).is_some_and(|y| wanted.contains(&y)),
+            "line {matching} is misplaced after scrolling to {}",
+            ui.get_preview_text_scroll_y()
+        );
+        ui.set_query_text("notes".into());
+        slint::platform::update_timers_and_animations();
+        assert_eq!(ui.get_preview_match_line(), 0);
+    }
+
+    #[test]
+    fn content_match_is_scrolled_into_view_between_wrapped_lines() {
+        // Paragraphs of very different heights around the match.
+        let lines: Vec<_> = (1..=300)
+            .map(|line| match line {
+                200 => "the needle".to_string(),
+                _ => "some words ".repeat(line * 7 % 40),
+            })
+            .collect();
+        assert_match_is_scrolled_into_view(&lines, 200);
+    }
+
+    #[test]
+    fn content_match_is_scrolled_into_view_after_clustered_long_lines() {
+        // The average row height says little about where the match is: short
+        // lines, then paragraphs about as tall as the pane right before it.
+        for (matching, total) in [(200, 300), (200, 200), (8, 300)] {
+            let lines: Vec<_> = (1..=total)
+                .map(|line| match matching - line {
+                    0 => "the needle".to_string(),
+                    1..=6 => "some words ".repeat(90),
+                    _ => "short".to_string(),
+                })
+                .collect();
+            assert_match_is_scrolled_into_view(&lines, matching);
+        }
     }
 
     #[test]

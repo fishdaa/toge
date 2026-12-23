@@ -44,6 +44,10 @@ mod portal;
 mod preferences;
 #[path = "../src/preview.rs"]
 mod preview;
+#[path = "../src/properties.rs"]
+mod properties;
+#[path = "../src/rename.rs"]
+mod rename;
 #[path = "../src/search_assist.rs"]
 mod search_assist;
 #[path = "../src/search_controls.rs"]

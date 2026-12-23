@@ -17,33 +17,51 @@ right file:
 
 - search history and named, reusable searches
 - completion for query modifiers while typing
-- highlighting of the matched text in results
+- highlighting of the matched text in results, including the exact spans matched by
+  `regex:` queries
 
 ### 2. Power queries and diagnostics
 
 - typo-tolerant matching (`fuzzy:`)
 - duplicate finding by name and size (`dupe:`, `sizedupe:`)
+- searching inside text files (`content:`)
+- calendar date filters: `dm:thisweek`, `dm:lastweek`, `dm:thismonth`, and
+  `dm:lastmonth`
 - `toge doctor`, which checks the daemon, index, watcher, configuration, and
   desktop portal and explains what is degraded
+- `toge update --check`, which reports whether a newer release is available
 
-### 3. Desktop actions and launcher flow
+### 3. Preview optimization and enhancement
+
+- previews that appear faster and never hold up typing, scrolling, or selection
+- less repeated work and memory when moving between files
+- richer previews for the supported file types
+
+### 4. Desktop actions and launcher flow
 
 - richer file actions on search results
+- a File Properties view
+- batch actions on several selected results
+- exporting results to a location picked in the desktop's own file chooser (XDG
+  `FileChooser` portal)
 - a faster keyboard-only flow: summon, search, act, dismiss
 - consistent behavior across KDE, GNOME, Sway, Hyprland, and niri
 
-### 4. Packaging, CI, and docs
+### 5. Packaging, CI, and docs
 
-- RPM, Debian, Arch, and AppImage packaging definitions in
+- `.deb`, `.rpm`, and `.AppImage` packages for x86_64 and ARM64, with SHA-256
+  checksums, attached to every stable release
+- an Arch `PKGBUILD`, and the definitions of every package, in
   [packaging/](packaging/README.md)
 - shell completions for bash, zsh, and fish, and a `toge(1)` man page
-- faster CI with offscreen visual checks and packaging validation
+- faster CI that runs each test suite once, with offscreen visual checks and
+  packaging validation
 - an [agent and contributor workflow guide](docs/agent-workflow.md)
 
 ## Toward 1.0
 
 - stabilize the CLI, query syntax, configuration, and IPC protocol
-- publish the native packages with each release instead of building them by hand
+- publish to distribution repositories (AUR, COPR) in addition to release downloads
 - keep widening watcher observability
 
 ## Versioning during 0.x
