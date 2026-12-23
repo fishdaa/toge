@@ -82,3 +82,20 @@ fn test_keyboard_config_round_trip() {
         "window.open_options"
     );
 }
+
+#[test]
+fn config_round_trips_special_characters_in_roots_and_excludes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let mut cfg = Config::default_config();
+    cfg.roots = vec![
+        PathBuf::from("/tmp/a,b#c"),
+        PathBuf::from(r#"/tmp/quote"and\slash"#),
+    ];
+    cfg.exclude_folders = vec!["foo#bar".to_string(), "one,two".to_string()];
+    cfg.save(&path).unwrap();
+
+    let loaded = Config::load(&path).unwrap();
+    assert_eq!(loaded.roots, cfg.roots);
+    assert_eq!(loaded.exclude_folders, cfg.exclude_folders);
+}

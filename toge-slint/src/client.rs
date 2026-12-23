@@ -635,6 +635,9 @@ mod tests {
         // Executable regular sibling is accepted.
         std::fs::set_permissions(&sibling, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(resolve_sibling_daemon_binary(Some(&exe)).unwrap(), sibling);
+    }
+
+    #[test]
     fn reindex_sends_reindex_request_and_propagates_errors() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("daemon.sock");
