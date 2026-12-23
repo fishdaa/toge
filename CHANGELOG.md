@@ -6,6 +6,13 @@ The format is based on Keep a Changelog and the project follows Semantic Version
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-23
+
+### Added
+
+- feat: v0.3.0 search ergonomics, power queries, desktop actions, diagnostics & packaging (#66)
+
+
 ## [0.2.5] - 2026-12-23
 
 ### Added
@@ -226,7 +233,8 @@ This version was released without a Git tag.
 - Initial public workspace structure for `needle-core`, `needled`, and `ndl`
 - Initial open source project scaffolding
 
-[Unreleased]: https://github.com/fishdaa/toge/compare/v0.2.5...HEAD
+[Unreleased]: https://github.com/fishdaa/toge/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/fishdaa/toge/compare/v0.2.5...v0.3.0
 [0.2.5]: https://github.com/fishdaa/toge/compare/v0.2.4...v0.2.5
 [0.2.4]: https://github.com/fishdaa/toge/compare/v0.2.3...v0.2.4
 [0.2.3]: https://github.com/fishdaa/needle/compare/v0.2.2...v0.2.3
