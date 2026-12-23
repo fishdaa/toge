@@ -866,3 +866,46 @@ fn content_matcher_ignores_case_unless_asked_and_takes_text_literally() {
     let long = "ß".repeat(512);
     assert!(matches(&format!("content:{long}"), long.as_bytes()));
 }
+
+#[test]
+fn path_filter_straddle_and_leaf_matches_are_exact() {
+    let mut index = Index::new();
+    index.insert("/home/user/dev/toge", true);
+    index.insert("/home/user/dev/toge/Cargo.toml", false);
+    index.insert("/home/user/dev/other/file.rs", false);
+    index.insert("/home/user/notes/toge.txt", false);
+    index.insert("/home/user/İdir/target.rs", false);
+    index.insert("/home/user/Üdir/target.rs", false);
+
+    let hits = |q: &str| -> Vec<String> {
+        let query = Query::parse(q).unwrap();
+        let mut paths: Vec<String> = match_query(&index, &query)
+            .into_iter()
+            .filter_map(|id| index.get_path(id))
+            .collect();
+        paths.sort();
+        paths
+    };
+
+    // Straddling parent/name match (`dev` + `/` + `toge`) AND descendant match.
+    assert_eq!(
+        hits("path:dev/toge"),
+        vec!["/home/user/dev/toge", "/home/user/dev/toge/Cargo.toml"]
+    );
+    // Leading slash straddles the separator between any parent and matching name.
+    assert_eq!(hits("path:/toge.txt"), vec!["/home/user/notes/toge.txt"]);
+    // Slash-free path filter matches either parent or filename without copying paths.
+    assert_eq!(
+        hits("path:toge"),
+        vec![
+            "/home/user/dev/toge",
+            "/home/user/dev/toge/Cargo.toml",
+            "/home/user/notes/toge.txt",
+        ]
+    );
+    // Case-sensitive path filter respects case on straddle boundary.
+    assert!(hits("case: path:Dev/toge").is_empty());
+    // Unicode case-folding across straddle boundary.
+    assert_eq!(hits("path:üdir/target"), vec!["/home/user/Üdir/target.rs"]);
+    assert_eq!(hits("path:İdir/target"), vec!["/home/user/İdir/target.rs"]);
+}

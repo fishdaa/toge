@@ -30,6 +30,7 @@ struct CompiledTerms {
 const MEMO_KNOWN: u8 = 1;
 const MEMO_DIR_OK: u8 = 2;
 const MEMO_PATH_IN_PARENT: u8 = 4;
+const MEMO_PATH_MAY_STRADDLE: u8 = 8;
 
 #[derive(Default)]
 struct DirMemo {
@@ -130,11 +131,53 @@ impl PathFilter {
         }
     }
 
-    fn needle_len(&self) -> usize {
+    fn needle_bytes(&self) -> &[u8] {
         match self {
-            Self::Exact(finder) => finder.needle().len(),
-            Self::Folded(needle) => needle.len(),
+            Self::Exact(finder) => finder.needle(),
+            Self::Folded(needle) => needle,
         }
+    }
+
+    fn needle_len(&self) -> usize {
+        self.needle_bytes().len()
+    }
+
+    fn has_slash(&self) -> bool {
+        self.needle_bytes().contains(&b'/')
+    }
+
+    /// Whether a match can straddle the `'/'` between `parent` and a child's
+    /// filename. True only if the filter contains a `'/'` and `parent` ends
+    /// with the prefix before some `'/'` in the filter.
+    fn may_straddle(&self, parent: &str) -> bool {
+        let needle = self.needle_bytes();
+        let mut parent_lower: Option<String> = None;
+        for (slash, &byte) in needle.iter().enumerate() {
+            if byte != b'/' {
+                continue;
+            }
+            if slash == 0 {
+                return true;
+            }
+            let prefix = &needle[..slash];
+            let matches = match self {
+                Self::Exact(_) => parent.as_bytes().ends_with(prefix),
+                Self::Folded(_) => {
+                    if parent.is_ascii() && prefix.is_ascii() {
+                        parent.len() >= prefix.len()
+                            && parent.as_bytes()[parent.len() - prefix.len()..]
+                                .eq_ignore_ascii_case(prefix)
+                    } else {
+                        let lowered = parent_lower.get_or_insert_with(|| parent.to_lowercase());
+                        lowered.as_bytes().ends_with(prefix)
+                    }
+                }
+            };
+            if matches {
+                return true;
+            }
+        }
+        false
     }
 
     /// Whether the filter text occurs in `entry`'s path somewhere other
@@ -394,11 +437,16 @@ pub fn candidate_ids(index: &Index, query: &Query) -> Option<Vec<u32>> {
 }
 
 pub fn match_query(index: &Index, query: &Query) -> Vec<u32> {
-    let mut ids =
-        candidate_ids(index, query).unwrap_or_else(|| (0..entry_id(index.count())).collect());
     let compiled = compile(query);
-
-    ids.retain(|&id| entry_matches(index.entry(id), query, &compiled));
+    let mut ids = match candidate_ids(index, query) {
+        Some(mut ids) => {
+            ids.retain(|&id| entry_matches(index.entry(id), query, &compiled));
+            ids
+        }
+        None => (0..entry_id(index.count()))
+            .filter(|&id| entry_matches(index.entry(id), query, &compiled))
+            .collect(),
+    };
     retain_duplicates(index, query, &mut ids);
     ids
 }
@@ -423,6 +471,38 @@ fn intersect_sorted_ids(left: &[u32], right: &[u32]) -> Vec<u32> {
 }
 
 fn entry_matches(entry: EntryRef<'_>, query: &Query, compiled: &CompiledTerms) -> bool {
+    if query.require_file && entry.is_dir {
+        return false;
+    }
+    if query.require_folder && !entry.is_dir {
+        return false;
+    }
+    if let Some(attrs) = &query.attributes
+        && attrs.dir.is_some()
+        && attrs.dir != Some(entry.is_dir)
+    {
+        return false;
+    }
+    if let Some(size_filter) = &query.size
+        && !in_range(entry.size, size_filter)
+    {
+        return false;
+    }
+    if let Some(dm) = &query.date_modified
+        && !in_range(entry.modified, dm)
+    {
+        return false;
+    }
+    if let Some(dc) = &query.date_created
+        && !in_range(entry.created, dc)
+    {
+        return false;
+    }
+    if let Some(da) = &query.date_accessed
+        && !in_range(entry.accessed, da)
+    {
+        return false;
+    }
     if let Some(exts) = &query.ext
         && (entry.is_dir
             || !exts.iter().any(|ext| {
@@ -440,51 +520,24 @@ fn entry_matches(entry: EntryRef<'_>, query: &Query, compiled: &CompiledTerms) -
     {
         return false;
     }
-    if query.require_file && entry.is_dir {
-        return false;
-    }
-    if query.require_folder && !entry.is_dir {
-        return false;
-    }
 
     if let Some(path_filter) = &compiled.path_filter {
-        let in_parent = entry
-            .parent_id()
-            .is_some_and(|dir| dir_flags(entry, dir, query, compiled) & MEMO_PATH_IN_PARENT != 0);
-        if !in_parent && !path_filter.is_in_tail(entry, &mut compiled.scratch.borrow_mut()) {
+        if let Some(dir) = entry.parent_id() {
+            let flags = dir_flags(entry, dir, query, compiled);
+            if flags & MEMO_PATH_IN_PARENT == 0 {
+                let matched = if path_filter.has_slash() {
+                    flags & MEMO_PATH_MAY_STRADDLE != 0
+                        && path_filter.is_in_tail(entry, &mut compiled.scratch.borrow_mut())
+                } else {
+                    path_filter.is_in(entry.name())
+                };
+                if !matched {
+                    return false;
+                }
+            }
+        } else if !path_filter.is_in_tail(entry, &mut compiled.scratch.borrow_mut()) {
             return false;
         }
-    }
-
-    if let Some(size_filter) = &query.size
-        && !in_range(entry.size, size_filter)
-    {
-        return false;
-    }
-
-    if let Some(dm) = &query.date_modified
-        && !in_range(entry.modified, dm)
-    {
-        return false;
-    }
-
-    if let Some(dc) = &query.date_created
-        && !in_range(entry.created, dc)
-    {
-        return false;
-    }
-
-    if let Some(da) = &query.date_accessed
-        && !in_range(entry.accessed, da)
-    {
-        return false;
-    }
-
-    if let Some(attrs) = &query.attributes
-        && attrs.dir.is_some()
-        && attrs.dir != Some(entry.is_dir)
-    {
-        return false;
     }
     if let Some(attrs) = &query.attributes
         && attrs
@@ -568,12 +621,12 @@ fn dir_flags(entry: EntryRef<'_>, dir: u32, query: &Query, compiled: &CompiledTe
     }
     let parent = entry.parent().unwrap_or_default();
     let mut flags = MEMO_KNOWN;
-    if compiled
-        .path_filter
-        .as_ref()
-        .is_some_and(|filter| filter.is_in(parent))
-    {
-        flags |= MEMO_PATH_IN_PARENT;
+    if let Some(filter) = &compiled.path_filter {
+        if filter.is_in(parent) {
+            flags |= MEMO_PATH_IN_PARENT;
+        } else if filter.may_straddle(parent) {
+            flags |= MEMO_PATH_MAY_STRADDLE;
+        }
     }
     if compiled.parent.is_some() || query.depth.is_some() {
         // Any entry of the directory with a plain name gives the same answer,
