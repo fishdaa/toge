@@ -259,6 +259,13 @@ impl Dirs {
         self.paths.len()
     }
 
+    pub(crate) fn live_paths(&self) -> impl Iterator<Item = &str> {
+        self.paths
+            .iter()
+            .zip(&self.refs)
+            .filter_map(|(path, &refs)| (refs > 0).then_some(path.as_ref()))
+    }
+
     /// The ID for `dir`, adding a reference to it, and whether the ID was
     /// newly assigned (a new or reused slot).
     pub(crate) fn intern(&mut self, dir: &str) -> (u32, bool) {

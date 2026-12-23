@@ -9,7 +9,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process;
-use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
@@ -18,12 +19,12 @@ use toge_core::index::{Entry, EntryRef, Index, Metadata, entry_id};
 use toge_core::ipc::{
     DaemonStatus, MAX_IPC_MESSAGE_SIZE, MAX_STREAM_FRAME_SIZE, QueryRequest, Request, Response,
     ResultRow, ResultsResponse, STREAM_BATCH_SIZE, StatusResponse, StreamEvent, StreamOrder,
-    StreamQueryRequest, StreamSummary,
+    StreamQueryRequest, StreamSummary, WatcherBackend,
 };
 use toge_core::matcher::{QueryMatcher, candidate_ids, match_query};
 use toge_core::query::Query;
 use toge_core::sort::{OrderCache, SortKey};
-use toge_core::sys::inotify::is_watch_limit_error;
+use toge_core::sys::inotify::{is_watch_limit_error, read_max_user_watches};
 use toge_core::sys::{FanotifyWatcher, FsWatcher, InotifyWatcher, WatchEvent};
 use toge_core::walker::{
     Excludes, excluded_under_roots, has_hidden_ancestor_dir, is_hidden_dir_path, reconcile_live,
@@ -166,9 +167,12 @@ struct WatcherStatus {
     watched_dir_count: usize,
     watch_failure_count: usize,
     watch_overflow_count: u64,
+    backend: WatcherBackend,
+    watch_limit: Option<usize>,
 }
 
 const WATCHER_LOG_LIMIT: usize = 50;
+const WATCHER_POLL_TIMEOUT: Duration = Duration::from_millis(250);
 const WATCHER_REMEDIATION: &str = "Live updates unavailable: watcher setup failed. Enable fanotify with `sudo setcap cap_sys_admin,cap_dac_read_search+ep <path-to-toged>` (the `toged` beside your Toge binaries, or `$(command -v toged)`), then restart Toge.";
 
 fn append_watcher_log(st: &mut StatusState, message: impl Into<String>) {
@@ -348,16 +352,42 @@ fn replace_index(daemon: &Daemon, mut index: Index) -> u64 {
 /// A cached index is served immediately and then reconciled with the disk in the
 /// background, since changes made while the daemon was stopped can only be found
 /// by walking. Without a usable cache, a fresh index is built first.
-fn start_index(state_dir: &Path, config: &Config, daemon: &Daemon, watcher_failure: Option<&str>) {
+fn start_index(
+    state_dir: &Path,
+    config: &Config,
+    daemon: &Daemon,
+    watcher_failure: Option<&str>,
+    reconciled_dirs_tx: Option<&mpsc::Sender<Vec<PathBuf>>>,
+) {
     let start = Instant::now();
     let Ok(cached) = Index::load(&state_dir.join("index.bin")) else {
         let (index, duration) = build_index(config, daemon);
         let _ = save_index(&index, state_dir);
-        replace_index(daemon, index);
-        let mut st = daemon.status();
-        st.build_duration_ms = duration;
-        st.last_updated_unix = current_unix_time();
-        hand_off_to_watcher(&mut st, watcher_failure);
+        let generation = replace_index(daemon, index);
+        {
+            let mut st = daemon.status();
+            st.build_duration_ms = duration;
+            st.last_updated_unix = current_unix_time();
+            hand_off_to_watcher(&mut st, watcher_failure);
+        }
+        // Wait for watcher installation, then catch up any files/dirs created
+        // after their parent was scanned during the cold build.
+        loop {
+            if daemon.status().status != DaemonStatus::StartingWatcher {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        if reconcile_served_index(config, daemon, generation) {
+            let reconciled_dirs = {
+                let state = daemon.index.read();
+                let _ = save_index(&state.index, state_dir);
+                reconciled_dirs_tx.map(|_| state.index.dir_paths())
+            };
+            if let (Some(tx), Some(dirs)) = (reconciled_dirs_tx, reconciled_dirs) {
+                let _ = tx.send(dirs);
+            }
+        }
         return;
     };
 
@@ -388,10 +418,14 @@ fn start_index(state_dir: &Path, config: &Config, daemon: &Daemon, watcher_failu
     if !reconcile_served_index(config, daemon, generation) {
         return;
     }
-    {
+    let reconciled_dirs = {
         // Saving only reads the index, so queries keep running meanwhile.
         let state = daemon.index.read();
         let _ = save_index(&state.index, state_dir);
+        reconciled_dirs_tx.map(|_| state.index.dir_paths())
+    };
+    if let (Some(tx), Some(dirs)) = (reconciled_dirs_tx, reconciled_dirs) {
+        let _ = tx.send(dirs);
     }
     let mut st = daemon.status();
     st.build_duration_ms = elapsed_ms(start);
@@ -575,8 +609,41 @@ fn remove_deleted_path(index: &mut Index, path: &str, roots: &[PathBuf]) {
     }
 }
 
+#[cfg(test)]
 fn mark_watcher_unavailable(daemon: &Daemon, detail: &str) {
     mark_watcher_unavailable_locked(&mut daemon.status(), detail);
+}
+
+fn mark_watcher_init_failed(daemon: &Daemon, err: &WatcherInitError) {
+    let mut st = daemon.status();
+    if err.backend != WatcherBackend::None {
+        st.watcher.backend = err.backend;
+    }
+    if err.watch_limit.is_some() {
+        st.watcher.watch_limit = err.watch_limit;
+    }
+    if err.watched_dir_count > 0 {
+        st.watcher.watched_dir_count = err.watched_dir_count;
+    }
+    mark_watcher_unavailable_locked(&mut st, &err.detail);
+}
+
+fn mark_watcher_enospc(
+    daemon: &Daemon,
+    watch_count: usize,
+    watch_limit: Option<usize>,
+    context: &str,
+) {
+    let limit_suffix = watch_limit.map_or_else(String::new, |limit| format!(" ({limit})"));
+    let detail = format!(
+        "ENOSPC: inotify watch limit reached while watching {context} (fs.inotify.max_user_watches{limit_suffix}); upgrade to fanotify for unlimited watching"
+    );
+    eprintln!("{detail}");
+    let mut st = daemon.status();
+    st.watcher.backend = WatcherBackend::Inotify;
+    st.watcher.watched_dir_count = watch_count;
+    st.watcher.watch_limit = watch_limit;
+    mark_watcher_unavailable_locked(&mut st, &detail);
 }
 
 fn mark_watcher_unavailable_locked(st: &mut StatusState, detail: &str) {
@@ -608,6 +675,8 @@ fn status_response(st: &StatusState, indexed_count: usize) -> StatusResponse {
         watcher_log: st.watcher_log.clone(),
         last_updated_unix: st.last_updated_unix,
         build_duration_ms: st.build_duration_ms,
+        watcher_backend: st.watcher.backend,
+        watch_limit: st.watcher.watch_limit,
     }
 }
 
@@ -621,6 +690,27 @@ impl ActiveWatcher {
         match self {
             Self::Fanotify(_) => "fanotify",
             Self::Inotify(_) => "inotify",
+        }
+    }
+
+    fn watch_count(&self) -> usize {
+        match self {
+            Self::Fanotify(watcher) => watcher.fs_count(),
+            Self::Inotify(watcher) => watcher.watch_count(),
+        }
+    }
+
+    fn wait_for_events(&self, timeout: Duration) -> io::Result<bool> {
+        match self {
+            Self::Fanotify(watcher) => watcher.wait_for_events(timeout),
+            Self::Inotify(watcher) => watcher.wait_for_events(timeout),
+        }
+    }
+
+    fn watch_known_dirs(&mut self, root: &Path, known_dirs: &[PathBuf]) -> io::Result<usize> {
+        match self {
+            Self::Fanotify(watcher) => watcher.watch(root).map(|()| 0),
+            Self::Inotify(watcher) => watcher.watch_known_dirs(root, known_dirs),
         }
     }
 }
@@ -648,6 +738,14 @@ impl FsWatcher for ActiveWatcher {
     }
 }
 
+#[derive(Debug)]
+struct WatcherInitError {
+    detail: String,
+    backend: WatcherBackend,
+    watched_dir_count: usize,
+    watch_limit: Option<usize>,
+}
+
 struct InitializedWatcher {
     watcher: ActiveWatcher,
     status: WatcherStatus,
@@ -662,29 +760,50 @@ fn is_permission_error(err: &io::Error) -> bool {
 fn init_inotify_watcher(
     dirs: &[PathBuf],
     excludes: Excludes,
-) -> Result<InitializedWatcher, String> {
+    known_dirs: Option<&[PathBuf]>,
+) -> Result<InitializedWatcher, WatcherInitError> {
+    let watch_limit = read_max_user_watches();
     let mut watcher = InotifyWatcher::new(excludes).map_err(|err| {
-        if is_watch_limit_error(&err) {
+        let detail = if is_watch_limit_error(&err) {
             format!(
-                "inotify watch limit reached ({err}); increase fs.inotify.max_user_watches or enable fanotify"
+                "ENOSPC: inotify watch limit reached ({err}); increase fs.inotify.max_user_watches or upgrade to fanotify"
             )
         } else {
             format!("inotify initialization error: {err}")
+        };
+        WatcherInitError {
+            detail,
+            backend: WatcherBackend::Inotify,
+            watched_dir_count: 0,
+            watch_limit,
         }
     })?;
 
     for dir in dirs {
-        if let Err(err) = watcher.watch(dir) {
-            if is_watch_limit_error(&err) {
-                return Err(format!(
-                    "inotify watch limit exceeded while watching {} (fs.inotify.max_user_watches); enable fanotify for large directory trees",
+        let has_known_for_root =
+            known_dirs.is_some_and(|known| known.iter().any(|path| path.starts_with(dir)));
+        let result = if let Some(known) = known_dirs
+            && has_known_for_root
+        {
+            watcher.watch_known_dirs(dir, known).map(|_| ())
+        } else {
+            watcher.watch(dir)
+        };
+        if let Err(err) = result {
+            let detail = if is_watch_limit_error(&err) {
+                format!(
+                    "ENOSPC: inotify watch limit exceeded while watching {} (fs.inotify.max_user_watches); upgrade to fanotify for large directory trees",
                     dir.display()
-                ));
-            }
-            return Err(format!(
-                "failed to watch {} with inotify: {err}",
-                dir.display()
-            ));
+                )
+            } else {
+                format!("failed to watch {} with inotify: {err}", dir.display())
+            };
+            return Err(WatcherInitError {
+                detail,
+                backend: WatcherBackend::Inotify,
+                watched_dir_count: watcher.watch_count(),
+                watch_limit,
+            });
         }
     }
 
@@ -696,20 +815,27 @@ fn init_inotify_watcher(
             watched_dir_count: count,
             watch_failure_count: 0,
             watch_overflow_count: 0,
+            backend: WatcherBackend::Inotify,
+            watch_limit,
         },
         log_message: format!("Watching {count} directories with inotify (unprivileged)"),
     })
 }
 
-fn init_watcher(dirs: &[PathBuf], excludes: Excludes) -> Result<InitializedWatcher, String> {
-    init_watcher_with(dirs, excludes, FanotifyWatcher::new)
+fn init_watcher_with_known_dirs(
+    dirs: &[PathBuf],
+    excludes: Excludes,
+    known_dirs: Option<&[PathBuf]>,
+) -> Result<InitializedWatcher, WatcherInitError> {
+    init_watcher_with(dirs, excludes, known_dirs, FanotifyWatcher::new)
 }
 
 fn init_watcher_with(
     dirs: &[PathBuf],
     excludes: Excludes,
+    known_dirs: Option<&[PathBuf]>,
     try_fanotify: impl FnOnce() -> io::Result<FanotifyWatcher>,
-) -> Result<InitializedWatcher, String> {
+) -> Result<InitializedWatcher, WatcherInitError> {
     match try_fanotify() {
         Ok(mut fanotify) => {
             let mut perm_denied = false;
@@ -733,7 +859,7 @@ fn init_watcher_with(
             }
 
             if perm_denied {
-                return init_inotify_watcher(dirs, excludes);
+                return init_inotify_watcher(dirs, excludes, known_dirs);
             }
 
             if failures == 0 {
@@ -743,16 +869,28 @@ fn init_watcher_with(
                         watched_dir_count: fanotify.fs_count(),
                         watch_failure_count: 0,
                         watch_overflow_count: 0,
+                        backend: WatcherBackend::Fanotify,
+                        watch_limit: None,
                     },
                     watcher: ActiveWatcher::Fanotify(fanotify),
                     log_message: "using fanotify filesystem watcher".to_string(),
                 });
             }
 
-            Err(last_err.unwrap_or_else(|| "fanotify watch setup failed".into()))
+            Err(WatcherInitError {
+                detail: last_err.unwrap_or_else(|| "fanotify watch setup failed".into()),
+                backend: WatcherBackend::Fanotify,
+                watched_dir_count: 0,
+                watch_limit: None,
+            })
         }
-        Err(err) if is_permission_error(&err) => init_inotify_watcher(dirs, excludes),
-        Err(err) => Err(format!("fanotify initialization error: {err}")),
+        Err(err) if is_permission_error(&err) => init_inotify_watcher(dirs, excludes, known_dirs),
+        Err(err) => Err(WatcherInitError {
+            detail: format!("fanotify initialization error: {err}"),
+            backend: WatcherBackend::None,
+            watched_dir_count: 0,
+            watch_limit: None,
+        }),
     }
 }
 
@@ -1569,15 +1707,21 @@ fn main() {
 
     let socket = socket_path.unwrap_or_else(|| state_dir.join("toged.sock"));
 
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let (reconciled_tx, reconciled_rx) = mpsc::channel::<Vec<PathBuf>>();
+
     let watcher_state = Arc::clone(&daemon);
     let watcher_state_dir = state_dir.clone();
     let watcher_config_dir = config_dir.clone();
     let watcher_config = config.clone();
+    let watcher_shutdown = Arc::clone(&shutdown);
     let watcher_failure = start_watcher(
         watcher_state,
         watcher_state_dir,
         watcher_config_dir,
         watcher_config,
+        reconciled_rx,
+        watcher_shutdown,
     );
 
     let index_state_dir = state_dir.clone();
@@ -1585,22 +1729,31 @@ fn main() {
     let index_state = Arc::clone(&daemon);
     let spawn_result = thread::Builder::new().spawn({
         let watcher_failure = watcher_failure.clone();
+        let reconciled_tx = reconciled_tx.clone();
         move || {
             start_index(
                 &index_state_dir,
                 &index_config,
                 &index_state,
                 watcher_failure.as_deref(),
+                Some(&reconciled_tx),
             );
         }
     });
 
     if let Err(err) = spawn_result {
         eprintln!("background indexing unavailable: {err}");
-        start_index(&state_dir, &config, &daemon, watcher_failure.as_deref());
+        start_index(
+            &state_dir,
+            &config,
+            &daemon,
+            watcher_failure.as_deref(),
+            Some(&reconciled_tx),
+        );
     }
 
     serve(&state_dir, &config_dir, &config, &daemon, &socket).unwrap();
+    shutdown.store(true, AtomicOrdering::Release);
 }
 
 /// Watcher events applied per index-lock acquisition.
@@ -1882,58 +2035,109 @@ fn start_watcher(
     state_dir: PathBuf,
     config_dir: PathBuf,
     config: Config,
+    reconciled_dirs_rx: mpsc::Receiver<Vec<PathBuf>>,
+    shutdown: Arc<AtomicBool>,
 ) -> Option<String> {
     let spawn_result = thread::Builder::new()
         .name("fs-watcher".into())
         .spawn(move || {
             loop {
+                if shutdown.load(AtomicOrdering::Acquire) {
+                    return;
+                }
                 if daemon.status().status == DaemonStatus::StartingWatcher {
                     break;
                 }
-                thread::sleep(std::time::Duration::from_millis(100));
+                thread::sleep(Duration::from_millis(20));
             }
 
             let dirs = discover_roots(&config);
             let excludes = index_excludes(&config);
+            let known_dirs = daemon.index.read().index.dir_paths();
             let InitializedWatcher {
                 mut watcher,
                 status: watcher_status,
                 log_message,
-            } = match init_watcher(&dirs, excludes.clone()) {
+            } = match init_watcher_with_known_dirs(&dirs, excludes.clone(), Some(&known_dirs)) {
                 Ok(initialized) => initialized,
-                Err(detail) => {
-                    eprintln!("Failed to initialize filesystem watcher: {detail}");
-                    mark_watcher_unavailable(&daemon, &detail);
+                Err(err) => {
+                    eprintln!("Failed to initialize filesystem watcher: {}", err.detail);
+                    mark_watcher_init_failed(&daemon, &err);
                     return;
                 }
             };
 
+            let watch_limit = watcher_status.watch_limit;
+            let mut last_watch_count = watcher_status.watched_dir_count;
             let scope = WatchScope::new(&dirs, excludes, &state_dir, &config_dir);
             let resync = Arc::new(Mutex::new(Resync::default()));
             mark_watcher_ready(&daemon, watcher_status, log_message);
 
-            loop {
+            while !shutdown.load(AtomicOrdering::Acquire) {
+                let mut added_watches = 0usize;
+                while let Ok(reconciled_dirs) = reconciled_dirs_rx.try_recv() {
+                    if matches!(watcher, ActiveWatcher::Inotify(_)) {
+                        for root in &dirs {
+                            match watcher.watch_known_dirs(root, &reconciled_dirs) {
+                                Ok(added) => added_watches += added,
+                                Err(err) => {
+                                    if is_watch_limit_error(&err) {
+                                        mark_watcher_enospc(
+                                            &daemon,
+                                            watcher.watch_count(),
+                                            watch_limit,
+                                            &format!("reconciled root {}", root.display()),
+                                        );
+                                        return;
+                                    }
+                                    eprintln!(
+                                        "Failed to sync inotify watches for {}: {err}",
+                                        root.display()
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                if added_watches > 0 {
+                    // Catch any files created in newly discovered directories between
+                    // the reconciliation walk and inotify watch installation.
+                    request_resync(&resync, &daemon, &config, &state_dir);
+                }
+
                 let events = match watcher.poll_events() {
                     Ok(ev) => ev,
                     Err(e) => {
                         if e.kind() == io::ErrorKind::WouldBlock {
-                            thread::sleep(std::time::Duration::from_millis(100));
+                            let _ = watcher.wait_for_events(WATCHER_POLL_TIMEOUT);
                             continue;
                         }
                         if is_watch_limit_error(&e) {
-                            let detail = "inotify watch limit exceeded while watching new subdirectory (fs.inotify.max_user_watches); enable fanotify for large directory trees";
-                            eprintln!("{detail}");
-                            mark_watcher_unavailable(&daemon, detail);
+                            mark_watcher_enospc(
+                                &daemon,
+                                watcher.watch_count(),
+                                watch_limit,
+                                "new subdirectory",
+                            );
                             return;
                         }
                         eprintln!("{} poll error: {e}", watcher.kind());
-                        thread::sleep(std::time::Duration::from_secs(1));
+                        thread::sleep(Duration::from_secs(1));
                         continue;
                     }
                 };
 
+                let current_watch_count = watcher.watch_count();
+                if current_watch_count != last_watch_count {
+                    last_watch_count = current_watch_count;
+                    daemon.status().watcher.watched_dir_count = current_watch_count;
+                }
+
                 if events.is_empty() {
-                    thread::sleep(std::time::Duration::from_millis(100));
+                    if let Err(e) = watcher.wait_for_events(WATCHER_POLL_TIMEOUT) {
+                        eprintln!("{} wait error: {e}", watcher.kind());
+                        thread::sleep(WATCHER_POLL_TIMEOUT);
+                    }
                     continue;
                 }
 
@@ -1944,12 +2148,26 @@ fn start_watcher(
                 if had_overflow {
                     for root in &scope.roots {
                         if let Err(err) = watcher.watch(root) {
+                            if is_watch_limit_error(&err) {
+                                mark_watcher_enospc(
+                                    &daemon,
+                                    watcher.watch_count(),
+                                    watch_limit,
+                                    &format!("overflow repair for {}", root.display()),
+                                );
+                                return;
+                            }
                             eprintln!(
                                 "Failed to repair {} watches for {} after overflow: {err}",
                                 watcher.kind(),
                                 root.display()
                             );
                         }
+                    }
+                    let repaired_count = watcher.watch_count();
+                    if repaired_count != last_watch_count {
+                        last_watch_count = repaired_count;
+                        daemon.status().watcher.watched_dir_count = repaired_count;
                     }
                 }
                 if apply_changes(&daemon, &changes, &config, &scope.roots) {

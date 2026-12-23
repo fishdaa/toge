@@ -545,6 +545,25 @@ impl Index {
         self.dirs.slot_count()
     }
 
+    /// Deduplicated directory paths currently represented in the index.
+    ///
+    /// Includes both indexed directory entries (including empty directories)
+    /// and any active parent directories not stored as standalone entries.
+    pub fn dir_paths(&self) -> Vec<std::path::PathBuf> {
+        let mut out = Vec::new();
+        for entry in self.iter() {
+            if entry.is_dir {
+                out.push(std::path::PathBuf::from(entry.path()));
+            }
+        }
+        for dir in self.dirs.live_paths() {
+            if !dir.is_empty() && self.id_by_path(dir).is_none() {
+                out.push(std::path::PathBuf::from(dir));
+            }
+        }
+        out
+    }
+
     /// Mark this index as the replacement of `previous`, invalidating IDs
     /// handed out by it.
     pub fn succeed(&mut self, previous: &Index) {

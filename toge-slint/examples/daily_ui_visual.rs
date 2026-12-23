@@ -393,6 +393,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         watcher_log: Vec::new(),
         last_updated_unix: 0,
         build_duration_ms: 0,
+        watcher_backend: toge_core::ipc::WatcherBackend::None,
+        watch_limit: None,
     }));
     let reindex_count = Arc::new(AtomicUsize::new(0));
     let stop = Arc::new(AtomicBool::new(false));

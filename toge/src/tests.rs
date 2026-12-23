@@ -128,3 +128,36 @@ fn render_jsonl_emits_one_object_per_row() {
         )
     );
 }
+
+#[test]
+fn render_status_json_includes_watcher_backend_and_limit() {
+    let status = toge_core::ipc::StatusResponse {
+        indexed_count: 500,
+        status: toge_core::ipc::DaemonStatus::Ready,
+        status_message: "Indexed 500 entries".into(),
+        watcher_healthy: true,
+        watched_dir_count: 4_120,
+        watch_failure_count: 0,
+        watch_overflow_count: 0,
+        watcher_log: Vec::new(),
+        last_updated_unix: 0,
+        build_duration_ms: 42,
+        watcher_backend: toge_core::ipc::WatcherBackend::Inotify,
+        watch_limit: Some(207_486),
+    };
+    assert_eq!(
+        super::render_status_json(&status),
+        "{\"status\":\"ready\",\"ready\":true,\"message\":\"Indexed 500 entries\",\"indexed_count\":500,\"watcher_healthy\":true,\"watcher_backend\":\"inotify\",\"watched_dir_count\":4120,\"watch_limit\":207486,\"build_duration_ms\":42}"
+    );
+
+    let fanotify_status = toge_core::ipc::StatusResponse {
+        watcher_backend: toge_core::ipc::WatcherBackend::Fanotify,
+        watched_dir_count: 2,
+        watch_limit: None,
+        ..status
+    };
+    assert_eq!(
+        super::render_status_json(&fanotify_status),
+        "{\"status\":\"ready\",\"ready\":true,\"message\":\"Indexed 500 entries\",\"indexed_count\":500,\"watcher_healthy\":true,\"watcher_backend\":\"fanotify\",\"watched_dir_count\":2,\"watch_limit\":null,\"build_duration_ms\":42}"
+    );
+}
