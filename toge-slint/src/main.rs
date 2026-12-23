@@ -28,23 +28,71 @@ mod windows;
 mod worker;
 slint::include_modules!();
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
+const USAGE: &str =
+    "Usage: toge-slint [--new-window | --toggle | --hide | --background | --version | --help]";
+
+#[derive(Debug, PartialEq, Eq)]
+enum CliAction {
+    Help,
+    Version,
+    RequestWatcherAccess(std::path::PathBuf),
+    Run(instance::Request),
+}
+
+fn parse_cli(args: &[std::ffi::OsString]) -> Result<CliAction, &'static str> {
     if args
         .first()
         .is_some_and(|arg| arg == "--request-watcher-access")
     {
-        if args.len() != 2 {
-            return Err("Usage: toge-slint --request-watcher-access path/to/toged".into());
+        return if args.len() == 2 {
+            Ok(CliAction::RequestWatcherAccess(std::path::PathBuf::from(
+                &args[1],
+            )))
+        } else {
+            Err("Usage: toge-slint --request-watcher-access path/to/toged")
+        };
+    }
+    match args {
+        [arg] if arg == "--help" || arg == "-h" => Ok(CliAction::Help),
+        [arg] if arg == "--version" || arg == "-V" => Ok(CliAction::Version),
+        [] => instance::Request::from_arg(None)
+            .map(CliAction::Run)
+            .ok_or(USAGE),
+        [arg] => instance::Request::from_arg(arg.to_str())
+            .map(CliAction::Run)
+            .ok_or(USAGE),
+        _ => Err(USAGE),
+    }
+}
+
+fn print_help() {
+    println!("toge-slint {}", env!("CARGO_PKG_VERSION"));
+    println!();
+    println!("{USAGE}");
+    println!();
+    println!("Options:");
+    println!("  --new-window   Open a new search window");
+    println!("  --toggle       Show or hide the search window");
+    println!("  --hide         Hide the search window if running");
+    println!("  --background   Start in the background tray without opening a window");
+    println!("  -h, --help     Print help");
+    println!("  -V, --version  Print version");
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let request = match parse_cli(&args)? {
+        CliAction::Help => {
+            print_help();
+            return Ok(());
         }
-        return access::request(std::path::Path::new(&args[1]));
-    }
-    let request = match args.as_slice() {
-        [] => instance::Request::from_arg(None),
-        [arg] => instance::Request::from_arg(arg.to_str()),
-        _ => None,
-    }
-    .ok_or("Usage: toge-slint [--new-window | --toggle | --hide | --background]")?;
+        CliAction::Version => {
+            println!("toge-slint {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        CliAction::RequestWatcherAccess(path) => return access::request(&path),
+        CliAction::Run(request) => request,
+    };
     let socket = instance::socket_path();
     match instance::send(&socket, request) {
         Ok(true) => return Ok(()),
@@ -94,4 +142,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     result?;
     Ok(())
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+    use std::ffi::OsString;
+
+    fn os(items: &[&str]) -> Vec<OsString> {
+        items.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn cli_version_and_help_flags_parse_cleanly() {
+        assert_eq!(parse_cli(&os(&["--version"])), Ok(CliAction::Version));
+        assert_eq!(parse_cli(&os(&["-V"])), Ok(CliAction::Version));
+        assert_eq!(parse_cli(&os(&["--help"])), Ok(CliAction::Help));
+        assert_eq!(parse_cli(&os(&["-h"])), Ok(CliAction::Help));
+        assert_eq!(
+            parse_cli(&os(&["--toggle"])),
+            Ok(CliAction::Run(instance::Request::Toggle))
+        );
+        assert_eq!(
+            parse_cli(&os(&[])),
+            Ok(CliAction::Run(instance::Request::Show))
+        );
+        assert!(parse_cli(&os(&["--unknown"])).is_err());
+        assert!(parse_cli(&os(&["--version", "--help"])).is_err());
+    }
 }
