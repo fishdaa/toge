@@ -320,7 +320,7 @@ fn enable_live_updates() {
     let socket = crate::client::socket_path();
     std::thread::spawn(move || {
         let outcome = (|| -> std::io::Result<Option<toge_core::ipc::StatusResponse>> {
-            let binary = crate::client::daemon_binary()?;
+            let binary = crate::client::sibling_daemon_binary()?;
             crate::access::grant_live_updates(&binary)?;
             crate::client::restart_daemon(&socket)?;
             Ok(wait_for_watcher_status(&socket, Duration::from_secs(5)))
