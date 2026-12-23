@@ -34,6 +34,7 @@ struct State {
 pub struct Mailbox {
     state: Mutex<State>,
     wake: Condvar,
+    status_dirty: std::sync::atomic::AtomicBool,
 }
 impl Mailbox {
     pub fn submit(&self, text: String, immediate: bool) {
@@ -53,6 +54,14 @@ impl Mailbox {
                 },
         });
         self.wake.notify_one();
+    }
+    fn mark_status_dirty(&self) {
+        self.status_dirty
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+    fn take_status_dirty(&self) -> bool {
+        self.status_dirty
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
     }
     /// Table sort used when the next session opens.
     pub fn set_sort(&self, sort: Option<(i32, bool)>) {
@@ -212,6 +221,7 @@ fn wait_until_ready(
         let health = crate::format::index_health(Some(&status));
         let degraded = watcher_degraded(&status);
         let (banner_text, action_label) = crate::format::watcher_banner_copy(&status);
+        mailbox.mark_status_dirty();
         let m = mailbox.clone();
         let id = q.id;
         let _ = ui.upgrade_in_event_loop(move |ui| {
@@ -688,6 +698,14 @@ fn build_poll_snapshots(
     (main, options)
 }
 
+fn poll_main_should_publish(
+    mailbox: &Mailbox,
+    shown_main: Option<&MainPollSnapshot>,
+    next_main: &MainPollSnapshot,
+) -> bool {
+    mailbox.take_status_dirty() || shown_main != Some(next_main)
+}
+
 fn poll_index_status(
     ui: &slint::Weak<crate::AppWindow>,
     socket: &std::path::Path,
@@ -698,7 +716,7 @@ fn poll_index_status(
     while !mailbox.closed() {
         let raw_status = crate::client::status(socket).ok();
         let (next_main, next_options) = build_poll_snapshots(raw_status.as_ref());
-        let main_changed = shown_main.as_ref() != Some(&next_main);
+        let main_changed = poll_main_should_publish(mailbox, shown_main.as_ref(), &next_main);
         let options_changed = shown_options.as_ref() != Some(&next_options);
         if main_changed || options_changed {
             if main_changed {
@@ -1194,6 +1212,54 @@ mod tests {
         let (main_back, opt_back) = build_poll_snapshots(Some(&healthy));
         assert_eq!(main_back.1, crate::IndexHealth::Ready);
         assert!(opt_back.as_ref().unwrap().active);
+    }
+
+    #[test]
+    fn superseded_wait_invalidates_poll_cache_so_next_ready_poll_publishes() {
+        use toge_core::ipc::{DaemonStatus, StatusResponse, WatcherBackend};
+
+        let ready = StatusResponse {
+            indexed_count: 100,
+            status: DaemonStatus::Ready,
+            status_message: String::new(),
+            watcher_healthy: true,
+            watched_dir_count: 40,
+            watch_failure_count: 0,
+            watch_overflow_count: 0,
+            watcher_log: Vec::new(),
+            last_updated_unix: 0,
+            build_duration_ms: 0,
+            watcher_backend: WatcherBackend::Inotify,
+            watch_limit: Some(524_288),
+        };
+        let (ready_main, _) = build_poll_snapshots(Some(&ready));
+        let mailbox = Mailbox::default();
+
+        // Poller already cached Ready.
+        let shown = Some(ready_main.clone());
+        assert!(!poll_main_should_publish(
+            &mailbox,
+            shown.as_ref(),
+            &ready_main
+        ));
+
+        // Query A enters wait_until_ready during a brief restart and publishes Working,
+        // then Query B supersedes it and opens directly after recovery.
+        mailbox.mark_status_dirty();
+        mailbox.submit("new".into(), false);
+
+        // Even with the exact same Ready snapshot, the next poll must publish to restore Ready.
+        assert!(poll_main_should_publish(
+            &mailbox,
+            shown.as_ref(),
+            &ready_main
+        ));
+        // Once consumed, subsequent unchanged polls are skipped again.
+        assert!(!poll_main_should_publish(
+            &mailbox,
+            shown.as_ref(),
+            &ready_main
+        ));
     }
 
     #[test]
