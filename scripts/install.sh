@@ -29,7 +29,7 @@ if [ ! -x "$script_dir/toge-slint" ] || [ ! -x "$script_dir/toge" ] || [ ! -x "$
   name="toge-${version}-${target}"; tmp=$(mktemp -d); base="https://github.com/$repo/releases/download/$version/$name"
   curl -fL "$base.tar.gz" -o "$tmp/$name.tar.gz"
   curl -fL "$base.sha256" -o "$tmp/$name.sha256"
-  (cd "$tmp" && sha256sum -c "$name.sha256")
+  (cd "$tmp" && awk -v f="$name.tar.gz" '{print $1 "  " f}' "$name.sha256" | sha256sum -c -)
   tar -xzf "$tmp/$name.tar.gz" -C "$tmp"; script_dir="$tmp/$name"
 fi
 mkdir -p "$prefix/bin" "$data_home/icons/hicolor/scalable/apps" "$data_home/applications"
