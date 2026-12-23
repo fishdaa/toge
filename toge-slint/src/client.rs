@@ -385,14 +385,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("daemon.sock");
         let listener = UnixListener::bind(&path).unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
         let server = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             let mut request = [0; 9];
             stream.read_exact(&mut request).unwrap();
             assert_eq!(request[8], 2); // Status request
-            thread::sleep(STATUS_TIMEOUT + Duration::from_millis(100));
+            let _ = done_rx.recv();
+            drop(stream);
         });
         assert!(ensure_daemon_running(&path).is_ok());
+        let _ = done_tx.send(());
         server.join().unwrap();
     }
 
