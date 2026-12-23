@@ -1,15 +1,11 @@
 ### Added
 
-- **Linux installer & desktop integration (#55, #59):** Bundled `install.sh` (local tarball and one-line remote install with SHA-256 verification), `uninstall.sh`, `.desktop` launcher entry, SVG icon, and interactive setup prompting for watch directories, watcher mode (`inotify` vs `fanotify`), login autostart (`toge-slint --background`), and size indexing.
-- **Unprivileged hybrid watcher (#59):** Pure-`libc` `InotifyWatcher` fallback when `toged` starts without `fanotify` capabilities, giving first-time users live updates out of the box while keeping automatic `FanotifyWatcher` upgrade for `/` or large trees.
-- **First-run & daily-use Slint UI (#56, #57, #59):** Live initial-indexing spinner/status, in-app "Live updates off" banner with verified sibling-only Polkit capability grants, `toge-slint --background` tray startup, main-window toolbar (Toggle Preview, Query Help `?`, Options), search Clear (`×`) and double-`Escape`, expanded tabbed `OptionsWindow` (General / Folders / Shortcuts), context-menu shortcut hints, and version display in `AboutWindow`.
+- **Theme setting (`System` / `Light` / `Dark`) (#62):** Added **Appearance → Theme** in `OptionsWindow` → General, persisted in `slint-ui.toml`, applied live across all open windows (`AppWindow`, `OptionsWindow`, `AboutWindow`, `AccessWindow`), and automatically re-rendering syntax-highlighted code/text previews while preserving the user's Wrap toggle.
+- **Hotkeys & XDG `GlobalShortcuts` portal v2 improvements (#63):**
+  - Track authoritative desktop-granted `trigger_description` values from `BindShortcuts`, `ListShortcuts`, and `ShortcutsChanged`, handle session `Closed` signals, reuse active portal sessions when bindings are unchanged, support portal v2 **Configure in Desktop…** (`ConfigureShortcuts`), and enforce bounded portal request timeouts.
+  - Added punctuation & navigation key support (`,`, `.`, `/`, `;`, `-`, `=`, `[`, `]`, `Backspace`, `Left`, `Right`), default shortcuts for **Open options** (`Ctrl+,`) and **Toggle preview pane** (`Alt+P`), modifier guardrails for global and typing-active shortcuts, grouped **In-app** / **Systemwide** sections with **Reset defaults**, copyable compositor fallback commands, and live-synced context-menu shortcut hints.
 
 ### Changed
 
-- **UI-to-daemon search latency (#54):** Direct session open with inline first page (`OpenSessionPage`), deferred 15 ms preview emission, 30 ms typing debounce, cached `config.toml` metadata, and zero idle UI wakeups — cutting typed search latency from ~102–129 ms to ~31–58 ms and per-search IPC from 3 connections / 4 requests to 1 / 1.
-- Updated `README.md` and crate guides with Quick Install instructions, a query syntax quick reference, hybrid watcher documentation, and current repository links (#55, #59).
-
-### Fixed
-
-- Properly escape and parse `#`, `,`, `"`, and `\` inside `config.toml` string arrays, reload `toged` when saving configuration changes from `OptionsWindow`, and quote desktop `Exec=` paths containing spaces (#57, #59).
-- Preserve `inotify` watch descriptors across same-batch directory delete/recreate and repair recursive watch coverage on `IN_Q_OVERFLOW` (#59).
+- **Optimized `inotify` performance & smooth `fanotify` transition (#61):** Seeded `inotify` watches from the existing index (skipping a redundant full filesystem walk), added `inotify` watch-count headroom warnings (>80% of `max_user_watches`), surfaced one-click `inotify` → `fanotify` upgrades in Options, replaced the Options toolbar label with a crisp vector settings gear icon, and guarded against startup/reconciliation races and symlink-ancestor watch leaks.
+- **Config cleanup (#63):** Removed the unused `[keyboard]` section from `toge-core` (`toge-slint` uses `shortcuts.conf`), while keeping backward-compatible parsing that silently ignores legacy `[keyboard]` sections in existing `config.toml` files.

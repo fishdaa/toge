@@ -6,6 +6,20 @@ The format is based on Keep a Changelog and the project follows Semantic Version
 
 ## [Unreleased]
 
+## [0.2.5] - 2026-12-23
+
+### Added
+
+- **Theme setting (`System` / `Light` / `Dark`) (#62):** Added **Appearance → Theme** in `OptionsWindow` → General, persisted in `slint-ui.toml`, applied live across all open windows (`AppWindow`, `OptionsWindow`, `AboutWindow`, `AccessWindow`), and automatically re-rendering syntax-highlighted code/text previews while preserving the user's Wrap toggle.
+- **Hotkeys & XDG `GlobalShortcuts` portal v2 improvements (#63):**
+  - Track authoritative desktop-granted `trigger_description` values from `BindShortcuts`, `ListShortcuts`, and `ShortcutsChanged`, handle session `Closed` signals, reuse active portal sessions when bindings are unchanged, support portal v2 **Configure in Desktop…** (`ConfigureShortcuts`), and enforce bounded portal request timeouts.
+  - Added punctuation & navigation key support (`,`, `.`, `/`, `;`, `-`, `=`, `[`, `]`, `Backspace`, `Left`, `Right`), default shortcuts for **Open options** (`Ctrl+,`) and **Toggle preview pane** (`Alt+P`), modifier guardrails for global and typing-active shortcuts, grouped **In-app** / **Systemwide** sections with **Reset defaults**, copyable compositor fallback commands, and live-synced context-menu shortcut hints.
+
+### Changed
+
+- **Optimized `inotify` performance & smooth `fanotify` transition (#61):** Seeded `inotify` watches from the existing index (skipping a redundant full filesystem walk), added `inotify` watch-count headroom warnings (>80% of `max_user_watches`), surfaced one-click `inotify` → `fanotify` upgrades in Options, replaced the Options toolbar label with a crisp vector settings gear icon, and guarded against startup/reconciliation races and symlink-ancestor watch leaks.
+- **Config cleanup (#63):** Removed the unused `[keyboard]` section from `toge-core` (`toge-slint` uses `shortcuts.conf`), while keeping backward-compatible parsing that silently ignores legacy `[keyboard]` sections in existing `config.toml` files.
+
 ## [0.2.4] - 2026-12-23
 
 ### Added
@@ -212,7 +226,8 @@ This version was released without a Git tag.
 - Initial public workspace structure for `needle-core`, `needled`, and `ndl`
 - Initial open source project scaffolding
 
-[Unreleased]: https://github.com/fishdaa/toge/compare/v0.2.4...HEAD
+[Unreleased]: https://github.com/fishdaa/toge/compare/v0.2.5...HEAD
+[0.2.5]: https://github.com/fishdaa/toge/compare/v0.2.4...v0.2.5
 [0.2.4]: https://github.com/fishdaa/toge/compare/v0.2.3...v0.2.4
 [0.2.3]: https://github.com/fishdaa/needle/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/fishdaa/needle/compare/v0.2.1...v0.2.2
