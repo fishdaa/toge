@@ -52,6 +52,38 @@ fn resolve_daemon_binary(
     ))
 }
 
+fn is_trusted_regular_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    meta.file_type().is_file() && (meta.permissions().mode() & 0o111 != 0)
+}
+
+fn resolve_sibling_daemon_binary(current_exe: Option<&Path>) -> io::Result<PathBuf> {
+    let bin_dir = current_exe.and_then(Path::parent).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "Could not determine the installation directory for toge-slint.",
+        )
+    })?;
+    let sibling = bin_dir.join("toged");
+    if is_trusted_regular_executable(&sibling) {
+        return Ok(sibling);
+    }
+    Err(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "Refusing to grant capabilities without a bundled sibling toged executable next to toge-slint.",
+    ))
+}
+
+/// Resolve the bundled sibling `toged` executable next to `toge-slint` for
+/// privileged capability grants. Never falls back to `PATH` or symlinks.
+pub fn sibling_daemon_binary() -> io::Result<PathBuf> {
+    let current = env::current_exe().ok();
+    resolve_sibling_daemon_binary(current.as_deref())
+}
+
 /// Resolve the `toged` executable using the same lookup order as [`daemon_command`]:
 /// sibling binary next to `toge-slint` first, then `PATH`.
 pub fn daemon_binary() -> io::Result<PathBuf> {
@@ -554,5 +586,39 @@ mod tests {
         assert!(quit(&path).is_ok());
         assert!(wait_until_stopped(&path, Duration::from_secs(2)).is_ok());
         server.join().unwrap();
+    }
+
+    #[test]
+    fn sibling_daemon_binary_refuses_path_shadowing_and_symlinks() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let app_dir = tempfile::tempdir().unwrap();
+        let fake_path_dir = tempfile::tempdir().unwrap();
+        let exe = app_dir.path().join("toge-slint");
+        std::fs::write(&exe, b"").unwrap();
+        let shadowed = fake_path_dir.path().join("toged");
+        std::fs::write(&shadowed, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&shadowed, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // PATH-only binary is accepted for normal lookup, but refused for capability grants.
+        assert_eq!(
+            resolve_daemon_binary(Some(&exe), Some(fake_path_dir.path().as_os_str())).unwrap(),
+            shadowed
+        );
+        assert!(resolve_sibling_daemon_binary(Some(&exe)).is_err());
+
+        // Symlink sibling is refused.
+        let sibling = app_dir.path().join("toged");
+        symlink(&shadowed, &sibling).unwrap();
+        assert!(resolve_sibling_daemon_binary(Some(&exe)).is_err());
+        std::fs::remove_file(&sibling).unwrap();
+
+        // Non-executable regular sibling is refused.
+        std::fs::write(&sibling, b"not exec").unwrap();
+        std::fs::set_permissions(&sibling, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(resolve_sibling_daemon_binary(Some(&exe)).is_err());
+
+        // Executable regular sibling is accepted.
+        std::fs::set_permissions(&sibling, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(resolve_sibling_daemon_binary(Some(&exe)).unwrap(), sibling);
     }
 }
