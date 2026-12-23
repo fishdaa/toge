@@ -15,6 +15,11 @@ concurrency:
   group: release-pr-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  CARGO_TERM_COLOR: always
+  # Must match checks.yml for its cache to be reused.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
 jobs:
   prepare-release-pr:
     runs-on: ubuntu-latest
@@ -24,10 +29,9 @@ jobs:
         with:
           fetch-depth: 0
 
+      # Installs exactly the toolchain and components pinned in rust-toolchain.toml.
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
+        run: rustup toolchain install
 
       - name: Install system dependencies
         run: |
@@ -38,6 +42,10 @@ jobs:
 
       - name: Cache cargo artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          # Reuse the cache that checks.yml saves for the same build.
+          shared-key: workspace
+          save-if: false
 
       - name: Determine latest stable tag
         id: latest-tag

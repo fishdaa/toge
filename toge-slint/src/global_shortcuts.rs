@@ -5,7 +5,7 @@ use crate::shortcuts::Shortcuts;
 use crate::windows;
 use std::collections::HashMap;
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 use zbus::MatchRule;
@@ -20,13 +20,13 @@ type PortalShortcuts = Vec<(String, Options)>;
 /// Shortcut id, label and preferred trigger.
 type Entry = (&'static str, &'static str, String);
 
-const DEST: &str = "org.freedesktop.portal.Desktop";
-const PATH: &str = "/org/freedesktop/portal/desktop";
+pub const DEST: &str = "org.freedesktop.portal.Desktop";
+pub const PATH: &str = "/org/freedesktop/portal/desktop";
 const INTERFACE: &str = "org.freedesktop.portal.GlobalShortcuts";
-const REQUEST_INTERFACE: &str = "org.freedesktop.portal.Request";
+pub const REQUEST_INTERFACE: &str = "org.freedesktop.portal.Request";
 const SESSION_INTERFACE: &str = "org.freedesktop.portal.Session";
 /// Limit for method replies and for requests that need no user input.
-const TIMEOUT: Duration = Duration::from_secs(30);
+pub const TIMEOUT: Duration = Duration::from_secs(30);
 /// `BindShortcuts` usually waits for the user to answer a desktop dialog.
 const DIALOG_TIMEOUT: Duration = Duration::from_mins(2);
 
@@ -34,6 +34,7 @@ static SENDER: OnceLock<mpsc::Sender<Command>> = OnceLock::new();
 static STATUS: Mutex<String> = Mutex::new(String::new());
 static GRANTED: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
 static PORTAL_AVAILABLE: AtomicBool = AtomicBool::new(false);
+static PORTAL_VERSION: AtomicU32 = AtomicU32::new(0);
 static CAN_CONFIGURE: AtomicBool = AtomicBool::new(false);
 static NEXT_REQUEST: AtomicU64 = AtomicU64::new(0);
 
@@ -61,6 +62,11 @@ pub fn status() -> String {
 /// Whether the desktop offers the `GlobalShortcuts` portal.
 pub fn portal_available() -> bool {
     PORTAL_AVAILABLE.load(Ordering::Acquire)
+}
+
+/// The portal's interface version, or 0 while it is unavailable.
+pub fn portal_version() -> u32 {
+    PORTAL_VERSION.load(Ordering::Acquire)
 }
 
 /// Whether the desktop can show its own shortcut settings for the active session.
@@ -120,7 +126,9 @@ fn run(tx: mpsc::Sender<Command>, rx: &mpsc::Receiver<Command>) -> PortalResult<
     let connection = connection::Builder::session()?
         .method_timeout(TIMEOUT)
         .build()?;
+    crate::portal::register_app(&connection);
     let mut worker = Worker::new(connection, tx)?;
+    PORTAL_VERSION.store(worker.version, Ordering::Release);
     PORTAL_AVAILABLE.store(true, Ordering::Release);
     for command in rx {
         worker.handle(command);
@@ -321,7 +329,7 @@ impl Worker {
 }
 
 /// Unique suffix for the object path elements this process asks the portal to use.
-fn next_token() -> String {
+pub fn next_token() -> String {
     format!(
         "{}_{}",
         std::process::id(),
@@ -418,7 +426,7 @@ fn listen_responses(connection: &Connection) -> PortalResult<mpsc::Receiver<Resp
     Ok(rx)
 }
 
-fn portal_signals(
+pub fn portal_signals(
     connection: &Connection,
     interface: &'static str,
     member: &'static str,

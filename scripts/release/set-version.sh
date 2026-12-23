@@ -43,4 +43,11 @@ if package_count != 1 or dependency_count != 1:
 manifest.write_text(text)
 PY
 
+# Distribution packages track stable releases; `-` is not valid in their versions.
+if [[ "$version" != *-* ]]; then
+  packaging="$(repo_root)/packaging"
+  sed -i "s/^\(Version:  *\).*/\1$version/; s/^\(Release:  *\)[0-9][0-9]*/\11/" "$packaging/toge.spec"
+  sed -i "s/^pkgver=.*/pkgver=$version/; s/^pkgrel=.*/pkgrel=1/" "$packaging/aur/PKGBUILD"
+fi
+
 cargo metadata --format-version 1 --no-deps >/dev/null

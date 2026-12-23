@@ -5,7 +5,12 @@ pub enum SearchMode {
     Substring,
     Wildcard,
     Regex,
+    /// Typo-tolerant terms, set by a bare `fuzzy:`.
+    Fuzzy,
 }
+
+/// Longest `fuzzy:` term in characters; the matcher's scratch rows are this long.
+pub const MAX_FUZZY_TERM_LEN: usize = 64;
 
 const MAX_REGEX_PATTERN_LEN: usize = 512;
 const MAX_REGEX_GROUP_DEPTH: usize = 8;
@@ -26,6 +31,10 @@ pub struct Query {
     pub require_file: bool,
     pub require_folder: bool,
     pub whole_filename: bool,
+    /// `dupe:` keeps entries sharing their name with another match.
+    pub duplicate_names: bool,
+    /// `sizedupe:` keeps files sharing their size with another match.
+    pub duplicate_sizes: bool,
     pub terms: Vec<TextTerm>,
     pub ext: Option<Vec<String>>,
     pub path_filter: Option<String>,
@@ -46,6 +55,8 @@ pub enum TextTerm {
     Substring(String),
     Wildcard(String),
     Regex(String),
+    /// Matches names that contain something close to this text.
+    Fuzzy(String),
     Not(Box<TextTerm>),
     Or(Vec<TextTerm>),
 }
@@ -93,6 +104,8 @@ impl Default for Query {
             require_file: false,
             require_folder: false,
             whole_filename: false,
+            duplicate_names: false,
+            duplicate_sizes: false,
             terms: Vec::new(),
             ext: None,
             path_filter: None,
@@ -129,6 +142,13 @@ impl Query {
         }
 
         Ok(query)
+    }
+
+    /// Whether the query compares matches with each other (`dupe:`,
+    /// `sizedupe:`), so an entry cannot be accepted by looking at it alone.
+    /// See [`crate::matcher::retain_duplicates`].
+    pub fn filters_duplicates(&self) -> bool {
+        self.duplicate_names || self.duplicate_sizes
     }
 }
 
@@ -224,6 +244,10 @@ fn is_modifier(name: &str) -> bool {
             | "nowildcards"
             | "regex"
             | "noregex"
+            | "fuzzy"
+            | "nofuzzy"
+            | "dupe"
+            | "sizedupe"
             | "diacritics"
             | "wholefilename"
             | "nowholefilename"
@@ -277,7 +301,24 @@ fn apply_modifier(query: &mut Query, name: &str, value: &str) -> Result<(), Pars
                 query.terms.push(TextTerm::Regex(value.to_string()));
             }
         }
-        "nowildcards" | "noregex" => query.mode = SearchMode::Substring,
+        // `fuzzy:term` affects that term only; a bare `fuzzy:` the ones after it.
+        "fuzzy" if value.is_empty() => query.mode = SearchMode::Fuzzy,
+        "fuzzy" => {
+            let mode = std::mem::replace(&mut query.mode, SearchMode::Fuzzy);
+            add_text_term(query, value)?;
+            query.mode = mode;
+        }
+        "dupe" | "sizedupe" => {
+            if name == "dupe" {
+                query.duplicate_names = true;
+            } else {
+                query.duplicate_sizes = true;
+            }
+            if !value.is_empty() {
+                add_text_term(query, value)?;
+            }
+        }
+        "nowildcards" | "noregex" | "nofuzzy" => query.mode = SearchMode::Substring,
         "wholefilename" => query.whole_filename = true,
         "nowholefilename" => query.whole_filename = false,
         _ => return Err(ParseError(format!("unsupported search modifier: {name}:"))),
@@ -385,8 +426,19 @@ fn add_term_parts(query: &mut Query, text: &str) -> Result<(), ParseError> {
         }
         let term = match query.mode {
             _ if part.contains('*') || part.contains('?') => {
-                query.mode = SearchMode::Wildcard;
+                if query.mode != SearchMode::Fuzzy {
+                    query.mode = SearchMode::Wildcard;
+                }
                 TextTerm::Wildcard(part.to_string())
+            }
+            SearchMode::Fuzzy => {
+                // Lowercasing can lengthen a term, and that is what is matched.
+                if part.to_lowercase().chars().count() > MAX_FUZZY_TERM_LEN {
+                    return Err(ParseError(format!(
+                        "fuzzy: terms are limited to {MAX_FUZZY_TERM_LEN} characters"
+                    )));
+                }
+                TextTerm::Fuzzy(part.to_string())
             }
             _ => TextTerm::Substring(part.to_string()),
         };

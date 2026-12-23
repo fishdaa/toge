@@ -22,6 +22,13 @@ concurrency:
   group: checks-${{ github.workflow }}-${{ inputs.ref || github.ref }}
   cancel-in-progress: true
 
+env:
+  CARGO_TERM_COLOR: always
+  # Keep backtraces but skip full debug info: it dominates link time and cache
+  # size for the Slint binaries and examples. Part of the shared cache key, so
+  # release-pr.yml sets the same values.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
 jobs:
   checks:
     runs-on: ubuntu-latest
@@ -36,16 +43,22 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
+            dbus \
+            fonts-dejavu-core \
             libfontconfig1-dev \
             libxkbcommon-dev
 
+      # Installs exactly the toolchain and components pinned in rust-toolchain.toml.
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
+        run: rustup toolchain install
 
       - name: Cache cargo artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: workspace
+          # Pull requests restore main's cache. Saving a copy per PR overflows the
+          # repository's 10 GB limit and evicts the cache everyone else needs.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -56,5 +69,62 @@ jobs:
       - name: Test workspace
         run: cargo test --workspace --all-targets
 
-      - name: Test Slint launcher
+      - name: Test scripts and packaging
         run: python3 -m unittest discover -s scripts/tests
+
+      # Build the offscreen Slint visual examples explicitly (`cargo test
+      # --all-targets` builds test harnesses rather than runnable example binaries).
+      - name: Check offscreen Slint visuals
+        env:
+          FRAMES: ${{ runner.temp }}/visual-frames
+        run: |
+          cargo build -p toge-slint --example theme_visual --example shortcuts_visual
+          for example in theme_visual shortcuts_visual; do
+            echo "::group::$example"
+            timeout 120 "target/debug/examples/$example" "$FRAMES/$example"
+            echo "::endgroup::"
+          done
+
+      - name: Upload offscreen frames
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: visual-frames
+          path: ${{ runner.temp }}/visual-frames
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # Fast feedback without a Rust build. The `checks` job runs the same Python
+  # suite, but skips tests whose distribution tools are not installed there.
+  packaging:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+
+      - name: Install packaging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            desktop-file-utils \
+            dpkg-dev \
+            fish \
+            groff \
+            python3-yaml \
+            rpm \
+            shellcheck \
+            zsh
+
+      - name: Check shell scripts
+        run: |
+          mapfile -t scripts < <(git ls-files '*.sh' '*.bash' packaging/appimage/AppRun)
+          for script in "${scripts[@]}"; do
+            bash -n "$script"
+          done
+          # SC1007: `CDPATH= cd` deliberately clears the variable for one command.
+          shellcheck --severity=warning --exclude=SC1007 "${scripts[@]}"
+
+      - name: Test scripts and packaging
+        run: /usr/bin/python3 -m unittest discover -s scripts/tests -v

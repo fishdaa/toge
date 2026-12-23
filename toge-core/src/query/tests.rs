@@ -336,3 +336,49 @@ fn leading_bang_negates_terms_unless_quoted() {
         ]
     );
 }
+
+#[test]
+fn fuzzy_applies_to_its_own_term_or_to_the_following_ones() {
+    let fuzzy = |text: &str| TextTerm::Fuzzy(text.into());
+    let exact = |text: &str| TextTerm::Substring(text.into());
+    let query = Query::parse("fuzzy:reprot final ext:pdf").unwrap();
+    assert_eq!(query.terms, vec![fuzzy("reprot"), exact("final")]);
+    assert_eq!(query.mode, SearchMode::Substring);
+    assert_eq!(query.ext, Some(vec!["pdf".into()]));
+
+    let query = Query::parse("one fuzzy: two *.txt three nofuzzy: four").unwrap();
+    assert_eq!(
+        query.terms,
+        vec![
+            exact("one"),
+            fuzzy("two"),
+            TextTerm::Wildcard("*.txt".into()),
+            fuzzy("three"),
+            exact("four"),
+        ]
+    );
+    assert_eq!(
+        Query::parse("fuzzy:\"two words\" fuzzy:a|b FUZZY:!c")
+            .unwrap()
+            .terms,
+        vec![
+            fuzzy("two words"),
+            TextTerm::Or(vec![fuzzy("a"), fuzzy("b")]),
+            TextTerm::Not(Box::new(fuzzy("c"))),
+        ]
+    );
+
+    assert!(Query::parse(&format!("fuzzy:{}", "x".repeat(MAX_FUZZY_TERM_LEN))).is_ok());
+    let error = Query::parse(&format!("fuzzy:{}", "x".repeat(MAX_FUZZY_TERM_LEN + 1))).unwrap_err();
+    assert!(error.to_string().contains("limited to"), "{error}");
+}
+
+#[test]
+fn duplicate_filters_parse_alone_and_with_a_term() {
+    let query = Query::parse("dupe:").unwrap();
+    assert!(query.duplicate_names && !query.duplicate_sizes && query.terms.is_empty());
+    let query = Query::parse("sizedupe:holiday ext:jpg").unwrap();
+    assert!(!query.duplicate_names && query.duplicate_sizes);
+    assert_eq!(query.terms, vec![TextTerm::Substring("holiday".into())]);
+    assert!(!Query::parse("dupe").unwrap().filters_duplicates());
+}

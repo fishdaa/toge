@@ -1,9 +1,11 @@
 //! Search windows. Each window has its own query, daemon session and worker;
 //! table settings and the About window are shared.
+use crate::diagnostics::{self, Snapshot};
 use crate::instance::Request;
 use crate::{AboutWindow, AppWindow, OptionsWindow, preferences, settings, shortcuts, worker};
 use slint::ComponentHandle;
 use std::cell::RefCell;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -117,6 +119,7 @@ pub fn open() -> Result<AppWindow, slint::PlatformError> {
         ui.set_watcher_granting(true);
     }
     crate::search_controls::connect(&ui);
+    let assist = crate::search_assist::connect(&ui);
     crate::preview::connect(&ui);
     let id = APP.with_borrow_mut(|app| {
         app.next_id += 1;
@@ -139,13 +142,16 @@ pub fn open() -> Result<AppWindow, slint::PlatformError> {
     for immediate in [false, true] {
         let m = mailbox.clone();
         let weak = ui.as_weak();
+        let assist = assist.clone();
         let callback = move |text: slint::SharedString| {
             m.submit(text.to_string(), immediate);
             if let Some(ui) = weak.upgrade() {
                 crate::search_controls::sync(&ui, &text);
+                assist.query_changed(&ui, &text, immediate);
                 ui.set_busy(true);
                 ui.set_has_error(false);
                 ui.set_has_query_error(false);
+                ui.set_notice("".into());
                 ui.set_status("Searching…".into());
             }
         };
@@ -247,6 +253,11 @@ fn preference_state() -> Rc<RefCell<preferences::UiState>> {
     })
 }
 
+/// Whether opening a result should dismiss its window.
+pub fn hide_on_open() -> bool {
+    preference_state().borrow().hide_on_open
+}
+
 pub fn apply_theme_to_all(theme: preferences::Theme) {
     APP.with_borrow(|app| {
         for entry in &app.windows {
@@ -312,6 +323,7 @@ fn refresh_options_state(ui: &OptionsWindow) {
     let theme = preference_state().borrow().theme;
     ui.set_theme_index(theme.index());
     preferences::apply_theme(ui, theme);
+    ui.set_hide_on_open(hide_on_open());
     ui.set_autostart_enabled(settings::autostart_enabled(&settings::xdg_config_home()));
     match settings::load_config(&settings::config_path()) {
         Ok(config) => apply_config_to_options(ui, &config),
@@ -320,6 +332,54 @@ fn refresh_options_state(ui: &OptionsWindow) {
     ui.set_live_updates_granting(GRANTING_LIVE_UPDATES.load(Ordering::Relaxed));
     ui.set_reindexing(REINDEXING.load(Ordering::Relaxed));
     refresh_options_daemon_status(ui.as_weak());
+    refresh_diagnostics(ui);
+}
+
+/// Collect the Diagnostics tab's contents off the UI thread.
+fn refresh_diagnostics(ui: &OptionsWindow) {
+    if ui.get_diagnostics_loading() {
+        return;
+    }
+    ui.set_diagnostics_loading(true);
+    let weak = ui.as_weak();
+    let socket = crate::client::socket_path();
+    std::thread::spawn(move || {
+        let sections = Snapshot::collect(&socket).sections();
+        let _ = weak.upgrade_in_event_loop(move |ui| {
+            ui.set_diagnostics_loading(false);
+            show_diagnostics(&ui, sections);
+        });
+    });
+}
+
+fn show_diagnostics(ui: &OptionsWindow, sections: Vec<diagnostics::Section>) {
+    let report = diagnostics::report(&sections);
+    // Replacing unchanged rows would drop a text selection.
+    if ui.get_diagnostics_report() == report.as_str() {
+        return;
+    }
+    ui.set_diagnostics_report(report.into());
+    let sections: Vec<_> = sections
+        .into_iter()
+        .map(|section| {
+            let rows: Vec<_> = section
+                .rows
+                .into_iter()
+                .map(|row| crate::DiagnosticRow {
+                    label: row.label.into(),
+                    value: row.value.into(),
+                    warning: row.warning,
+                })
+                .collect();
+            crate::DiagnosticSection {
+                title: section.title.into(),
+                rows: slint::ModelRc::from(Rc::new(slint::VecModel::from(rows))),
+            }
+        })
+        .collect();
+    ui.set_diagnostics(slint::ModelRc::from(Rc::new(slint::VecModel::from(
+        sections,
+    ))));
 }
 
 fn refresh_options_daemon_status(weak: slint::Weak<OptionsWindow>) {
@@ -413,16 +473,90 @@ fn trigger_reindex(ui: &OptionsWindow, config_changed: bool, folder_tab: bool) {
                 }
             }
             if outcome.is_ok() {
-                APP.with_borrow(|app| {
-                    for entry in &app.windows {
-                        entry
-                            .mailbox
-                            .submit(entry.ui.get_query_text().to_string(), true);
-                    }
-                });
+                resubmit_searches();
             }
         });
     });
+}
+
+/// Run every open window's search again.
+fn resubmit_searches() {
+    APP.with_borrow(|app| {
+        for entry in &app.windows {
+            entry
+                .mailbox
+                .submit(entry.ui.get_query_text().to_string(), true);
+        }
+    });
+}
+
+/// Exclude the selected folders, or the folders of selected files, and restart
+/// the daemon so that it applies the change.
+pub fn exclude_from_index(ui: &AppWindow, paths: Vec<PathBuf>) {
+    let weak = ui.as_weak();
+    // Reads each path's type, which may be slow on network filesystems.
+    std::thread::spawn(move || {
+        let folders = settings::exclusion_targets(&paths);
+        let _ = weak.upgrade_in_event_loop(move |ui| {
+            if let Err(error) = folders.and_then(|folders| save_excludes(&ui, &folders)) {
+                ui.invoke_show_notice(format!("Could not exclude: {error}").into());
+            }
+        });
+    });
+}
+
+fn save_excludes(ui: &AppWindow, folders: &[PathBuf]) -> Result<(), String> {
+    if REINDEXING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Err("the index is being rebuilt; try again when it finishes".into());
+    }
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    let config = settings::add_excludes(&settings::config_path(), folders, &home)
+        .inspect_err(|_| REINDEXING.store(false, Ordering::Release))?;
+    let options = APP.with_borrow(|app| {
+        app.options
+            .as_ref()
+            .map(slint::ComponentHandle::clone_strong)
+    });
+    if let Some(options) = options {
+        apply_config_to_options(&options, &config);
+        options.set_reindexing(true);
+    }
+    let subject = match folders {
+        [folder] => folder.display().to_string(),
+        _ => format!("{} folders", folders.len()),
+    };
+    ui.invoke_show_notice(
+        format!("Adding {subject} to the excluded folders and reloading the index…").into(),
+    );
+    let weak = ui.as_weak();
+    let socket = crate::client::socket_path();
+    std::thread::spawn(move || {
+        let outcome = crate::client::restart_daemon(&socket);
+        let _ = slint::invoke_from_event_loop(move || {
+            REINDEXING.store(false, Ordering::Release);
+            APP.with_borrow(|app| {
+                if let Some(options) = &app.options {
+                    options.set_reindexing(false);
+                }
+            });
+            let message = match outcome {
+                Ok(()) => {
+                    format!("Added {subject} to the excluded folders (undo in Options → Folders)")
+                }
+                Err(error) => {
+                    format!("Saved, but the index service did not reload: {error}")
+                }
+            };
+            if let Some(ui) = weak.upgrade() {
+                ui.invoke_show_notice(message.into());
+            }
+            resubmit_searches();
+        });
+    });
+    Ok(())
 }
 
 /// Build and wire an [`OptionsWindow`] (used both by [`show_options`] and visual tests).
@@ -455,6 +589,42 @@ pub fn create_options_window() -> Result<OptionsWindow, slint::PlatformError> {
                         .into(),
                 );
             }
+        }
+    });
+
+    let weak = ui.as_weak();
+    let pref_state = preference_state();
+    ui.on_toggle_hide_on_open(move |enabled| {
+        let Some(ui) = weak.upgrade() else { return };
+        let mut state = pref_state.borrow_mut();
+        let previous = std::mem::replace(&mut state.hide_on_open, enabled);
+        match state.save(&preferences::path()) {
+            Ok(()) => {
+                ui.set_error_message("".into());
+                ui.set_general_message(
+                    if enabled {
+                        "The search window hides after opening a result."
+                    } else {
+                        "The search window stays open after opening a result."
+                    }
+                    .into(),
+                );
+            }
+            Err(error) => {
+                state.hide_on_open = previous;
+                ui.set_hide_on_open(previous);
+                ui.set_general_message("".into());
+                ui.set_error_message(format!("Could not save this setting: {error}").into());
+            }
+        }
+    });
+
+    let weak = ui.as_weak();
+    ui.on_refresh_diagnostics(move |automatic| {
+        if let Some(ui) = weak.upgrade()
+            && (!automatic || ui.window().is_visible())
+        {
+            refresh_diagnostics(&ui);
         }
     });
 

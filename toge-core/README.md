@@ -75,6 +75,21 @@ and exclude directories.
 A leading `!` excludes names matching a term, for example `report !draft` or
 `!*.tmp`. Quote the term to search for a literal `!`, as in `"!important"`.
 
+`fuzzy:term` matches names containing something close to the term: up to one typo
+from four characters and two from eight (a missing, extra or wrong character, or two
+swapped neighbours), or its characters in order and close together (`fuzzy:mtchr`
+finds `matcher.rs`). A bare `fuzzy:` applies to all following terms until
+`nofuzzy:`. It combines with every other filter and respects `case:`, `ww:` and
+path matching. Terms are limited to 64 characters. Fuzzy terms scan every entry the
+other filters leave; add `ext:` or a plain term to narrow large indexes.
+
+`dupe:` keeps matches that share their name with another match, `sizedupe:` files
+that share their size with another matching file. Both compare the results of the
+other filters, so `ext:jpg sizedupe:` compares images only, and used together they
+need one other file with the same name *and* size. Names ignore case unless
+`case:` is set. Files of size 0 are never size duplicates, because 0 also stands for
+a size that was not indexed; the daemon rejects `sizedupe:` when size indexing is off.
+
 `child:`, `empty:`, `diacritics:`, and readonly/system attribute filters return
 explicit unsupported-filter errors. The current index does not store the
 information needed to evaluate them reliably. Empty extension filters and
@@ -98,7 +113,9 @@ for id in iter_query(&index, &query).take(100) {
 This iterator scans the index and reads stored metadata. It does not sort or
 apply result limits itself; use iterator adapters such as `skip` and `take`.
 Dropping it cancels the scan. `QueryMatcher` also supports incremental matching
-when the caller needs to refresh metadata between entries.
+when the caller needs to refresh metadata between entries. Queries with `dupe:` or
+`sizedupe:` collect their matches first; after using `QueryMatcher`, pass them to
+`matcher::retain_duplicates`.
 
 For a daemon connection, `ipc::stream_query` invokes a callback for each batch:
 
@@ -128,7 +145,7 @@ EOF without that summary is an interrupted stream, not successful completion.
 A callback error stops consumption; close/drop the socket to cancel the daemon.
 
 `StreamOrder::Index` explicitly ignores sorting and never buffers or sorts
-matches. Queries with a selective seed (an `ext:` filter or a substring of three
+matches, except for `dupe:` and `sizedupe:`, which need all of them. Queries with a selective seed (an `ext:` filter or a substring of three
 or more characters) first collect candidate IDs from the extension and trigram
 posting lists via `matcher::candidate_ids`, so their extra memory grows with the
 number of candidates. Seedless queries, like `matcher::iter_query`, use O(1)

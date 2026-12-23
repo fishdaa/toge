@@ -20,6 +20,8 @@ pub struct Config {
     pub index_date_created: bool,
     pub index_date_accessed: bool,
     pub index_permissions: bool,
+    /// Give directories the total size of the files below them (`folder_sizes`).
+    pub index_folder_sizes: bool,
     pub fast_sort_extension: bool,
     pub fast_sort_path: bool,
     pub whole_filename_wildcards: bool,
@@ -33,6 +35,11 @@ pub enum OperatorOrder {
 }
 
 impl Config {
+    /// Whether file sizes are indexed (directly or via opt-in folder sizes).
+    pub const fn sizes_indexed(&self) -> bool {
+        self.index_size || self.index_folder_sizes
+    }
+
     pub fn default_config() -> Self {
         Self {
             roots: default_roots(),
@@ -45,6 +52,7 @@ impl Config {
             index_date_created: false,
             index_date_accessed: false,
             index_permissions: false,
+            index_folder_sizes: false,
             fast_sort_extension: false,
             fast_sort_path: false,
             whole_filename_wildcards: true,
@@ -91,6 +99,9 @@ impl Config {
                     "date_created" => cfg.index_date_created = parse_bool(value)?,
                     "date_accessed" => cfg.index_date_accessed = parse_bool(value)?,
                     "permissions" => cfg.index_permissions = parse_bool(value)?,
+                    "folder_sizes" | "index_folder_sizes" => {
+                        cfg.index_folder_sizes = parse_bool(value)?;
+                    }
                     "fast_extension" => cfg.fast_sort_extension = parse_bool(value)?,
                     "whole_filename_wildcards" => cfg.whole_filename_wildcards = parse_bool(value)?,
                     "operator_precedence" => {
@@ -140,12 +151,13 @@ impl Config {
 
     pub fn to_toml(&self) -> String {
         format!(
-            "[index]\nsize = {size}\ndate_modified = {date_modified}\ndate_created = {date_created}\ndate_accessed = {date_accessed}\npermissions = {permissions}\nfast_extension = {fast_extension}\nwhole_filename_wildcards = {whole_filename_wildcards}\noperator_precedence = {operator_precedence}\n\n[roots]\nauto_detect = {auto_detect}\ninclude = {roots}\n\n[exclude]\nhidden_files = {exclude_hidden}\npatterns = {exclude_patterns}\nfolders = {exclude_folders}\ninclude_only = {include_only}\n",
+            "[index]\nsize = {size}\ndate_modified = {date_modified}\ndate_created = {date_created}\ndate_accessed = {date_accessed}\npermissions = {permissions}\nfolder_sizes = {folder_sizes}\nfast_extension = {fast_extension}\nwhole_filename_wildcards = {whole_filename_wildcards}\noperator_precedence = {operator_precedence}\n\n[roots]\nauto_detect = {auto_detect}\ninclude = {roots}\n\n[exclude]\nhidden_files = {exclude_hidden}\npatterns = {exclude_patterns}\nfolders = {exclude_folders}\ninclude_only = {include_only}\n",
             size = self.index_size,
             date_modified = self.index_date_modified,
             date_created = self.index_date_created,
             date_accessed = self.index_date_accessed,
             permissions = self.index_permissions,
+            folder_sizes = self.index_folder_sizes,
             fast_extension = self.fast_sort_extension,
             whole_filename_wildcards = self.whole_filename_wildcards,
             operator_precedence = match self.operator_precedence {

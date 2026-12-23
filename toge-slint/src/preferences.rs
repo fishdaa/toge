@@ -96,6 +96,8 @@ pub struct UiState {
     pub column_widths: Option<ColumnWidths>,
     pub preview_visible: bool,
     pub theme: Theme,
+    /// Dismiss the search window after opening a result, like a launcher.
+    pub hide_on_open: bool,
 }
 
 impl Default for UiState {
@@ -105,6 +107,7 @@ impl Default for UiState {
             column_widths: None,
             preview_visible: true,
             theme: Theme::System,
+            hide_on_open: false,
         }
     }
 }
@@ -126,8 +129,13 @@ impl UiState {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(error) => return Err(error),
         };
-        let (mut column, mut ascending, mut widths, mut preview_visible, mut theme) =
-            (None, None, None, true, Theme::System);
+        let (mut column, mut ascending, mut widths) = (None, None, None);
+        let Self {
+            mut preview_visible,
+            mut theme,
+            mut hide_on_open,
+            ..
+        } = Self::default();
         for line in text.lines() {
             let Some((key, value)) = line.split('#').next().unwrap_or_default().split_once('=')
             else {
@@ -156,6 +164,11 @@ impl UiState {
                         theme = parsed;
                     }
                 }
+                "hide_on_open" => {
+                    if let Ok(hide) = value.parse::<bool>() {
+                        hide_on_open = hide;
+                    }
+                }
                 _ => {}
             }
         }
@@ -168,6 +181,7 @@ impl UiState {
             column_widths: widths,
             preview_visible,
             theme,
+            hide_on_open,
         })
     }
 
@@ -195,6 +209,7 @@ impl UiState {
         }
         let _ = writeln!(text, "preview_visible = {}", self.preview_visible);
         let _ = writeln!(text, "theme = \"{}\"", self.theme.as_str());
+        let _ = writeln!(text, "hide_on_open = {}", self.hide_on_open);
         let parent = path
             .parent()
             .ok_or_else(|| io::Error::other("Missing settings directory"))?;
@@ -377,6 +392,7 @@ mod tests {
             column_widths: Some([210.0, 320.0, 85.0]),
             preview_visible: false,
             theme: Theme::System,
+            hide_on_open: false,
         };
         hidden.save(&path).unwrap();
         assert_eq!(UiState::load(&path).unwrap(), hidden);
@@ -420,6 +436,7 @@ mod tests {
                 column_widths: Some([200.0, 310.0, 90.0]),
                 preview_visible: false,
                 theme,
+                hide_on_open: false,
             };
             state.save(&path).unwrap();
             assert_eq!(UiState::load(&path).unwrap(), state);
@@ -540,5 +557,23 @@ mod tests {
                 .to_string_lossy()
                 .ends_with(".tmp")
         }));
+    }
+
+    #[test]
+    fn hide_on_open_defaults_off_persists_and_ignores_invalid_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("slint-ui.toml");
+        assert!(!UiState::load(&path).unwrap().hide_on_open);
+        let state = UiState {
+            hide_on_open: true,
+            theme: Theme::Dark,
+            ..UiState::default()
+        };
+        state.save(&path).unwrap();
+        assert_eq!(UiState::load(&path).unwrap(), state);
+        std::fs::write(&path, "hide_on_open = maybe\ntheme = \"dark\"\n").unwrap();
+        let loaded = UiState::load(&path).unwrap();
+        assert!(!loaded.hide_on_open);
+        assert_eq!(loaded.theme, Theme::Dark);
     }
 }

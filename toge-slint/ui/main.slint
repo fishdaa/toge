@@ -40,6 +40,17 @@ export struct ShortcutEntry {
     desktop: string,
 }
 
+// One line of the Diagnostics tab; `warning` marks something degraded.
+export struct DiagnosticRow {
+    label: string,
+    value: string,
+    warning: bool,
+}
+export struct DiagnosticSection {
+    title: string,
+    rows: [DiagnosticRow],
+}
+
 // Shortcut text shown beside the results context menu items.
 export struct ContextMenuHints {
     open: string,
@@ -49,6 +60,40 @@ export struct ContextMenuHints {
     rename: string,
     delete: string,
     delete-permanently: string,
+}
+
+// A matched part of a cell, and the cell's text up to the end of that part.
+export struct MatchSpan {
+    through: string,
+    text: string,
+}
+
+export struct BookmarkEntry {
+    name: string,
+    query: string,
+}
+
+export struct CompletionEntry {
+    label: string,
+    description: string,
+}
+
+// Tints the matched parts of one table cell. The cell's text is drawn by the
+// table; measuring the same text here finds where each match sits.
+component CellHighlights inherits Rectangle {
+    in property <[MatchSpan]> spans;
+    clip: true;
+    for span in root.spans: Rectangle {
+        // Trailing spaces are not measured, so both texts end at the match.
+        x: through.preferred-width - matched.preferred-width;
+        y: (parent.height - self.height) / 2;
+        width: matched.preferred-width;
+        height: matched.preferred-height + 2px;
+        border-radius: 2px;
+        background: Theme.is-dark ? #ffc83d59 : #f0a00040;
+        through := Text { text: span.through; visible: false; accessible-role: none; }
+        matched := Text { text: span.text; visible: false; accessible-role: none; }
+    }
 }
 
 component ToolbarButton {
@@ -107,6 +152,65 @@ component ToolbarButton {
         enabled: root.enabled;
         mouse-cursor: root.enabled ? pointer : default;
         clicked => { root.clicked(); }
+    }
+}
+
+component BookmarkRow {
+    in property <BookmarkEntry> bookmark;
+    callback applied;
+    callback deleted;
+    height: 44px;
+    accessible-role: button;
+    accessible-label: "Apply bookmark " + root.bookmark.name;
+    accessible-action-default => { root.applied(); }
+    focus-scope := FocusScope {
+        width: parent.width - 36px; height: 100%;
+        x: 0px;
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == " ") { root.applied(); return accept; }
+            if (event.text == Key.Delete) { root.deleted(); return accept; }
+            return reject;
+        }
+        Rectangle {
+            border-radius: 4px;
+            border-width: focus-scope.has-focus ? 1.5px : 0px;
+            border-color: Palette.accent-background;
+            Rectangle {
+                border-radius: 4px;
+                background: Palette.foreground;
+                opacity: touch.has-hover ? 0.10 : 0.0;
+            }
+        }
+        touch := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { root.applied(); }
+        }
+        VerticalLayout {
+            padding-left: 8px; padding-right: 8px;
+            alignment: center;
+            spacing: 2px;
+            Text {
+                text: root.bookmark.name; overflow: elide;
+                font-weight: 600; color: Palette.foreground;
+            }
+            Text {
+                text: root.bookmark.query; overflow: elide;
+                font-size: 11px; color: Palette.foreground; opacity: 0.65;
+            }
+        }
+    }
+    ToolbarButton {
+        x: parent.width - 30px;
+        y: (parent.height - self.height) / 2;
+        width: 28px; height: 28px;
+        accessible-name: "Delete bookmark " + root.bookmark.name;
+        clicked => { root.deleted(); }
+        Text {
+            width: 100%; height: 100%;
+            text: "×"; font-size: 15px; font-weight: 600;
+            color: Palette.foreground;
+            horizontal-alignment: center; vertical-alignment: center;
+        }
     }
 }
 
@@ -251,6 +355,32 @@ component CommandRow {
     }
 }
 
+component DiagnosticLine {
+    in property <DiagnosticRow> entry;
+    HorizontalLayout {
+        spacing: 8px;
+        Text {
+            text: root.entry.label;
+            width: 130px;
+            vertical-alignment: top;
+            color: Palette.foreground;
+            opacity: 0.65;
+        }
+        // Selectable, so that a single value can be copied.
+        TextInput {
+            text: root.entry.value;
+            horizontal-stretch: 1;
+            read-only: true;
+            single-line: false;
+            wrap: word-wrap;
+            accessible-label: root.entry.label;
+            color: root.entry.warning ? (Theme.is-dark ? #ffc83d : #8a5300) : Palette.foreground;
+            selection-background-color: Palette.selection-background;
+            selection-foreground-color: Palette.selection-foreground;
+        }
+    }
+}
+
 component SyntaxHelpRow {
     in property <string> syntax;
     in property <string> description;
@@ -386,6 +516,7 @@ export component OptionsWindow inherits Window {
     in-out property <int> active-tab: 0;
     // General
     in-out property <int> theme-index: 0;
+    in-out property <bool> hide-on-open: false;
     in-out property <bool> autostart-enabled: false;
     in-out property <bool> index-size: true;
     in property <string> live-updates-status: "Checking…";
@@ -409,9 +540,15 @@ export component OptionsWindow inherits Window {
     in property <bool> can-configure-global: false;
     in-out property <string> error-message: "";
     in property <string> global-status: "";
+    // Diagnostics
+    in property <[DiagnosticSection]> diagnostics;
+    in property <string> diagnostics-report: "";
+    in property <bool> diagnostics-loading: false;
+    private property <bool> report-copied: false;
     private property <string> recording-id: "";
 
     callback theme-changed(int);
+    callback toggle-hide-on-open(bool);
     callback toggle-autostart(bool);
     callback toggle-index-size(bool);
     callback enable-live-updates();
@@ -423,6 +560,8 @@ export component OptionsWindow inherits Window {
     callback save-shortcut(string, string);
     callback reset-shortcuts();
     callback configure-global-shortcuts();
+    // True for a periodic refresh, which a hidden window ignores.
+    callback refresh-diagnostics(bool);
     callback record-shortcut(string, string, bool, bool, bool, bool) -> bool;
 
     forward-focus: recorder;
@@ -462,6 +601,16 @@ export component OptionsWindow inherits Window {
                     active: root.active-tab == 2;
                     clicked => { root.error-message = ""; root.active-tab = 2; }
                 }
+                OptionsTab {
+                    label: "Diagnostics";
+                    active: root.active-tab == 3;
+                    clicked => {
+                        root.recording-id = "";
+                        root.error-message = "";
+                        root.active-tab = 3;
+                        root.refresh-diagnostics(false);
+                    }
+                }
                 Rectangle { horizontal-stretch: 1; }
             }
             Rectangle { height: 1px; background: Palette.foreground; opacity: 0.12; }
@@ -492,6 +641,23 @@ export component OptionsWindow inherits Window {
                         }
                         Text {
                             text: "Follows your desktop theme when set to System.";
+                            font-size: 12px;
+                            color: Palette.foreground;
+                            opacity: 0.65;
+                            wrap: word-wrap;
+                        }
+                    }
+                    Rectangle { height: 1px; background: Palette.foreground; opacity: 0.10; }
+                    VerticalLayout {
+                        spacing: 8px;
+                        Text { text: "Search window"; font-size: 16px; font-weight: 700; color: Palette.foreground; }
+                        CheckBox {
+                            text: "Hide window after opening a result";
+                            checked <=> root.hide-on-open;
+                            toggled => { root.toggle-hide-on-open(self.checked); }
+                        }
+                        Text {
+                            text: "Use Toge as a quick launcher: open it with a shortcut, pick a result, and it gets out of the way. Without a tray icon the window closes instead.";
                             font-size: 12px;
                             color: Palette.foreground;
                             opacity: 0.65;
@@ -815,6 +981,75 @@ export component OptionsWindow inherits Window {
                 }
             }
 
+            if root.active-tab == 3: VerticalLayout {
+                vertical-stretch: 1;
+                spacing: 12px;
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text {
+                        text: "Current state of Toge and its index service. The report contains folder paths.";
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        vertical-alignment: center;
+                        wrap: word-wrap; color: Palette.foreground;
+                    }
+                    Button {
+                        text: "Refresh";
+                        enabled: !root.diagnostics-loading;
+                        clicked => { root.refresh-diagnostics(false); }
+                    }
+                    Button {
+                        text: root.report-copied ? "Copied" : "Copy report";
+                        width: 110px;
+                        enabled: root.diagnostics-report != "";
+                        clicked => {
+                            report-text.select-all();
+                            report-text.copy();
+                            report-text.clear-selection();
+                            root.report-copied = true;
+                            copied-reset.start();
+                        }
+                    }
+                }
+                ScrollView {
+                    vertical-stretch: 1;
+                    viewport-width: self.visible-width;
+                    VerticalLayout {
+                        spacing: 8px;
+                        padding-right: 12px;
+                        alignment: start;
+                        for section in root.diagnostics: VerticalLayout {
+                            spacing: 5px;
+                            padding-bottom: 8px;
+                            Text { text: section.title; font-size: 16px; font-weight: 700; color: Palette.foreground; }
+                            for entry in section.rows: DiagnosticLine { entry: entry; }
+                        }
+                    }
+                }
+                // Holds the report for the clipboard; never drawn.
+                Rectangle {
+                    height: 0px;
+                    clip: true;
+                    report-text := TextInput {
+                        visible: false;
+                        text: root.diagnostics-report;
+                        read-only: true;
+                        single-line: false;
+                        accessible-role: none;
+                    }
+                }
+                copied-reset := Timer {
+                    interval: 2s;
+                    running: false;
+                    triggered => { self.stop(); root.report-copied = false; }
+                }
+                Timer {
+                    interval: 5s;
+                    running: true;
+                    triggered => { root.refresh-diagnostics(true); }
+                }
+            }
+
             if root.error-message != "": Text {
                 text: root.error-message;
                 color: Theme.is-dark ? #ff8a80 : #b93535;
@@ -840,6 +1075,12 @@ export component AppWindow inherits Window {
     in property <[[StandardListViewItem]]> rows;
     in property <string> status: "Connecting to index…";
     in property <string> result-summary;
+    // A message that takes the whole status bar for a while, for text too long
+    // to share it with the selected result's details.
+    in-out property <string> notice;
+    in-out property <bool> export-open: false;
+    // Export every result as "csv", "tsv" or "json".
+    callback export-results(string);
     in property <string> index-status: "Index unavailable";
     in property <bool> busy: true;
     in property <bool> has-error: false;
@@ -885,6 +1126,24 @@ export component AppWindow inherits Window {
     in property <bool> preview-pdf-next-ready: false;
     in-out property <bool> preview-visible: true;
     in-out property <bool> help-open: false;
+    // Which parts of a cell matched the query; the last argument picks the Path column.
+    pure callback match-spans(string, string, string, bool) -> [MatchSpan];
+    // Step through recent searches: true for older, false for newer.
+    callback history-step(bool);
+    in-out property <bool> bookmarks-open: false;
+    in property <[BookmarkEntry]> bookmarks;
+    in property <string> bookmark-error;
+    callback bookmarks-requested();
+    callback bookmark-save(string) -> bool;
+    callback bookmark-apply(string);
+    callback bookmark-delete(string);
+    in property <[CompletionEntry]> completions;
+    // The suggestion Enter inserts; -1 until Tab chooses one, so Enter still searches.
+    in-out property <int> completion-index: -1;
+    out property <bool> completions-open: root.completions.length > 0 && search.has-focus
+        && !root.help-open && !root.bookmarks-open && !root.export-open && !root.context-menu-open;
+    callback completion-accepted(int);
+    callback completions-dismissed();
     callback preview-visible-changed(bool);
     callback open-options();
     callback dismiss-window();
@@ -948,7 +1207,59 @@ export component AppWindow inherits Window {
     callback new-window();
     callback shortcut-action(string, bool, bool, bool, bool) -> string;
     forward-focus: search;
+    public function show-notice(text: string) {
+        root.notice = text;
+        if (notice-timeout.running) { notice-timeout.restart(); } else { notice-timeout.start(); }
+    }
+    notice-timeout := Timer {
+        interval: 12s;
+        running: false;
+        triggered => { self.stop(); root.notice = ""; }
+    }
+    function start-export(format: string) {
+        root.export-open = false;
+        table.focus();
+        root.export-results(format);
+    }
     public function focus-search() { search.focus(); }
+    public function place-search-cursor(offset: int) { search.set-selection-offsets(offset, offset); }
+    public function open-bookmarks() {
+        root.cancel-rename(false);
+        root.context-menu-open = false;
+        root.help-open = false;
+        root.bookmarks-requested();
+        root.bookmarks-open = true;
+    }
+    public function close-bookmarks() {
+        root.bookmarks-open = false;
+        search.focus();
+    }
+    // Keys for the suggestion list; false leaves the key to the search field.
+    function completion-key(event: KeyEvent) -> bool {
+        if (!root.completions-open || event.modifiers.control || event.modifiers.alt || event.modifiers.meta) { return false; }
+        if (event.text == Key.Escape) { root.completions-dismissed(); return true; }
+        if (event.text == Key.Backtab || (event.text == Key.Tab && event.modifiers.shift)) {
+            root.completion-index = root.completion-index <= 0 ? root.completions.length - 1 : root.completion-index - 1;
+            return true;
+        }
+        if (event.text == Key.Tab) {
+            if (root.completions.length == 1) { root.completion-accepted(0); return true; }
+            root.completion-index = root.completion-index >= root.completions.length - 1 ? 0 : root.completion-index + 1;
+            return true;
+        }
+        // Until a suggestion is chosen these keep submitting and moving through results.
+        if (root.completion-index < 0) { return false; }
+        if (event.text == Key.Return) { root.completion-accepted(root.completion-index); return true; }
+        if (event.text == Key.DownArrow) {
+            root.completion-index = min(root.completions.length - 1, root.completion-index + 1);
+            return true;
+        }
+        if (event.text == Key.UpArrow) {
+            root.completion-index = max(0, root.completion-index - 1);
+            return true;
+        }
+        return false;
+    }
     public function clear-search() {
         root.cancel-rename(false);
         root.context-menu-open = false;
@@ -966,13 +1277,14 @@ export component AppWindow inherits Window {
     // Run an action that works anywhere in the window; false when it is not one.
     function window-action(action: string) -> bool {
         if (action == "focus-search") {
-            root.cancel-rename(false); root.help-open = false; search.focus(); search.select-all(); return true;
+            root.cancel-rename(false); root.help-open = false; root.bookmarks-open = false; search.focus(); search.select-all(); return true;
         }
         if (action == "new-window") { root.new-window(); return true; }
         if (root.rename-row >= 0) { return false; }
         if (action == "open-options") {
             root.context-menu-open = false;
             root.help-open = false;
+            root.bookmarks-open = false;
             root.open-options();
             return true;
         }
@@ -1115,8 +1427,13 @@ export component AppWindow inherits Window {
         // Window actions are captured too: a text field would type the P of Alt+P.
         capture-key-pressed(event) => {
             if (root.rename-row >= 0 || root.delete-path != "") { return reject; }
+            if (root.completion-key(event)) { return accept; }
             let action = root.shortcut-action(event.text, event.modifiers.control, event.modifiers.alt, event.modifiers.shift, event.modifiers.meta);
-            let can-step = !root.context-menu-open && !root.help-open && root.rows.length > 0 && !root.preview-text-has-focus;
+            if (search.has-focus && !root.help-open && (action == "history-previous" || action == "history-next")) {
+                root.history-step(action == "history-previous");
+                return accept;
+            }
+            let can-step = !root.context-menu-open && !root.help-open && !root.bookmarks-open && !root.export-open && root.rows.length > 0 && !root.preview-text-has-focus;
             if (can-step && action == "down") {
                 root.move-to(min(root.rows.length - 1, root.selected + 1), event.modifiers.shift);
                 return accept;
@@ -1133,6 +1450,15 @@ export component AppWindow inherits Window {
             if (event.text == Key.Escape) {
                 if (root.help-open) {
                     root.help-open = false;
+                    search.focus();
+                    return accept;
+                }
+                if (root.bookmarks-open) {
+                    root.close-bookmarks();
+                    return accept;
+                }
+                if (root.export-open) {
+                    root.export-open = false;
                     search.focus();
                     return accept;
                 }
@@ -1227,6 +1553,25 @@ export component AppWindow inherits Window {
                         selected(value) => { root.cancel-rename(false); root.preset-selected(self.current-index); }
                     }
                     ToolbarButton {
+                        width: 32px;
+                        y: (parent.height - self.height) / 2;
+                        active: root.bookmarks-open;
+                        accessible-name: "Bookmarks";
+                        clicked => {
+                            if (root.bookmarks-open) { root.close-bookmarks(); } else { root.open-bookmarks(); }
+                        }
+                        Path {
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                            width: 11px; height: 14px;
+                            viewbox-width: 11; viewbox-height: 14;
+                            stroke: Palette.foreground;
+                            stroke-width: 1.5px;
+                            fill: transparent;
+                            commands: "M 1 1 L 10 1 L 10 13 L 5.5 9.5 L 1 13 Z";
+                        }
+                    }
+                    ToolbarButton {
                         width: 34px;
                         y: (parent.height - self.height) / 2;
                         active: root.preview-visible;
@@ -1261,6 +1606,7 @@ export component AppWindow inherits Window {
                         clicked => {
                             root.cancel-rename(false);
                             root.context-menu-open = false;
+                            root.bookmarks-open = false;
                             root.help-open = !root.help-open;
                         }
                         Text {
@@ -1422,6 +1768,38 @@ export component AppWindow inherits Window {
                         }
                     }
                 }
+                // Tint what matched the query, for the rows on screen only.
+                highlights := Rectangle {
+                    x: 0px; y: table.height - table.visible-height;
+                    width: table.visible-width; height: table.visible-height;
+                    clip: true;
+                    property <length> row-height: max(1px, table.viewport-height / max(1, root.rows.length));
+                    property <int> first-row: max(0, floor(-table.viewport-y / self.row-height));
+                    property <int> slots: root.query-text == "" ? 0
+                        : min(root.rows.length, ceil(self.height / self.row-height) + 1);
+                    property <length> name-width: max(table.columns[0].width, table.columns[0].min-width);
+                    property <length> path-width: max(table.columns[1].width, table.columns[1].min-width);
+                    // Slots keep their row while it stays visible, so scrolling
+                    // by a row only rebuilds the one that comes into view.
+                    for slot in self.slots: Rectangle {
+                        property <int> result: highlights.first-row
+                            + mod(slot - mod(highlights.first-row, highlights.slots) + highlights.slots, highlights.slots);
+                        property <string> name: self.result < root.rows.length ? root.rows[self.result][0].text : "";
+                        property <string> folder: self.result < root.rows.length ? root.rows[self.result][1].text : "";
+                        x: table.viewport-x;
+                        y: table.viewport-y + self.result * highlights.row-height;
+                        width: highlights.name-width + highlights.path-width;
+                        height: highlights.row-height;
+                        CellHighlights {
+                            x: 12px; width: max(0px, highlights.name-width - 24px); height: parent.height;
+                            spans: root.match-spans(root.query-text, parent.name, parent.folder, false);
+                        }
+                        CellHighlights {
+                            x: highlights.name-width + 12px; width: max(0px, highlights.path-width - 24px); height: parent.height;
+                            spans: root.match-spans(root.query-text, parent.name, parent.folder, true);
+                        }
+                    }
+                }
                 // Give the pointer row a clear tint over the table's subtle built-in hover fill.
                 if root.hovered-row >= 0 && root.hovered-row < root.rows.length && root.hovered-row != root.selected: Rectangle {
                     x: 0px; y: table.height - table.visible-height;
@@ -1565,13 +1943,30 @@ export component AppWindow inherits Window {
                             activated => { root.context-menu-open = false; root.action("open"); }
                         }
                         ContextMenuItem {
+                            label: "Open with…";
+                            activated => { root.context-menu-open = false; root.action("open-with"); }
+                        }
+                        ContextMenuItem {
+                            label: "Open folder";
+                            activated => { root.context-menu-open = false; root.action("parent"); }
+                        }
+                        ContextMenuItem {
+                            label: "Open in terminal";
+                            activated => { root.context-menu-open = false; root.action("terminal"); }
+                        }
+                        Rectangle {
+                            height: 1px;
+                            background: Palette.foreground;
+                            opacity: 0.12;
+                        }
+                        ContextMenuItem {
                             label: "Copy path";
                             shortcut: root.context-menu-hints.copy-path;
                             activated => { root.context-menu-open = false; root.action("copy-path"); }
                         }
                         ContextMenuItem {
-                            label: "Open folder";
-                            activated => { root.context-menu-open = false; root.action("parent"); }
+                            label: "Copy filename";
+                            activated => { root.context-menu-open = false; root.action("copy-name"); }
                         }
                         Rectangle {
                             height: 1px;
@@ -1583,6 +1978,15 @@ export component AppWindow inherits Window {
                         ContextMenuItem { label: "Rename"; shortcut: root.context-menu-hints.rename; activated => { root.context-menu-open = false; root.action("rename"); } }
                         ContextMenuItem { label: "Delete"; shortcut: root.context-menu-hints.delete; activated => { root.context-menu-open = false; root.action("delete"); } }
                         ContextMenuItem { label: "Delete permanently…"; shortcut: root.context-menu-hints.delete-permanently; activated => { root.context-menu-open = false; root.action("delete-permanently"); } }
+                        Rectangle {
+                            height: 1px;
+                            background: Palette.foreground;
+                            opacity: 0.12;
+                        }
+                        ContextMenuItem {
+                            label: "Exclude folder from index";
+                            activated => { root.context-menu-open = false; root.action("exclude"); }
+                        }
                       }
                     }
                 }
@@ -1830,7 +2234,14 @@ export component AppWindow inherits Window {
                 HorizontalLayout {
                     padding-left: 8px; padding-right: 8px;
                     padding-top: 3px; padding-bottom: 3px; spacing: 16px;
-                    if root.selected-details-visible: Text {
+                    if root.notice != "": Text {
+                        text: root.notice;
+                        overflow: elide; horizontal-stretch: 1;
+                        font-size: 12px; vertical-alignment: center;
+                        color: Palette.foreground; opacity: 0.90;
+                        accessible-role: text;
+                    }
+                    if root.notice == "" && root.selected-details-visible: Text {
                         text: root.rows[root.selected][0].text
                             + " | Size: " + (root.rows[root.selected][2].text == "—" ? "size unavailable" : root.rows[root.selected][2].text)
                             + ", Date Modified: " + (root.rows[root.selected][3].text == "" ? "unknown" : root.rows[root.selected][3].text)
@@ -1840,7 +2251,7 @@ export component AppWindow inherits Window {
                         font-size: 12px; vertical-alignment: center;
                         color: Palette.foreground; opacity: 0.65;
                     }
-                    HorizontalLayout {
+                    if root.notice == "": HorizontalLayout {
                         horizontal-stretch: root.selected-details-visible ? 0 : 1; spacing: 8px;
                         max-width: root.selected-details-visible ? 200px : 400px;
                         // Reserve space before the summary so its right edge stays fixed.
@@ -1859,7 +2270,7 @@ export component AppWindow inherits Window {
                             color: Palette.foreground; opacity: 0.65;
                         }
                     }
-                    if !root.selected-details-visible: HorizontalLayout {
+                    if root.notice == "" && !root.selected-details-visible: HorizontalLayout {
                         horizontal-stretch: 1; alignment: end; spacing: 8px;
                         Text {
                             text: "Index"; font-size: 11px; font-weight: 600;
@@ -1871,6 +2282,195 @@ export component AppWindow inherits Window {
                             font-size: 12px; vertical-alignment: center;
                             color: Palette.foreground; opacity: 0.65;
                         }
+                    }
+                    ToolbarButton {
+                        width: export-label.preferred-width + 16px;
+                        height: 20px;
+                        active: root.export-open;
+                        enabled: root.rows.length > 0 && !root.busy && !root.rename-working;
+                        accessible-name: "Export results";
+                        clicked => {
+                            root.cancel-rename(false);
+                            root.context-menu-open = false;
+                            root.help-open = false;
+                            root.bookmarks-open = false;
+                            root.export-open = !root.export-open;
+                        }
+                        export-label := Text {
+                            width: 100%; height: 100%;
+                            text: "Export…"; font-size: 11px;
+                            color: Palette.foreground;
+                            opacity: root.rows.length > 0 && !root.busy ? 0.85 : 0.4;
+                            horizontal-alignment: center; vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+        }
+        if root.completions-open: Rectangle {
+            property <length> rows-height: root.completions.length * 28px;
+            x: search.absolute-position.x;
+            y: search.absolute-position.y + search.height + 3px;
+            width: min(380px, max(260px, search.width));
+            height: min(self.rows-height + 32px, root.height - self.y - 8px);
+            clip: true;
+            background: Palette.background;
+            border-width: 1px;
+            border-color: Palette.border;
+            border-radius: 6px;
+            drop-shadow-blur: 12px;
+            drop-shadow-color: #40000000;
+            accessible-role: list;
+            accessible-label: "Filter suggestions";
+            // Keep clicks between rows from reaching the table underneath.
+            TouchArea { width: 100%; height: 100%; }
+            for entry[index] in root.completions: Rectangle {
+                x: 4px; y: 4px + index * 28px;
+                width: parent.width - 8px; height: 28px;
+                accessible-role: list-item;
+                accessible-label: entry.label + ", " + entry.description;
+                accessible-item-selected: index == root.completion-index;
+                Rectangle {
+                    border-radius: 4px;
+                    background: index == root.completion-index ? Palette.accent-background : Palette.foreground;
+                    opacity: index == root.completion-index ? 0.28 : completion-touch.has-hover ? 0.10 : 0.0;
+                }
+                HorizontalLayout {
+                    padding-left: 8px; padding-right: 8px; spacing: 12px;
+                    Text {
+                        text: entry.label; font-weight: 600;
+                        color: Palette.foreground; vertical-alignment: center;
+                    }
+                    Text {
+                        text: entry.description; overflow: elide;
+                        horizontal-stretch: 1; horizontal-alignment: right;
+                        font-size: 12px; color: Palette.foreground; opacity: 0.65;
+                        vertical-alignment: center;
+                    }
+                }
+                completion-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.completion-accepted(index); }
+                }
+            }
+            Text {
+                x: 12px; y: 4px + parent.rows-height;
+                width: parent.width - 24px; height: 24px;
+                text: root.completions.length == 1 ? "Tab to insert · Esc to dismiss"
+                    : root.completion-index < 0 ? "Tab to choose · Esc to dismiss" : "Enter to insert · Esc to dismiss";
+                overflow: elide;
+                font-size: 11px; color: Palette.foreground; opacity: 0.55;
+                vertical-alignment: center;
+            }
+        }
+        if root.export-open: TouchArea {
+            width: 100%; height: 100%;
+            clicked => { root.export-open = false; }
+        }
+        if root.export-open: Rectangle {
+            width: min(320px, parent.width - 24px);
+            height: export-content.preferred-height;
+            x: parent.width - self.width - 8px;
+            y: parent.height - self.height - 34px;
+            background: Palette.background;
+            border-width: 1px;
+            border-color: Palette.border;
+            border-radius: 6px;
+            drop-shadow-blur: 14px;
+            drop-shadow-color: #40000000;
+            accessible-role: groupbox;
+            accessible-label: "Export results";
+            // Swallow clicks inside the popover so the backdrop doesn't dismiss it.
+            TouchArea { width: 100%; height: 100%; }
+            export-content := VerticalLayout {
+                padding: 14px;
+                spacing: 10px;
+                Text {
+                    text: "Export results";
+                    font-size: 15px; font-weight: 700; color: Palette.foreground;
+                }
+                Text {
+                    text: (root.rows.length == 1 ? "Saves the result" : "Saves all " + root.rows.length + " results")
+                        + " to your Downloads folder, in the order shown.";
+                    wrap: word-wrap;
+                    font-size: 12px; color: Palette.foreground; opacity: 0.75;
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    Button {
+                        text: "CSV"; horizontal-stretch: 1;
+                        init => { self.focus(); }
+                        clicked => { root.start-export("csv"); }
+                    }
+                    Button { text: "TSV"; horizontal-stretch: 1; clicked => { root.start-export("tsv"); } }
+                    Button { text: "JSON"; horizontal-stretch: 1; clicked => { root.start-export("json"); } }
+                }
+            }
+        }
+        if root.bookmarks-open: TouchArea {
+            width: 100%; height: 100%;
+            clicked => { root.close-bookmarks(); }
+        }
+        if root.bookmarks-open: Rectangle {
+            width: min(360px, parent.width - 24px);
+            height: min(bookmarks-content.preferred-height + 2px, parent.height - 84px);
+            x: max(12px, parent.width - self.width - 16px);
+            y: 66px;
+            background: Palette.background;
+            border-width: 1px;
+            border-color: Palette.border;
+            border-radius: 6px;
+            drop-shadow-blur: 14px;
+            drop-shadow-color: #40000000;
+            accessible-role: groupbox;
+            accessible-label: "Bookmarks";
+            // Swallow clicks inside the popover so the backdrop doesn't dismiss it.
+            TouchArea { width: 100%; height: 100%; }
+            ScrollView {
+                width: parent.width; height: parent.height;
+                viewport-width: self.visible-width;
+                viewport-height: bookmarks-content.preferred-height;
+                bookmarks-content := VerticalLayout {
+                    padding: 14px;
+                    spacing: 8px;
+                    Text {
+                        text: "Bookmarks";
+                        font-size: 15px; font-weight: 700; color: Palette.foreground;
+                    }
+                    if root.query-text != "": Text {
+                        text: "Save “" + root.query-text + "” as";
+                        overflow: elide;
+                        font-size: 12px; color: Palette.foreground; opacity: 0.75;
+                    }
+                    if root.query-text != "": HorizontalLayout {
+                        spacing: 8px;
+                        bookmark-name := LineEdit {
+                            horizontal-stretch: 1;
+                            placeholder-text: "Name (optional)";
+                            accessible-label: "Bookmark name";
+                            init => { self.focus(); }
+                            accepted(text) => { if (root.bookmark-save(text)) { self.text = ""; } }
+                        }
+                        Button {
+                            text: "Save";
+                            clicked => { if (root.bookmark-save(bookmark-name.text)) { bookmark-name.text = ""; } }
+                        }
+                    }
+                    if root.bookmark-error != "": Text {
+                        text: root.bookmark-error;
+                        wrap: word-wrap;
+                        font-size: 12px; color: Theme.is-dark ? #ff8a80 : #b93535;
+                    }
+                    Rectangle { height: 1px; background: Palette.foreground; opacity: 0.10; }
+                    if root.bookmarks.length == 0: Text {
+                        text: root.query-text == "" ? "No bookmarks yet. Type a search, then save it here." : "No bookmarks yet.";
+                        wrap: word-wrap;
+                        font-size: 12px; color: Palette.foreground; opacity: 0.65;
+                    }
+                    for bookmark in root.bookmarks: BookmarkRow {
+                        bookmark: bookmark;
+                        applied => { root.bookmarks-open = false; root.bookmark-apply(bookmark.query); }
+                        deleted => { root.bookmark-delete(bookmark.name); }
                     }
                 }
             }

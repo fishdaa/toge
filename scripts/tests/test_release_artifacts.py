@@ -36,6 +36,9 @@ class ReleaseArtifactsTest(unittest.TestCase):
                 (root / "packaging").mkdir()
                 for name in ("toge.desktop", "toge.svg"):
                     (root / "packaging" / name).write_text(name)
+                for name in ("completions/toge.bash", "completions/_toge", "completions/toge.fish", "man/toge.1"):
+                    (root / "packaging" / name).parent.mkdir(exist_ok=True)
+                    (root / "packaging" / name).write_text(name)
                 subprocess.run(
                     ["bash", str(scripts / "package-artifacts.sh"), "v0.2.0", "stable", architecture],
                     cwd=root, check=True, capture_output=True,
@@ -43,9 +46,13 @@ class ReleaseArtifactsTest(unittest.TestCase):
                 stem = f"toge-v0.2.0-{architecture}"
                 archive = root / "dist" / f"{stem}.tar.gz"
                 with tarfile.open(archive) as packaged:
-                    expected = {"toge", "toged", "toge-slint", "README.md", "README-slint.md", "CHANGELOG.md", "LICENSE", "install.sh", "uninstall.sh", "toge.desktop", "toge.svg"}
+                    expected = {"toge", "toged", "toge-slint", "README.md", "README-slint.md", "CHANGELOG.md", "LICENSE", "install.sh", "uninstall.sh", "toge.desktop", "toge.svg", "toge.bash", "_toge", "toge.fish", "toge.1"}
                     members = {pathlib.PurePosixPath(m.name).name: m for m in packaged.getmembers() if m.isfile()}
                     self.assertEqual(set(members), expected)
+                    # install.sh looks these up by path relative to itself.
+                    paths = {m.name for m in packaged.getmembers()}
+                    for name in ("completions/toge.bash", "completions/_toge", "completions/toge.fish", "man/toge.1"):
+                        self.assertIn(f"{stem}/{name}", paths)
                     for name in ("toge", "toged", "toge-slint"):
                         self.assertTrue(members[name].mode & 0o111)
                         self.assertEqual(packaged.extractfile(members[name]).read(), f"fixture {name}".encode())

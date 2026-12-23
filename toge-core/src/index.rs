@@ -10,7 +10,7 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::ops::Deref;
 
-use memchr::memchr2;
+use memchr::{memchr_iter, memchr2};
 
 mod posting;
 mod table;
@@ -99,6 +99,17 @@ impl<'a> EntryRef<'a> {
     #[inline]
     pub fn parent_id(&self) -> Option<u32> {
         (self.entry.parent != NO_PARENT).then_some(self.entry.parent)
+    }
+
+    /// The entry's share of a size total over several entries. Folder totals
+    /// (see [`Index::set_folder_sizes`]) do not count: their files may be among
+    /// the entries too.
+    pub fn summed_size(&self) -> u64 {
+        if self.entry.is_dir && self.index.has_folder_sizes() {
+            0
+        } else {
+            self.entry.size
+        }
     }
 
     /// The index this entry belongs to.
@@ -487,6 +498,11 @@ pub struct Index {
     /// renumber in place instead of rebuilding.
     pub(crate) removals: Vec<(u32, u32)>,
     pub(crate) removal_base: u64,
+    /// `Some` while directory sizes are the totals of the files below them (see
+    /// [`Index::set_folder_sizes`]). Holds the totals of directories that
+    /// contain entries but are not entries themselves, such as the indexed
+    /// roots, in case they become entries.
+    folder_totals: Option<FxHashMap<String, u64>>,
 }
 
 /// Converts a position in the index to its entry ID.
@@ -672,18 +688,26 @@ impl Index {
         created: i64,
         accessed: i64,
     ) -> Option<u32> {
-        let metadata = (size, modified, created, accessed);
+        let mut metadata = (size, modified, created, accessed);
         let path_hash = fnv1a_64(path.as_bytes());
         let existing = self
             .find_slot(path, path_hash)
             .map(|slot| self.paths.id_at(slot));
         if let Some(id) = existing {
+            let totals = self.folder_totals.is_some();
             let entry = &mut self.records[id as usize];
             if entry.is_dir == is_dir {
+                let old_size = entry.size;
+                if totals && is_dir {
+                    metadata.0 = old_size;
+                }
                 if entry.metadata() != metadata {
                     self.metadata_revision += 1;
                 }
                 entry.set_metadata(metadata);
+                if totals && metadata.0 != old_size {
+                    self.add_to_folders(split_path(path).0, size.wrapping_sub(old_size));
+                }
                 return Some(id);
             }
         }
@@ -695,6 +719,13 @@ impl Index {
         }
         let id = self.append(path, path_hash, is_dir, metadata, true)?;
         self.revision += 1;
+        if let Some(totals) = &mut self.folder_totals {
+            if is_dir {
+                self.records[id as usize].size = totals.remove(path).unwrap_or(0);
+            } else {
+                self.add_to_folders(split_path(path).0, size);
+            }
+        }
         Some(id)
     }
 
@@ -891,7 +922,84 @@ impl Index {
         if self.name_garbage >= NAME_GARBAGE_MIN && self.name_garbage * 2 > self.names.len() {
             self.compact_names();
         }
+        if let Some(totals) = &mut self.folder_totals {
+            if !entry.is_dir {
+                self.add_to_folders(split_path(path).0, entry.size.wrapping_neg());
+            } else if entry.size != 0 {
+                // Its contents are still indexed, at least for now.
+                totals.insert(path.to_owned(), entry.size);
+            }
+        }
         true
+    }
+
+    /// Whether directory sizes are the totals of the files below them.
+    pub fn has_folder_sizes(&self) -> bool {
+        self.folder_totals.is_some()
+    }
+
+    /// Start or stop keeping every directory's size equal to the total size of
+    /// the indexed files below it, at any depth. Turning it on computes all
+    /// totals; from then on each change to a file adjusts the directories above
+    /// it, and a size passed in for a directory is ignored. It is off in a new
+    /// or loaded index, and bulk builds are faster when it is turned on after.
+    /// Turning it off leaves the last totals until directories are updated.
+    pub fn set_folder_sizes(&mut self, enabled: bool) {
+        if !enabled {
+            self.folder_totals = None;
+            return;
+        }
+        self.folder_totals = Some(FxHashMap::default());
+        // Files of one directory share all their ancestors, so add them once.
+        let mut direct = vec![0_u64; self.dirs.slot_count()];
+        for entry in &mut self.records {
+            if entry.is_dir {
+                entry.size = 0;
+            } else if entry.parent != NO_PARENT {
+                let total = &mut direct[entry.parent as usize];
+                *total = total.wrapping_add(entry.size);
+            }
+        }
+        for (dir, total) in (0..).zip(direct) {
+            if total != 0 {
+                let dir = self.dirs.get(dir).to_owned();
+                self.add_to_folders(Some(&dir), total);
+            }
+        }
+        self.metadata_revision += 1;
+    }
+
+    /// Add `delta` to the total of `dir` and every directory above it. Totals
+    /// wrap, so subtracting is adding the negated size.
+    fn add_to_folders(&mut self, dir: Option<&str>, delta: u64) {
+        let Some(dir) = dir.filter(|_| delta != 0) else {
+            return;
+        };
+        let bytes = dir.as_bytes();
+        let mut hash = fnv1a_64(&[]);
+        let mut hashed = 0;
+        for end in memchr_iter(b'/', bytes).chain([bytes.len()]) {
+            hash = fnv1a_extend(hash, &bytes[hashed..end]);
+            hashed = end;
+            let folder = &dir[..end];
+            if folder.is_empty() {
+                continue;
+            }
+            let id = self
+                .find_slot(folder, hash)
+                .map(|slot| self.paths.id_at(slot) as usize)
+                .filter(|&id| self.records[id].is_dir);
+            if let Some(id) = id {
+                let size = &mut self.records[id].size;
+                *size = size.wrapping_add(delta);
+            } else if let Some(totals) = &mut self.folder_totals {
+                let total = totals.entry(folder.to_owned()).or_default();
+                *total = total.wrapping_add(delta);
+                if *total == 0 {
+                    totals.remove(folder);
+                }
+            }
+        }
     }
 
     /// Apply `edit` to the posting list of every trigram of `entry`'s name.
@@ -926,7 +1034,10 @@ impl Index {
                 .map(|elapsed| elapsed.as_secs().cast_signed())
         };
         if let Ok(metadata) = std::fs::metadata(entry.path()) {
-            size = metadata.len();
+            // A folder total is not something the filesystem can tell.
+            if !(self.has_folder_sizes() && entry.is_dir) {
+                size = metadata.len();
+            }
             modified = seconds(metadata.modified()).unwrap_or(modified);
             created = seconds(metadata.created()).unwrap_or(created);
             accessed = seconds(metadata.accessed()).unwrap_or(accessed);
@@ -941,7 +1052,16 @@ impl Index {
         let Some(entry) = self.records.get_mut(id as usize) else {
             return false;
         };
+        let old = *entry;
         entry.set_metadata(metadata);
+        if self.folder_totals.is_some() && metadata.0 != old.size {
+            if old.is_dir {
+                entry.size = old.size;
+            } else {
+                let parent = self.entry(id).parent().map(str::to_owned);
+                self.add_to_folders(parent.as_deref(), metadata.0.wrapping_sub(old.size));
+            }
+        }
         true
     }
 
@@ -1073,6 +1193,10 @@ impl Index {
                 .map(Posting::heap_bytes)
                 .sum::<usize>()
             + self.removals.capacity() * size_of::<(u32, u32)>()
+            + self.folder_totals.as_ref().map_or(0, |totals| {
+                hash_table_bytes(totals.capacity(), size_of::<(String, u64)>())
+                    + totals.keys().map(String::capacity).sum::<usize>()
+            })
     }
 
     /// Look up entries by extension (used by the matcher).

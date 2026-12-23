@@ -1,17 +1,26 @@
 mod access;
 mod actions;
+mod bookmarks;
 mod client;
+mod completion;
+mod diagnostics;
+mod export;
 mod format;
 mod global_shortcuts;
+mod highlight;
+mod history;
 mod instance;
 #[cfg(test)]
 mod latency_bench;
 mod model;
+mod portal;
 mod preferences;
 mod preview;
+mod search_assist;
 mod search_controls;
 mod settings;
 mod shortcuts;
+mod terminal;
 mod tray;
 mod windows;
 mod worker;
@@ -49,11 +58,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listener = instance::bind(&socket)
         .inspect_err(|error| eprintln!("Toge single-instance socket unavailable: {error}"))
         .ok();
+    // Initialize the Slint backend on the main thread before background threads
+    // can invoke callbacks into the event loop, without opening a window.
+    slint::BackendSelector::new().select()?;
+    // The Wayland app_id and X11 WM_CLASS, so desktops match toge.desktop.
+    slint::set_xdg_app_id(portal::APP_ID)?;
     if request == instance::Request::Background {
-        // Initialize the Slint backend on the main thread before background
-        // threads can invoke callbacks into the event loop, without opening
-        // or flashing a window.
-        slint::BackendSelector::new().select()?;
         tray::set_background(true);
         let daemon_socket = client::socket_path();
         std::thread::spawn(move || {

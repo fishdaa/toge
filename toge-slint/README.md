@@ -117,10 +117,27 @@ The top toolbar provides:
   `Pictures`, `Video`, and `Archives`; choosing a preset replaces existing
   file-type filters while preserving other query terms and quoted literals, and
   custom extension filters appear as `Custom`)
+- **Bookmarks** button to save the current search under a name, apply a saved
+  search, or delete one (stored in `toge/bookmarks.toml`; saving an existing name
+  updates it)
 - **Toggle Preview** button (Alt+P) to show or hide the right-hand preview pane
   (persisted in `toge/slint-ui.toml`)
 - **Query Help (`?`)** popover with a built-in syntax reference
 - **Options** button (Ctrl+,) to open the tabbed settings window
+
+Matched text is tinted in the Name column, and in the Path column when `path:` is
+part of the search. Only rows on screen are examined, so large result lists scroll
+as before. Regular expression matches are not tinted.
+
+Alt+Up and Alt+Down in the search field step through the last 50 searches and back
+to what was being typed. Searches are remembered on Enter or after a short pause,
+in `${XDG_STATE_HOME:-$HOME/.local/state}/toge/history.txt`; delete the file to
+clear them. Both keys can be changed in Options → Shortcuts.
+
+Typing a filter such as `so` or `dm:` lists matching filters or common values below
+the search field. Tab moves through the list (or inserts its only entry), Enter
+inserts the chosen entry, and Escape closes the list. Until Tab chooses an entry,
+Enter still searches and Up/Down still move through the results.
 
 While `toged` is building or loading its index on first run, `toge-slint` shows
 an indexing progress spinner and live status message until results are ready.
@@ -132,8 +149,8 @@ The Case, Whole words, Path, and Regex controls are currently hidden; use the
 equivalent query modifiers instead.
 The initial empty query lists indexed entries. Use Up/Down in the table, Enter
 or double-click to open, and Ctrl+L to return to the search field. Right-click a
-row for Open, Copy path, Open folder, Cut, Copy, Rename, Delete, and Delete
-permanently. Ctrl+C copies
+row for Open, Open with…, Open folder, Open in terminal, Copy path, Copy filename,
+Cut, Copy, Rename, Delete, Delete permanently, and Exclude folder from index. Ctrl+C copies
 the file, Ctrl+X cuts it, and Ctrl+Shift+C copies its path. Paste files in your file
 manager; Cut moves the source only when pasted. File clipboard formats support
 GNOME and KDE file managers. Shift+arrow, Shift+Home/End and Shift+PageUp/PageDown
@@ -149,6 +166,21 @@ symlink is removed itself, never its target. Rename never replaces an existing
 destination, and a successful rename keeps the renamed item selected. After a
 rename, trash, or permanent delete, the daemon re-reads the affected paths, so the list updates even
 without the filesystem watcher. Click **toge** at the top left to open About.
+
+**Open with…** shows the desktop's app chooser through the OpenURI portal, or opens
+the default app when there is no portal. **Open in terminal** starts `$TERMINAL`,
+or else the first installed terminal it knows, in the selected folder or the
+folder of the selected file. **Exclude folder from index** adds that folder's path
+to the excluded folders in `config.toml` and restarts `toged`; undo it in Options →
+Folders. It refuses folders that contain an indexed folder or your home folder.
+
+**Export…** in the status bar saves all results, in the order shown, as CSV, TSV or
+JSON to `toge-export-<time>` in your Downloads folder (`XDG_DOWNLOAD_DIR`, or the
+home folder without one). Sizes are in bytes. Times are UTC in CSV and TSV, and
+Unix seconds in JSON.
+
+Dragging files out to other apps is not available: Slint 1.17.1 only supports
+drags within its own windows. Use Copy, then paste in the other app.
 
 Clicking a row moves keyboard focus to the table. Up/Down, PageUp/PageDown and
 Home/End then move the selection, loading distant rows as needed.
@@ -257,11 +289,12 @@ two-second timeout and retry while the daemon is busy, within the readiness
 deadline.
 
 **Options** (from the toolbar, tray menu, or Ctrl+,) opens a separate tabbed
-`OptionsWindow` with three tabs:
+`OptionsWindow` with four tabs:
 
 - **General**: choose the UI **Theme** (`System`, `Light`, or `Dark`, saved to
   `toge/slint-ui.toml` and applied live to all windows and syntax-highlighted
-  code previews), toggle login autostart (`toge-slint --background` in
+  code previews), hide the search window after opening a result (off by default;
+  without a tray icon the window closes instead), toggle login autostart (`toge-slint --background` in
   `$XDG_CONFIG_HOME/autostart/toge.desktop`), and configure daemon indexing
   options (such as size metadata indexing) saved to `toge/config.toml`.
 - **Folders**: add or remove watched indexing roots and exclusion rules in
@@ -296,6 +329,15 @@ Ctrl+F10 { spawn "python3" "/path/to/toge/scripts/toggle-slint-dev.py"; }
 
 Use the absolute checkout path in the binding. `TOGE_DEV_PROFILE` selects a
 nondefault development profile. Niri handles the key even while Toge is hidden.
+
+- **Diagnostics**: the daemon connection, index size, metadata settings, watcher
+  backend and watch headroom, capabilities, and shortcuts portal. It refreshes
+  while open; **Copy report** copies everything as text for a bug report. The
+  report contains folder paths. `toge doctor` is the command-line counterpart.
+
+Toge uses the app ID `toge` on Wayland and X11, matching `toge.desktop`, and
+registers it with the desktop portal so that systemwide shortcuts also work when it
+is started from a terminal. The portal requires `toge.desktop` to be installed.
 
 Slint is used under its Royalty-free Desktop, Mobile, and Web Applications license;
 the About dialog includes the `AboutSlint` attribution. See

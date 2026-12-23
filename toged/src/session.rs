@@ -4,8 +4,8 @@
 use crate::{
     Daemon, IndexLock, IndexState, NeedsMetadata, apply_metadata, discover_roots,
     index_created_path, index_excludes, is_ignored_path, is_within_roots, missing_query_dates,
-    missing_sort_date, prepare_query_ids, refresh_copy, refresh_metadata, remove_deleted_path,
-    sort_params,
+    missing_sort_date, parse_query, prepare_query_ids, refresh_copy, refresh_metadata,
+    remove_deleted_path, sort_params,
 };
 use std::io;
 use std::os::unix::net::UnixStream;
@@ -19,7 +19,7 @@ use toge_core::ipc::session::{
     MAX_SESSION_FETCH, MAX_SESSION_FRAME_SIZE, SessionOpen, SessionRequest, SessionResponse,
     SessionRow, SessionState, read_frame, write_frame,
 };
-use toge_core::matcher::{QueryMatcher, candidate_ids};
+use toge_core::matcher::{QueryMatcher, candidate_ids, retain_duplicates};
 use toge_core::query::{Query, Sort};
 use toge_core::sort::SortKey;
 use toge_core::walker::{Excludes, excluded_under_roots};
@@ -92,7 +92,7 @@ impl Session {
         if !daemon.is_ready() {
             return Err("daemon not ready".into());
         }
-        let query = Query::parse(&open.raw).map_err(|error| error.to_string())?;
+        let query = parse_query(&open.raw, index_size)?;
         let mut session = Self {
             query,
             sort: open.sort,
@@ -133,7 +133,7 @@ impl Session {
             };
             preview(index, &ids[..shown])
         };
-        let mut query = Query::parse(&open.raw).map_err(io::Error::other)?;
+        let mut query = parse_query(&open.raw, index_size).map_err(io::Error::other)?;
         if let Some((key, ascending)) = open.sort {
             query.sort = query_sort(key, ascending);
         }
@@ -146,7 +146,9 @@ impl Session {
         let epoch = index.epoch();
         let revision = index.revision();
         let metadata_revision = index.metadata_revision();
-        let metadata_matters = dates || query.size.is_some();
+        let metadata_matters = dates || query.size.is_some() || query.duplicate_sizes;
+        // Which matches are duplicates is unknown until all are found.
+        let previewable = !query.filters_duplicates();
         let candidates = candidate_ids(index, &query);
         let count = candidates.as_ref().map_or(index.count(), Vec::len);
         let mut ids = Vec::new();
@@ -162,15 +164,20 @@ impl Session {
             }
             if matcher.matches(index.view(&entry)) {
                 ids.push(id);
-                if ids.len() <= SESSION_PREVIEW_ROWS && (ids.len() == 1 || ids.len() % 32 == 0) {
+                if previewable
+                    && ids.len() <= SESSION_PREVIEW_ROWS
+                    && (ids.len() == 1 || ids.len() % 32 == 0)
+                {
                     preview(index, &ids, false)?;
                 }
             }
             // Check disconnects even after the preview page is full.
             if position % 4096 == 0 {
-                preview(index, &ids, false)?;
+                let shown: &[u32] = if previewable { &ids } else { &[] };
+                preview(index, shown, false)?;
             }
         }
+        retain_duplicates(index, &query, &mut ids);
 
         let (key, ascending) = sort_params(query.sort);
         let needs: Option<NeedsMetadata<'_>> = if matches!(
@@ -264,7 +271,7 @@ impl Session {
         // Fetched rows refresh their own metadata, so re-reading every
         // zero-size match only pays off when the order depends on size.
         let size_sorted = sort_params(query.sort).0 == SortKey::Size;
-        let (state, ids) = prepare_query_ids(index_lock, &query, index_size && size_sorted);
+        let (state, ids) = prepare_query_ids(index_lock, &query, index_size && size_sorted, true);
         self.ids = ids;
         let index = &state.index;
         self.recount(index);
@@ -283,6 +290,7 @@ impl Session {
         let query = &self.query;
         let (key, _) = self.sort.unwrap_or_else(|| sort_params(query.sort));
         query.size.is_some()
+            || query.duplicate_sizes
             || query.date_modified.is_some()
             || query.date_created.is_some()
             || query.date_accessed.is_some()
@@ -296,7 +304,7 @@ impl Session {
         self.total_size = self
             .ids
             .iter()
-            .map(|&id| index.entry(id).size)
+            .map(|&id| index.entry(id).summed_size())
             .fold(0, u64::saturating_add);
     }
 

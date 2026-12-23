@@ -293,12 +293,26 @@ fn discover_roots(config: &Config) -> Vec<PathBuf> {
 }
 
 fn index_excludes(config: &Config) -> Excludes {
+    let mut folders = Vec::new();
+    let mut paths = Vec::new();
+    for entry in &config.exclude_folders {
+        if Path::new(entry).is_absolute() {
+            let trimmed = entry.trim_end_matches('/');
+            paths.push(PathBuf::from(if trimmed.is_empty() {
+                "/"
+            } else {
+                trimmed
+            }));
+        } else {
+            folders.push(entry.clone());
+        }
+    }
     Excludes {
         skip_hidden: config.exclude_hidden,
         skip_system_paths: true,
         patterns: config.exclude_patterns.clone(),
-        folders: config.exclude_folders.clone(),
-        paths: Vec::new(),
+        folders,
+        paths,
         include_only: config.include_only.clone(),
     }
 }
@@ -308,6 +322,21 @@ fn fetches_metadata(config: &Config) -> bool {
         || config.index_date_modified
         || config.index_date_created
         || config.index_date_accessed
+        || config.index_folder_sizes
+}
+
+/// Parse a client's query, refusing filters the configuration cannot answer:
+/// without indexed sizes, `sizedupe:` would silently find nothing or little.
+fn parse_query(raw: &str, index_size: bool) -> Result<Query, String> {
+    let query = Query::parse(raw).map_err(|error| error.to_string())?;
+    if query.duplicate_sizes && !index_size {
+        return Err(
+            "sizedupe: needs indexed file sizes; set `size = true` under [index] in config.toml \
+             and restart toged"
+                .into(),
+        );
+    }
+    Ok(query)
 }
 
 /// Walk the configured roots into a fresh index.
@@ -328,6 +357,7 @@ fn build_index(config: &Config, daemon: &Daemon) -> (Index, u64) {
         walk(root, &mut index, &excludes, fetch_metadata);
     }
 
+    index.set_folder_sizes(config.index_folder_sizes);
     index.compact();
     let duration_ms = elapsed_ms(start);
     (index, duration_ms)
@@ -360,7 +390,7 @@ fn start_index(
     reconciled_dirs_tx: Option<&mpsc::Sender<Vec<PathBuf>>>,
 ) {
     let start = Instant::now();
-    let Ok(cached) = Index::load(&state_dir.join("index.bin")) else {
+    let Ok(mut cached) = Index::load(&state_dir.join("index.bin")) else {
         let (index, duration) = build_index(config, daemon);
         let _ = save_index(&index, state_dir);
         let generation = replace_index(daemon, index);
@@ -391,6 +421,7 @@ fn start_index(
         return;
     };
 
+    cached.set_folder_sizes(config.index_folder_sizes);
     let generation = replace_index(daemon, cached);
     {
         let mut st = daemon.status();
@@ -559,23 +590,8 @@ fn index_created_path_with(
     index.insert_with_metadata(path, is_dir, size, modified, created, accessed);
 
     if is_dir {
-        let excludes = Excludes {
-            skip_hidden: config.exclude_hidden,
-            skip_system_paths: true,
-            patterns: config.exclude_patterns.clone(),
-            folders: config.exclude_folders.clone(),
-            paths: Vec::new(),
-            include_only: config.include_only.clone(),
-        };
-        walk(
-            Path::new(path),
-            index,
-            &excludes,
-            config.index_size
-                || config.index_date_modified
-                || config.index_date_created
-                || config.index_date_accessed,
-        );
+        let excludes = index_excludes(config);
+        walk(Path::new(path), index, &excludes, fetches_metadata(config));
     }
 }
 
@@ -955,16 +971,16 @@ fn handle_request(req: Request, state_dir: &Path, config: &Config, daemon: &Daem
 }
 
 fn handle_query(index_lock: &IndexLock, q: &QueryRequest, index_size: bool) -> Response {
-    let query = match Query::parse(&q.raw) {
+    let query = match parse_query(&q.raw, index_size) {
         Ok(query) => query,
-        Err(e) => return Response::Error(e.to_string()),
+        Err(e) => return Response::Error(e),
     };
 
-    let (state, ids) = prepare_query_ids(index_lock, &query, index_size);
+    let (state, ids) = prepare_query_ids(index_lock, &query, index_size, true);
     let index = &state.index;
 
     let total = ids.len();
-    let total_size: u64 = ids.iter().map(|&id| index.entry(id).size).sum();
+    let total_size: u64 = ids.iter().map(|&id| index.entry(id).summed_size()).sum();
 
     let offset = q.offset.min(total);
     let end = offset.saturating_add(q.max_results).min(total);
@@ -1061,6 +1077,7 @@ fn prepare_query_ids<'a>(
     index_lock: &'a IndexLock,
     query: &Query,
     index_size: bool,
+    apply_sort: bool,
 ) -> (RwLockReadGuard<'a, IndexState>, Vec<u32>) {
     let (sort_key, ascending) = sort_params(query.sort);
 
@@ -1094,7 +1111,7 @@ fn prepare_query_ids<'a>(
         let epoch = state.index.epoch();
         let revision = state.index.revision();
         let metadata_revision = state.index.metadata_revision();
-        let metadata_matters = needs_all_metadata || query.size.is_some();
+        let metadata_matters = needs_all_metadata || query.size.is_some() || query.duplicate_sizes;
         state = refresh_metadata(index_lock, state, Some(&ids), &needs);
         if state.index.epoch() != epoch
             || state.index.revision() != revision
@@ -1104,11 +1121,13 @@ fn prepare_query_ids<'a>(
         }
     }
 
-    state
-        .orders
-        .lock()
-        .unwrap()
-        .sort(&state.index, &mut ids, sort_key, ascending);
+    if apply_sort {
+        state
+            .orders
+            .lock()
+            .unwrap()
+            .sort(&state.index, &mut ids, sort_key, ascending);
+    }
 
     (state, ids)
 }
@@ -1265,12 +1284,12 @@ fn stream_results(
     index_lock: &IndexLock,
     index_size: bool,
 ) -> io::Result<()> {
-    let query = match Query::parse(&request.query.raw) {
+    let query = match parse_query(&request.query.raw, index_size) {
         Ok(query) => query,
         Err(error) => {
             return write_stream_event(
                 stream,
-                &StreamEvent::Error(error.to_string()),
+                &StreamEvent::Error(error),
                 Some(Instant::now() + Duration::from_secs(5)),
             );
         }
@@ -1279,8 +1298,10 @@ fn stream_results(
     let needs_dates = query.date_modified.is_some()
         || query.date_created.is_some()
         || query.date_accessed.is_some();
-    // Sorted streams already hold only matches.
-    let matched = request.order == StreamOrder::Sorted;
+    // Sorted streams already hold only matches, and so do streams of
+    // duplicates, which are only known once every match has been seen.
+    let sorted = request.order == StreamOrder::Sorted;
+    let matched = sorted || query.filters_duplicates();
     let mut summary = StreamSummary {
         id: request.query.id,
         total_count: 0,
@@ -1294,7 +1315,7 @@ fn stream_results(
         // the query has a selective seed; posting lists are sorted, so order
         // holds. Otherwise every slot is scanned without an ID buffer.
         let (state, ids) = if matched {
-            let (state, ids) = prepare_query_ids(index_lock, &query, index_size);
+            let (state, ids) = prepare_query_ids(index_lock, &query, index_size, sorted);
             (state, Some(ids))
         } else {
             let state = index_lock.read();
@@ -1359,7 +1380,9 @@ fn stream_results(
                 }
                 let ordinal = summary.total_count;
                 summary.total_count += 1;
-                summary.total_size = summary.total_size.saturating_add(entry.size);
+                summary.total_size = summary
+                    .total_size
+                    .saturating_add(index.view(&entry).summed_size());
                 if ordinal < request.query.offset
                     || summary.returned_count >= request.query.max_results
                 {
@@ -1419,15 +1442,36 @@ fn highlight_path(path: &str, query: &Query) -> String {
     let parent_end = path.len().saturating_sub(name.len());
     let parent = &path[..parent_end];
 
+    let mut name_lower = String::with_capacity(name.len());
+    let mut byte_to_orig: Vec<(usize, usize)> = Vec::with_capacity(name.len());
+    for (orig_start, ch) in name.char_indices() {
+        let orig_end = orig_start + ch.len_utf8();
+        for lower_ch in ch.to_lowercase() {
+            let mut buf = [0u8; 4];
+            let encoded = lower_ch.encode_utf8(&mut buf);
+            name_lower.push_str(encoded);
+            for _ in 0..encoded.len() {
+                byte_to_orig.push((orig_start, orig_end));
+            }
+        }
+    }
+
     let mut ranges = Vec::new();
     for needle in query.terms.iter().flat_map(term_needles) {
         if needle.is_empty() {
             continue;
         }
         let needle_lower = needle.to_lowercase();
-        let name_lower = name.to_lowercase();
-        for (pos, _) in name_lower.match_indices(&needle_lower) {
-            ranges.push((pos, pos + needle.len()));
+        if needle_lower.is_empty() {
+            continue;
+        }
+        for (pos, matched) in name_lower.match_indices(&needle_lower) {
+            let end_byte = pos + matched.len();
+            if pos < byte_to_orig.len() && end_byte > pos && end_byte <= byte_to_orig.len() {
+                let orig_start = byte_to_orig[pos].0;
+                let orig_end = byte_to_orig[end_byte - 1].1;
+                ranges.push((orig_start, orig_end));
+            }
         }
     }
 
@@ -1459,7 +1503,12 @@ fn apply_highlight_ranges(text: &str, ranges: &mut [(usize, usize)]) -> String {
     let mut result = String::new();
     let mut last = 0;
     for (start, end) in merged {
-        if start > text.len() || end > text.len() || start >= end {
+        if start > text.len()
+            || end > text.len()
+            || start >= end
+            || !text.is_char_boundary(start)
+            || !text.is_char_boundary(end)
+        {
             continue;
         }
         result.push_str(&text[last..start]);
@@ -1474,7 +1523,9 @@ fn apply_highlight_ranges(text: &str, ranges: &mut [(usize, usize)]) -> String {
 
 fn term_needles(term: &toge_core::query::TextTerm) -> Vec<String> {
     match term {
-        toge_core::query::TextTerm::Substring(s) => vec![s.clone()],
+        toge_core::query::TextTerm::Substring(s) | toge_core::query::TextTerm::Fuzzy(s) => {
+            vec![s.clone()]
+        }
         toge_core::query::TextTerm::Wildcard(p) => {
             let clean: String = p.chars().filter(|c| *c != '*' && *c != '?').collect();
             if clean.is_empty() {
@@ -1691,13 +1742,15 @@ fn main() {
         st.status_message = "Loading configuration".to_string();
     }
 
-    let config = config_path
+    let mut config = config_path
         .as_deref()
         .map_or_else(
             || Config::load(&config_dir.join("config.toml")),
             Config::load,
         )
         .unwrap_or_else(|_| Config::default_config());
+    // Folder sizes are sums of file sizes, so they need those indexed.
+    config.index_size |= config.index_folder_sizes;
 
     {
         let mut st = daemon.status();

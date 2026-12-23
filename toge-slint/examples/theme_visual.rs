@@ -15,26 +15,44 @@
 mod access;
 #[path = "../src/actions.rs"]
 mod actions;
+#[path = "../src/bookmarks.rs"]
+mod bookmarks;
 #[path = "../src/client.rs"]
 mod client;
+#[path = "../src/completion.rs"]
+mod completion;
+#[path = "../src/diagnostics.rs"]
+mod diagnostics;
+#[path = "../src/export.rs"]
+mod export;
 #[path = "../src/format.rs"]
 mod format;
 #[path = "../src/global_shortcuts.rs"]
 mod global_shortcuts;
+#[path = "../src/highlight.rs"]
+mod highlight;
+#[path = "../src/history.rs"]
+mod history;
 #[path = "../src/instance.rs"]
 mod instance;
 #[path = "../src/model.rs"]
 mod model;
+#[path = "../src/portal.rs"]
+mod portal;
 #[path = "../src/preferences.rs"]
 mod preferences;
 #[path = "../src/preview.rs"]
 mod preview;
+#[path = "../src/search_assist.rs"]
+mod search_assist;
 #[path = "../src/search_controls.rs"]
 mod search_controls;
 #[path = "../src/settings.rs"]
 mod settings;
 #[path = "../src/shortcuts.rs"]
 mod shortcuts;
+#[path = "../src/terminal.rs"]
+mod terminal;
 #[path = "../src/tray.rs"]
 mod tray;
 #[path = "../src/windows.rs"]
@@ -256,6 +274,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // SAFETY: single-threaded setup before spawning background worker threads.
     unsafe {
         std::env::set_var("XDG_CONFIG_HOME", &xdg);
+        std::env::set_var("XDG_STATE_HOME", xdg.join("state"));
     }
 
     let sample = write_sample_rust_file(temp.path());

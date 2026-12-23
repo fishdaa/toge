@@ -1,0 +1,14 @@
+Package: toge
+Version: @VERSION@
+Architecture: @ARCH@
+Maintainer: fishdaa <git@fishda.net>
+Installed-Size: @INSTALLED_SIZE@
+Depends: @SHLIBS@, hicolor-icon-theme, libwayland-client0, libxkbcommon0, xdg-utils
+Recommends: libcap2-bin, libx11-6, libxcursor1, libxi6, libxkbcommon-x11-0, pkexec | policykit-1, poppler-utils
+Suggests: ffmpeg
+Section: utils
+Priority: optional
+Homepage: https://github.com/fishdaa/toge
+Description: fast local file search with a daemon, CLI, and desktop client
+ Toge indexes local files in a background daemon and searches them instantly
+ from a command line client or a Slint desktop client.

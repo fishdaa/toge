@@ -43,7 +43,9 @@ Repository layout:
 ├── toge/          # CLI binary sources
 ├── toge-slint/    # desktop GUI sources
 ├── integrations/ # Noctalia launcher plugin
-├── scripts/      # dev launcher, benchmarks, profiling, and release helpers
+├── packaging/    # distribution packages, shell completions, and man page
+├── scripts/      # installer, dev launcher, benchmarks, and release helpers
+├── docs/         # contributor and agent guides
 └── .github/      # CI, release, and repo automation
 ```
 
@@ -85,7 +87,18 @@ Install the latest Linux release with:
 curl -fsSL https://raw.githubusercontent.com/fishdaa/toge/main/scripts/install.sh | sh
 ```
 
-Or download the archive for your architecture from [GitHub Releases](https://github.com/fishdaa/toge/releases), extract it, and run `./install.sh`. The installer places the CLI, daemon, desktop client, app icon, and desktop entry in your user directories, and writes `~/.config/toge/config.toml` (preserving an existing config unless you confirm overwrite or pass `--roots`/`--index-size`). When run in a terminal without `--yes`, it prompts for directories to index, watcher mode (`inotify` or `fanotify`), login autostart (`toge-slint --background`), and size indexing. Non-interactive flags include `--roots <comma-paths>`, `--watcher <inotify|fanotify>`, `--index-size`, `--no-autostart`, `--no-caps`, and `--yes`. Run `./uninstall.sh` to remove the application files.
+Or download the archive for your architecture from [GitHub Releases](https://github.com/fishdaa/toge/releases), extract it, and run `./install.sh`. The installer places the CLI, daemon, desktop client, app icon, and desktop entry in your user directories, and writes `~/.config/toge/config.toml` (preserving an existing config unless you confirm overwrite or pass `--roots`/`--index-size`). When run in a terminal without `--yes`, it prompts for directories to index, watcher mode (`inotify` or `fanotify`), login autostart (`toge-slint --background`), and size indexing. Non-interactive flags include `--roots <comma-paths>`, `--watcher <inotify|fanotify>`, `--index-size`, `--no-autostart`, `--no-caps`, `--no-completions`, `--no-man`, and `--yes`. Run `./uninstall.sh` to remove the application files.
+
+From `v0.3.0`, the installer also adds bash, zsh, and fish completions and the
+`toge(1)` man page. bash (with the bash-completion package) and fish find them on
+their own. For zsh, add the directory to `fpath` before `compinit` in `~/.zshrc`:
+
+```bash
+fpath=("${XDG_DATA_HOME:-$HOME/.local/share}/zsh/site-functions" $fpath)
+```
+
+RPM, Debian, Arch, and AppImage definitions are in
+[packaging/](packaging/README.md) for building native packages.
 
 ### Build From Source
 
@@ -226,11 +239,15 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the contribution workflow and release
 
 ## Roadmap
 
-Near-term priorities:
+The next milestone is `v0.3.0`, focused on daily use:
 
-- stabilize public interfaces ahead of `1.0`
-- expand diagnostics and watcher observability
-- native distribution packaging alongside the Linux release installer
+- search ergonomics in the desktop client
+- power queries and diagnostics
+- desktop actions and a faster launcher flow
+- native packaging, faster CI, and contributor docs
+
+See [ROADMAP.md](ROADMAP.md) for the plan, the path to `1.0`, and how `0.x`
+versions relate to the `release:*` pull request labels.
 
 ## Contributing
 

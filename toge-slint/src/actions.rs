@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 const FILE_CLIPBOARD_TYPE: &str = "x-special/gnome-copied-files";
 
@@ -42,6 +43,19 @@ fn clipboard_payload(paths: &[PathBuf], cut: bool) -> io::Result<String> {
 fn joined_paths(paths: &[PathBuf]) -> String {
     let paths: Vec<_> = paths.iter().map(|path| path.to_string_lossy()).collect();
     paths.join("\n")
+}
+
+/// File and folder names without their location, one per line.
+fn joined_names(paths: &[PathBuf]) -> String {
+    let names: Vec<_> = paths
+        .iter()
+        .map(|path| {
+            path.file_name()
+                .unwrap_or(path.as_os_str())
+                .to_string_lossy()
+        })
+        .collect();
+    names.join("\n")
 }
 
 fn file_clipboard(paths: &[PathBuf], cut: bool) -> io::Result<Vec<ClipboardContent>> {
@@ -130,6 +144,68 @@ fn trash_with(path: &Path, program: &Path) -> io::Result<()> {
     }
 }
 
+/// Start a program that may keep running, such as a viewer or a terminal. An
+/// error means that it could not start or failed right away.
+pub fn launch(command: &mut Command) -> io::Result<()> {
+    use std::os::unix::process::CommandExt;
+    const EARLY: Duration = Duration::from_secs(1);
+    let mut child = command
+        .stdin(std::process::Stdio::null())
+        // Keep it alive when Toge is interrupted from a terminal.
+        .process_group(0)
+        .spawn()?;
+    let deadline = Instant::now() + EARLY;
+    loop {
+        match child.try_wait()? {
+            Some(status) if status.success() => return Ok(()),
+            Some(status) => return Err(io::Error::other(format!("it stopped with {status}"))),
+            None if Instant::now() >= deadline => break,
+            None => std::thread::sleep(Duration::from_millis(15)),
+        }
+    }
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+fn open_with(path: &Path) -> io::Result<String> {
+    use crate::portal::Choice;
+    use std::os::unix::fs::OpenOptionsExt;
+    const O_NONBLOCK: i32 = 0o4000;
+    // Never block on a named pipe.
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NONBLOCK)
+        .open(path)?;
+    match crate::portal::choose_app(&file) {
+        Ok(Choice::Opened) => Ok("Opened with the chosen app".into()),
+        Ok(Choice::Cancelled) => Ok("Open with… cancelled".into()),
+        Ok(Choice::Failed) => Err(io::Error::other("The desktop could not open this item.")),
+        Err(error) => {
+            eprintln!("Application chooser unavailable: {error}");
+            launch(Command::new("xdg-open").arg(path))?;
+            Ok("This desktop has no app chooser — opened with the default app".into())
+        }
+    }
+}
+
+/// Each path itself or, for `parents`, the folder it is in, without repeats.
+fn distinct_targets(paths: &[PathBuf], parents: bool) -> Vec<&Path> {
+    let mut seen = HashSet::new();
+    paths
+        .iter()
+        .map(|path| {
+            if parents {
+                path.parent().unwrap_or(path)
+            } else {
+                path
+            }
+        })
+        .filter(|target| seen.insert(*target))
+        .collect()
+}
+
 /// Permanently remove a path. Symlinks are removed themselves, never their targets.
 pub fn delete_permanently(path: &Path) -> io::Result<()> {
     if std::fs::symlink_metadata(path)?.is_dir() {
@@ -159,25 +235,51 @@ fn file_action(action: &str, paths: &[PathBuf]) -> io::Result<String> {
                 format!("Copied {count} paths")
             })
         }
+        "copy-name" => {
+            write_clipboard(vec![ClipboardContent::Text(joined_names(paths))])?;
+            Ok(if count == 1 {
+                "Copied filename".into()
+            } else {
+                format!("Copied {count} filenames")
+            })
+        }
         "open" | "parent" => {
             // Open each highlighted folder once, even when several rows share it.
-            let mut targets: Vec<&Path> = Vec::new();
-            for path in paths {
-                let target = if action == "parent" {
-                    path.parent().unwrap_or(path)
-                } else {
-                    path
-                };
-                if !targets.contains(&target) {
-                    targets.push(target);
-                }
-            }
-            for target in targets {
-                if !Command::new("xdg-open").arg(target).status()?.success() {
-                    return Err(io::Error::other("Could not open this location."));
-                }
+            for target in distinct_targets(paths, action == "parent") {
+                launch(Command::new("xdg-open").arg(target))
+                    .map_err(|_| io::Error::other("Could not open this location."))?;
             }
             Ok("Opened".into())
+        }
+        "open-with" => match paths {
+            [path] => open_with(path),
+            _ => Err(io::Error::other("Select one item for Open with…")),
+        },
+        "terminal" => {
+            const LIMIT: usize = 5;
+            let folders: Vec<PathBuf> = paths
+                .iter()
+                .map(|path| {
+                    if path.is_dir() {
+                        path.clone()
+                    } else {
+                        path.parent().unwrap_or(path).to_path_buf()
+                    }
+                })
+                .collect();
+            let folders = distinct_targets(&folders, false);
+            if folders.len() > LIMIT {
+                return Err(io::Error::other(format!(
+                    "Select items in at most {LIMIT} folders."
+                )));
+            }
+            for folder in &folders {
+                crate::terminal::open(folder)?;
+            }
+            Ok(match folders.as_slice() {
+                [folder] => format!("Opened a terminal in {}", folder.display()),
+                _ => format!("Opened {} terminals", folders.len()),
+            })
         }
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -219,7 +321,7 @@ fn selected_range(ui: &crate::AppWindow) -> Option<(usize, usize)> {
     Some((start, end - start + 1))
 }
 
-fn item_count(count: usize) -> String {
+pub fn item_count(count: usize) -> String {
     if count == 1 {
         "1 item".into()
     } else {
@@ -327,6 +429,26 @@ pub fn connect(ui: &crate::AppWindow) {
         if !paths.is_empty() {
             remove(&ui, paths, true, &pending);
         }
+    });
+    let weak = ui.as_weak();
+    ui.on_export_results(move |format| {
+        let (Some(ui), Some(format)) = (weak.upgrade(), crate::export::Format::parse(&format))
+        else {
+            return;
+        };
+        let results = crate::worker::results(&ui);
+        let sent = results.send(crate::model::Command::Export {
+            format,
+            size_indexed: results.size_indexed.get(),
+        });
+        ui.invoke_show_notice(
+            if sent {
+                "Exporting…"
+            } else {
+                "Results are not ready to export — try again when the search finishes"
+            }
+            .into(),
+        );
     });
     let weak = ui.as_weak();
     ui.on_rename_commit(move |name| {
@@ -449,6 +571,11 @@ fn perform_action(
     if paths.is_empty() || ui.get_rename_working() {
         return;
     }
+    ui.set_notice("".into());
+    if action == "exclude" {
+        crate::windows::exclude_from_index(ui, paths);
+        return;
+    }
     if action == "delete" {
         remove(ui, paths, false, pending_deletes);
         return;
@@ -481,10 +608,20 @@ fn perform_action(
     std::thread::spawn(move || {
         let result = file_action(action.as_str(), &paths);
         let _ = weak.upgrade_in_event_loop(move |ui| {
-            ui.set_status(match result {
+            let opened = action == "open" && result.is_ok();
+            let message: slint::SharedString = match result {
                 Ok(message) => message.into(),
                 Err(error) => format!("Action failed: {error}").into(),
-            });
+            };
+            // These messages need more room than the status beside a selected row.
+            if matches!(action.as_str(), "open-with" | "terminal") {
+                ui.invoke_show_notice(message);
+            } else {
+                ui.set_status(message);
+            }
+            if opened && crate::windows::hide_on_open() {
+                ui.invoke_dismiss_window();
+            }
         });
     });
 }
@@ -548,6 +685,38 @@ mod tests {
             &contents[1],
             ClipboardContent::Other(_, bytes) if bytes == b"file:///tmp/a.txt\r\nfile:///tmp/b.txt\r\n"
         ));
+    }
+    #[test]
+    fn copied_names_leave_out_the_location() {
+        let paths = ["/srv/a b.txt", "/srv/folder", "/"].map(PathBuf::from);
+        assert_eq!(joined_names(&paths[..1]), "a b.txt");
+        assert_eq!(joined_names(&paths), "a b.txt\nfolder\n/");
+    }
+    #[test]
+    fn shared_folders_are_opened_once() {
+        let paths = ["/a/1", "/b/2", "/a/3"].map(PathBuf::from);
+        assert_eq!(
+            distinct_targets(&paths, true),
+            [Path::new("/a"), Path::new("/b")]
+        );
+        assert_eq!(distinct_targets(&paths, false).len(), 3);
+    }
+    #[test]
+    fn launch_reports_early_failure_but_not_a_program_that_keeps_running() {
+        assert!(launch(&mut Command::new("true")).is_ok());
+        assert!(launch(&mut Command::new("false")).is_err());
+        assert!(launch(&mut Command::new("/nonexistent/program")).is_err());
+        let start = Instant::now();
+        assert!(launch(Command::new("sleep").arg("3")).is_ok());
+        assert!(start.elapsed() < Duration::from_secs(3));
+    }
+    #[test]
+    fn open_with_and_terminal_reject_large_selections() {
+        let paths: Vec<_> = (0..6)
+            .map(|n| PathBuf::from(format!("/no/{n}/f")))
+            .collect();
+        assert!(file_action("open-with", &paths).is_err());
+        assert!(file_action("terminal", &paths).is_err());
     }
     #[test]
     fn delete_summary_caps_long_ranges() {

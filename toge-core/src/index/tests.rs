@@ -1,4 +1,5 @@
 use super::*;
+use std::fmt::Write as _;
 
 fn sample_index() -> Index {
     let mut idx = Index::new();
@@ -592,4 +593,106 @@ fn paths_without_a_parent_or_with_an_empty_name_round_trip() {
     assert_eq!(idx.entry(3).name(), "");
     assert!(cmp_parts(&["/a", "/", "b"], &["/a/", "", "b"]).is_eq());
     assert!(cmp_parts(&["/a", "/", "b"], &["/a.", "", ""]).is_gt());
+}
+
+fn size_of_path(idx: &Index, path: &str) -> u64 {
+    idx.entry(idx.id_by_path(path).unwrap()).size
+}
+
+#[test]
+fn folder_sizes_follow_every_change_below_them() {
+    let mut idx = Index::new();
+    let file =
+        |idx: &mut Index, path: &str, size| idx.insert_with_metadata(path, false, size, 1, 1, 1);
+    idx.insert_with_metadata("/r/a", true, 4096, 1, 1, 1);
+    file(&mut idx, "/r/a/one", 10);
+    idx.insert_with_metadata("/r/a/b", true, 4096, 1, 1, 1);
+    file(&mut idx, "/r/a/b/two", 5);
+    file(&mut idx, "/r/ab", 1_000);
+    assert_eq!(size_of_path(&idx, "/r/a"), 4096, "off by default");
+
+    idx.set_folder_sizes(true);
+    let sizes = |idx: &Index| (size_of_path(idx, "/r/a"), size_of_path(idx, "/r/a/b"));
+    assert_eq!(sizes(&idx), (15, 5));
+    // Grow a file, through either way to store metadata.
+    file(&mut idx, "/r/a/b/two", 7);
+    assert_eq!(sizes(&idx), (17, 7));
+    let id = idx.id_by_path("/r/a/one").unwrap();
+    idx.set_metadata_by_id(id, (1, 1, 1, 1));
+    assert_eq!(sizes(&idx), (8, 7));
+    // The filesystem's size for a folder is ignored, its times are not.
+    let id = idx
+        .insert_with_metadata("/r/a", true, 4096, 9, 9, 9)
+        .unwrap();
+    assert_eq!(idx.entry(id).metadata(), (8, 9, 9, 9));
+    idx.set_metadata_by_id(id, (4096, 3, 3, 3));
+    assert_eq!(idx.entry(id).metadata(), (8, 3, 3, 3));
+    assert_eq!(idx.entry(id).summed_size(), 0);
+
+    // Totals survive the folder's own entry coming and going.
+    idx.remove("/r/a/b");
+    assert_eq!(size_of_path(&idx, "/r/a"), 8);
+    file(&mut idx, "/r/a/b/three", 100);
+    idx.insert("/r/a/b", true);
+    assert_eq!(sizes(&idx), (108, 107));
+    for path in ["/r/a/b", "/r/a/b/two", "/r/a/b/three"] {
+        idx.remove(path);
+    }
+    assert_eq!(size_of_path(&idx, "/r/a"), 1);
+    idx.insert("/r/a/b", true);
+    assert_eq!(size_of_path(&idx, "/r/a/b"), 0);
+    idx.insert("/r", true);
+    assert_eq!(size_of_path(&idx, "/r"), 1_001);
+
+    idx.set_folder_sizes(false);
+    idx.insert_with_metadata("/r/a", true, 4096, 1, 1, 1);
+    file(&mut idx, "/r/a/one", 50);
+    assert_eq!(size_of_path(&idx, "/r/a"), 4096);
+}
+
+#[test]
+fn incremental_folder_sizes_equal_a_fresh_computation() {
+    let mut idx = Index::new();
+    idx.set_folder_sizes(true);
+    let mut seed = 3_u64;
+    let mut next = |bound: u64| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        (seed >> 33) % bound
+    };
+    for round in 0..4_000 {
+        let mut path = String::from("/root");
+        for _ in 0..=next(4) {
+            let _ = write!(path, "/{}", next(3));
+        }
+        match next(5) {
+            0 => {
+                idx.remove(&path);
+            }
+            // Paths repeat, so entries also change between file and folder.
+            1 => {
+                idx.insert_with_metadata(&path, true, 4096, 1, 1, 1);
+            }
+            _ => {
+                idx.insert_with_metadata(&path, false, next(1_000), 1, 1, 1);
+            }
+        }
+        if round % 50 == 0 {
+            let mut fresh = idx.clone();
+            fresh.set_folder_sizes(true);
+            for (id, entry) in idx.iter().enumerate() {
+                let expected = fresh.entry(entry_id(id)).size;
+                assert_eq!(entry.size, expected, "{} in round {round}", entry.path());
+                if entry.is_dir {
+                    let below = format!("{}/", entry.path());
+                    let sum: u64 = idx
+                        .iter()
+                        .filter(|other| !other.is_dir && other.path_starts_with(&below))
+                        .map(|other| other.size)
+                        .sum();
+                    assert_eq!(entry.size, sum, "{} in round {round}", entry.path());
+                }
+            }
+            assert_eq!(idx.folder_totals, fresh.folder_totals);
+        }
+    }
 }

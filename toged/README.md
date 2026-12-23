@@ -50,6 +50,15 @@ Default locations:
 The state directory is created owner-only, and the daemon rejects socket peers
 whose UID differs from its own.
 
+### Folder sizes
+
+Set `folder_sizes = true` under `[index]` to give each folder the total size of the
+indexed files below it, so `folder: sort:size-desc` lists the largest folders and
+`size:` filters apply to them. The totals follow file changes as they are watched.
+It is off by default and turns on size indexing. Hidden and excluded files are not
+indexed and so not counted. Result size totals add up files only while it is on,
+since a folder's total already includes its files. Restart `toged` after changing it.
+
 ### Capabilities
 
 `toged` automatically selects the best available Linux watcher at startup:
@@ -104,7 +113,8 @@ toge --stream --get-result-count ext:rs
 
 `--stream` uses index order unless a sort is requested (`--sort`, `-s`, `/o…`,
 or an inline `sort:` modifier), in which case it streams sorted results.
-Index-order streams never buffer or sort matches, but selective queries (`ext:`
+Index-order streams never buffer or sort matches (except for `dupe:` and
+`sizedupe:`, which compare all of them), but selective queries (`ext:`
 filters or substrings of three or more characters) first collect candidate IDs
 from the posting lists. Sorted streams collect all matching IDs before emitting
 results.

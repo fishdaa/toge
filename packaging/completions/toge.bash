@@ -1,0 +1,65 @@
+# bash completion for toge
+#
+# toge accepts every flag with one or two leading dashes; completions follow
+# whichever form is being typed. Keep in sync with toge-core/src/opts.rs
+# (checked by scripts/tests/test_packaging.py).
+
+_toge() {
+    local cur=${COMP_WORDS[COMP_CWORD]}
+    local prev=${COMP_WORDS[COMP_CWORD - 1]}
+    local i name
+    COMPREPLY=()
+
+    # Everything after `--` is search text.
+    for ((i = 1; i < COMP_CWORD; i++)); do
+        [[ ${COMP_WORDS[i]} == -- ]] && return
+    done
+
+    if [[ $prev == -* ]]; then
+        name=${prev#-}
+        name=${name#-}
+        case $name in
+            export-csv | export-tsv | export-txt | export-efu)
+                compopt -o filenames
+                mapfile -t COMPREPLY < <(compgen -f -- "$cur")
+                return
+                ;;
+            path)
+                compopt -o filenames
+                mapfile -t COMPREPLY < <(compgen -d -- "$cur")
+                return
+                ;;
+            sort)
+                local keys='name path size modified ext' key words=
+                for key in $keys; do
+                    words+="$key-asc $key-desc "
+                done
+                mapfile -t COMPREPLY < <(compgen -W "$words" -- "$cur")
+                return
+                ;;
+            r | regex | o | offset | n | max-results | highlight-color)
+                return
+                ;;
+        esac
+    fi
+
+    if ((COMP_CWORD == 1)) && [[ -n $cur && doctor == "$cur"* ]]; then
+        COMPREPLY=(doctor)
+        return
+    fi
+
+    if [[ $cur == -* ]]; then
+        local flags='regex case ww whole-word match-path diacritics offset
+            max-results path size dm date-modified dc date-created ext extension
+            sort sort-ascending sort-descending csv tsv txt efu json jsonl
+            export-csv export-tsv export-txt export-efu no-header highlight
+            highlight-color stream no-wait status save-db reindex
+            get-result-count get-total-size no-result-error
+            hide-empty-search-results help version'
+        local dashes=-
+        [[ $cur == --* ]] && dashes=--
+        mapfile -t COMPREPLY < <(compgen -P "$dashes" -W "$flags" -- "${cur#"$dashes"}")
+    fi
+}
+
+complete -F _toge toge
