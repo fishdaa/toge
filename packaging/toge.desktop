@@ -8,4 +8,4 @@ Icon=toge
 Terminal=false
 Categories=Utility;FileTools;
 Keywords=search;files;find;everything;
-StartupWMClass=toge-slint
+StartupWMClass=toge

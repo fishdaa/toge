@@ -81,6 +81,8 @@ fn substring_query(text: &str) -> Query {
         require_file: false,
         require_folder: false,
         whole_filename: false,
+        duplicate_names: false,
+        duplicate_sizes: false,
         terms: vec![TextTerm::Substring(text.into())],
         ext: None,
         path_filter: None,
@@ -268,6 +270,8 @@ fn test_all_terms_must_match_for_and_query() {
         require_file: false,
         require_folder: false,
         whole_filename: false,
+        duplicate_names: false,
+        duplicate_sizes: false,
         terms: vec![
             TextTerm::Substring("foo".into()),
             TextTerm::Substring("missing".into()),
@@ -591,4 +595,249 @@ fn case_sensitive_unicode_sigma_matches_exhaustive_scan() {
         assert_eq!(indexed, exhaustive, "mismatch for query `{raw}`");
         assert!(!indexed.is_empty(), "expected matches for `{raw}`");
     }
+}
+
+fn named(names: &[&str]) -> Index {
+    let mut index = Index::new();
+    for name in names {
+        index.insert(&format!("/r/{name}"), false).unwrap();
+    }
+    index
+}
+
+/// Names of the matches, checking that every way to run a query agrees.
+fn matching(index: &Index, raw: &str) -> Vec<String> {
+    let query = Query::parse(raw).unwrap();
+    let ids = match_query(index, &query);
+    assert_eq!(
+        iter_query(index, &query).collect::<Vec<_>>(),
+        ids,
+        "incremental {raw}"
+    );
+    let entry_name = |&id: &u32| index.entry(id).name().to_string();
+    ids.iter().map(entry_name).collect()
+}
+
+#[test]
+fn fuzzy_terms_tolerate_typos_and_abbreviations() {
+    let index = named(&[
+        "Quarterly_Report.pdf",
+        "matcher.rs",
+        "notes.txt",
+        "Überblick.md",
+    ]);
+    for (raw, expected) in [
+        // Swapped, missing, extra and wrong characters.
+        ("fuzzy:reprot", vec!["Quarterly_Report.pdf"]),
+        ("fuzzy:reort", vec!["Quarterly_Report.pdf"]),
+        ("fuzzy:repoort", vec!["Quarterly_Report.pdf"]),
+        ("fuzzy:repart", vec!["Quarterly_Report.pdf"]),
+        ("fuzzy:qaurtely", vec!["Quarterly_Report.pdf"]),
+        // Characters in order and close together.
+        ("fuzzy:mtchr", vec!["matcher.rs"]),
+        ("fuzzy:mtrs", vec!["matcher.rs"]),
+        // Plain substrings still match, however short.
+        ("fuzzy:no", vec!["notes.txt"]),
+        ("fuzzy:überblik", vec!["Überblick.md"]),
+        // Too many typos, or too few characters to allow any.
+        ("fuzzy:rxpxrt", vec![]),
+        ("fuzzy:nx", vec![]),
+        ("fuzzy:nzt", vec![]),
+        // Spread over the whole name.
+        ("fuzzy:qlpf", vec![]),
+    ] {
+        assert_eq!(matching(&index, raw), expected, "{raw}");
+    }
+}
+
+#[test]
+fn fuzzy_terms_combine_with_other_filters() {
+    let mut index = named(&["report.pdf", "report.txt", "Report_draft.pdf"]);
+    index.insert("/other/reports", true);
+    for (raw, expected) in [
+        (
+            "fuzzy:reprot ext:pdf",
+            vec!["report.pdf", "Report_draft.pdf"],
+        ),
+        ("fuzzy:reprot ext:pdf !draft", vec!["report.pdf"]),
+        ("fuzzy:reprot fuzzy:darft", vec!["Report_draft.pdf"]),
+        ("fuzzy:reprot folder:", vec!["reports"]),
+        ("fuzzy:reprot path:/other", vec!["reports"]),
+        ("fuzzy:othre path:", vec!["reports"]),
+        ("fuzzy:!reprot", vec![]),
+        ("case: fuzzy:Reprot", vec!["Report_draft.pdf"]),
+        // Whole words: `reports` is one typo from `report`, two from `reprot`.
+        ("ww: fuzzy:report folder:", vec!["reports"]),
+        ("ww: fuzzy:rport ext:txt", vec!["report.txt"]),
+        ("ww: fuzzy:repo", vec![]),
+    ] {
+        assert_eq!(matching(&index, raw), expected, "{raw}");
+    }
+}
+
+#[test]
+fn fuzzy_matching_agrees_with_a_plain_edit_distance() {
+    // Smallest edit distance (with swaps) between `needle` and any part of `text`.
+    fn distance(needle: &[u8], text: &[u8], whole: bool) -> usize {
+        let full = |part: &[u8]| {
+            let mut table = vec![vec![0; part.len() + 1]; needle.len() + 1];
+            for i in 0..=needle.len() {
+                for j in 0..=part.len() {
+                    table[i][j] = if i == 0 || j == 0 {
+                        i + j
+                    } else {
+                        let same = needle[i - 1] == part[j - 1];
+                        let mut best = (table[i - 1][j - 1] + usize::from(!same))
+                            .min(table[i - 1][j] + 1)
+                            .min(table[i][j - 1] + 1);
+                        if i > 1
+                            && j > 1
+                            && needle[i - 1] == part[j - 2]
+                            && needle[i - 2] == part[j - 1]
+                        {
+                            best = best.min(table[i - 2][j - 2] + 1);
+                        }
+                        best
+                    };
+                }
+            }
+            table[needle.len()][part.len()]
+        };
+        if whole {
+            return full(text);
+        }
+        (0..=text.len())
+            .flat_map(|start| (start..=text.len()).map(move |end| (start, end)))
+            .map(|(start, end)| full(&text[start..end]))
+            .min()
+            .unwrap()
+    }
+    // Whether the needle's characters occur in order within `spread` characters.
+    fn in_order(needle: &[u8], text: &[u8], spread: usize) -> bool {
+        (0..text.len()).any(|start| {
+            let mut rest = needle;
+            for &byte in text[start..].iter().take(spread) {
+                if rest.first() == Some(&byte) {
+                    rest = &rest[1..];
+                }
+            }
+            rest.is_empty()
+        })
+    }
+
+    let mut seed = 7_u64;
+    let mut word = |max: u64| {
+        let mut next = || {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            seed >> 33
+        };
+        let len = next() % max + 1;
+        (0..len)
+            .map(|_| b"abcd"[usize::try_from(next() % 4).unwrap()])
+            .collect::<Vec<u8>>()
+    };
+    let mut matched = 0;
+    for _ in 0..3_000 {
+        let (needle, text) = (word(9), word(14));
+        let edits = match needle.len() {
+            0..=3 => 0,
+            4..=7 => 1,
+            _ => 2,
+        };
+        let expected = distance(&needle, &text, false) <= edits
+            || (needle.len() > 2 && in_order(&needle, &text, needle.len() * 2 + 2));
+        let whole = distance(&needle, &text, true) <= edits;
+        let (needle, text) = (
+            std::str::from_utf8(&needle).unwrap(),
+            std::str::from_utf8(&text).unwrap(),
+        );
+        assert_eq!(
+            FuzzyNeedle::new(needle).matches(text, true, false),
+            expected,
+            "{needle} in {text}"
+        );
+        assert_eq!(
+            FuzzyNeedle::new(needle).matches(text, true, true),
+            whole,
+            "whole word {needle} in {text}"
+        );
+        matched += usize::from(expected);
+    }
+    assert!((300..2_700).contains(&matched), "{matched}");
+
+    // The longest term uses every bit of the matcher's words.
+    let longest = "abcdefgh".repeat(8);
+    let needle = FuzzyNeedle::new(&longest);
+    for (text, expected) in [
+        (longest.clone(), true),
+        (format!("zz{}", longest.replacen("ab", "ba", 2)), true),
+        (longest.replacen('a', "z", 3), false),
+    ] {
+        assert_eq!(needle.matches(&text, true, false), expected, "{text}");
+    }
+}
+
+#[test]
+fn duplicate_filters_compare_the_matches_of_the_other_filters() {
+    let mut index = Index::new();
+    for (path, is_dir, size) in [
+        ("/a/photo.jpg", false, 100),
+        ("/b/Photo.JPG", false, 100),
+        ("/c/photo.jpg", false, 7),
+        ("/a/copy.jpg", false, 100),
+        ("/a/notes", false, 7),
+        ("/b/notes", true, 100),
+        ("/a/empty", false, 0),
+        ("/b/blank", false, 0),
+        ("/a/unique", false, 55),
+    ] {
+        index.insert_with_metadata(path, is_dir, size, 1, 1, 1);
+    }
+    let paths = |raw: &str| -> Vec<String> {
+        matching(&index, raw);
+        match_query(&index, &Query::parse(raw).unwrap())
+            .iter()
+            .map(|&id| index.entry(id).path())
+            .collect()
+    };
+    assert_eq!(
+        paths("dupe:"),
+        [
+            "/a/photo.jpg",
+            "/b/Photo.JPG",
+            "/c/photo.jpg",
+            "/a/notes",
+            "/b/notes"
+        ]
+    );
+    assert_eq!(
+        paths("case: dupe:"),
+        ["/a/photo.jpg", "/c/photo.jpg", "/a/notes", "/b/notes"]
+    );
+    // Only one of the two `notes` is a file.
+    assert_eq!(paths("dupe: file:").len(), 3);
+    assert!(paths("dupe: parent:/a").is_empty());
+    // Neither folders nor unknown (0) sizes count.
+    assert_eq!(
+        paths("sizedupe:"),
+        [
+            "/a/photo.jpg",
+            "/b/Photo.JPG",
+            "/c/photo.jpg",
+            "/a/copy.jpg",
+            "/a/notes"
+        ]
+    );
+    assert_eq!(
+        paths("sizedupe: ext:jpg"),
+        ["/a/photo.jpg", "/b/Photo.JPG", "/a/copy.jpg"]
+    );
+    // Together they need one other file with both the same name and size.
+    assert_eq!(paths("dupe: sizedupe:"), ["/a/photo.jpg", "/b/Photo.JPG"]);
+    assert_eq!(paths("dupe: fuzzy:phtoo").len(), 3);
+}
+
+#[test]
+fn size_duplicates_are_empty_without_indexed_sizes() {
+    assert!(matching(&named(&["a", "b"]), "sizedupe:").is_empty());
 }

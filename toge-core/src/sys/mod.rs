@@ -43,6 +43,33 @@ pub(crate) fn poll_fd(fd: RawFd, timeout: Duration) -> io::Result<bool> {
     }
 }
 
+/// The process at the other end of a Unix socket connection: for a client, the
+/// one that started listening on it. `None` when the kernel does not tell.
+#[cfg(target_os = "linux")]
+pub fn peer_pid(stream: &std::os::unix::net::UnixStream) -> Option<u32> {
+    use std::os::fd::AsRawFd;
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut len = libc::socklen_t::try_from(size_of::<libc::ucred>()).ok()?;
+    // SAFETY: `cred` and `len` are valid for writes, and `len` is the size of
+    // `cred`, for the whole call on an open socket.
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&raw mut cred).cast::<libc::c_void>(),
+            &raw mut len,
+        )
+    };
+    u32::try_from(cred.pid)
+        .ok()
+        .filter(|&pid| rc == 0 && pid > 0)
+}
+
 /// A filesystem event produced by a watcher.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WatchEvent {

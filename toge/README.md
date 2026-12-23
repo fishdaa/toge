@@ -22,6 +22,7 @@ This guide describes the current checkout. JSON Lines output, `--no-wait`, and
 
 ```text
 toge [options] <search text>
+toge doctor [--json]
 
 Search options:
   -r, -regex <search>   Regex search
@@ -32,6 +33,11 @@ Search options:
   -n, -max-results <n>  Max results
   --stream             Stream results in index order (--sort enables sorting)
 
+Search text may contain filters, for example:
+  fuzzy:reprot          Names close to a word, allowing typos and abbreviations
+  dupe:                 Matches that share their name with another match
+  sizedupe:             Files that share their size with another match
+
 Output:
   --json                JSON Lines output (one object per result or status)
   --no-wait             Exit with code 10 instead of waiting for the index
@@ -41,6 +47,8 @@ Info:
   -status               Daemon status
   -save-db              Force daemon to save index
   -reindex              Force daemon to rebuild index
+  doctor [--json]       Check the daemon, index, watcher, config and desktop portal
+                        (search for the word itself with: toge -- doctor)
   -h, -help             Show this help
   -v, -version          Show version
 ```
@@ -117,6 +125,19 @@ itself, the daemon runs in its own process group.
 
 Any sort request (`-sort`, `-s`, `/o…`, or an inline `sort:` modifier) makes
 `--stream` emit results in sorted order instead of index order.
+
+### Diagnostics
+
+`toge doctor` reports on the daemon and its socket, the index and its file, the
+watcher backend with its remaining inotify watches and file capabilities, the config
+file with its roots and excludes, and the desktop's `GlobalShortcuts` portal, followed
+by hints for whatever is degraded. It never starts the daemon. It exits with code 1
+when something is broken (for example, the daemon is not running or the config is
+invalid) and 0 otherwise, even with warnings. `--json` prints the report as one
+object, with `null` for anything that could not be determined.
+
+Only `doctor` on its own (or with `--json`) is the command: `toge doctor who` is still
+a search, and `toge -- doctor` searches for the word.
 
 ## Relationship To Other Crates
 

@@ -1,0 +1,226 @@
+.\" Keep the flags in sync with toge-core/src/opts.rs (checked by
+.\" scripts/tests/test_packaging.py).
+.TH TOGE 1 "" "Toge" "User Commands"
+.SH NAME
+toge \- fast local file search from the command line
+.SH SYNOPSIS
+.B toge
+.RI [ options ]
+.RB [ \-\- ]
+.I search text
+.br
+.B toge doctor
+.RB [ \-\-json ]
+.SH DESCRIPTION
+.B toge
+queries the local
+.B toged
+daemon, which keeps an in-memory index of the configured directories, and
+prints the matching paths.
+If the daemon is not running,
+.B toge
+starts it, preferring a
+.B toged
+binary in its own directory over one on
+.BR PATH .
+A query normally waits up to 30 seconds for the index to become ready.
+.PP
+Every flag may be written with one or two leading dashes.
+.PP
+.B toge doctor
+checks the daemon, index, watcher, configuration, and desktop portal, and
+explains what is degraded.
+It never starts the daemon.
+To search for the word itself, use
+.BR "toge \-\- doctor" .
+.SH OPTIONS
+.SS Search
+.TP
+.BR \-r ", " \-regex " \fIsearch\fR"
+Search with a regular expression.
+.TP
+.BR \-i ", " \-case
+Match case.
+.TP
+.BR \-w ", " \-ww ", " \-whole\-word
+Match whole words.
+.TP
+.BR \-p ", " \-match\-path
+Match against the full path.
+.TP
+.BR \-path " \fIpath\fR"
+Restrict results to a path.
+.TP
+.BR \-o ", " \-offset " \fIn\fR"
+Start from result
+.IR n .
+.TP
+.BR \-n ", " \-max\-results " \fIn\fR"
+Print at most
+.I n
+results.
+.TP
+.BR \-sort " \fIkey\fR"
+Sort by
+.BR name ", " path ", " size ", " modified ", or " ext ,
+optionally followed by
+.BR \-asc " or " \-desc .
+Without a suffix the order is descending unless
+.B \-sort\-ascending
+is given.
+.TP
+.B \-s
+Sort by path.
+.TP
+.BR \-sort\-ascending ", " \-sort\-descending
+Set the direction for a sort key that has no suffix.
+.TP
+.BR /ad ", " /a\-d
+Folders only, files only.
+.TP
+.BR /oN ", " /oS ", " /oE ", " /oD
+Sort by name, size, extension, or date modified.
+Insert a dash, as in
+.BR /o\-N ,
+for the opposite order.
+.TP
+.B \-stream
+Stream results in index order as they are found.
+Any sort request makes the stream sorted.
+.TP
+.B \-\-
+Treat all following arguments as search text.
+.SS Output
+.TP
+.BR \-json ", " \-jsonl
+Print one JSON object per result, or one for
+.BR \-status .
+.TP
+.BR \-csv ", " \-tsv ", " \-txt ", " \-efu
+Select the output format.
+.TP
+.BR \-export\-csv ", " \-export\-tsv ", " \-export\-txt ", " \-export\-efu " \fIfile\fR"
+Write the results to
+.I file
+in that format.
+.TP
+.B \-no\-header
+Omit the CSV or TSV header row.
+.TP
+.B \-highlight
+Highlight matches with ANSI colors.
+.TP
+.BR \-highlight\-color " \fIn\fR"
+ANSI color number for highlights (default 2).
+.TP
+.B \-get\-result\-count
+Print only the number of matches.
+.TP
+.B \-get\-total\-size
+Print only the total size of the matches.
+.TP
+.B \-hide\-empty\-search\-results
+Print nothing when there are no results.
+.TP
+.B \-no\-result\-error
+Exit with code 9 when nothing matches.
+.TP
+.B \-no\-wait
+Exit with code 10 instead of waiting for the index.
+.SS Daemon and information
+.TP
+.B \-status
+Show the daemon status.
+.TP
+.B \-save\-db
+Force the daemon to save its index.
+.TP
+.B \-reindex
+Force the daemon to rebuild its index.
+.TP
+.BR \-h ", " \-help
+Show a short help text.
+.TP
+.BR \-v ", " \-version
+Show the version.
+.SS Compatibility
+These Everything-style flags are accepted but do not change the output:
+.BR \-a ", " \-diacritics ", " \-size ", " \-dm ", " \-date\-modified ,
+.BR \-dc ", " \-date\-created ", " \-ext ", " \-extension .
+.SH QUERY SYNTAX
+Terms separated by spaces must all match.
+.TP
+.B foo|bar
+Match either term.
+.TP
+.B !foo
+Exclude matching names.
+.TP
+.BR * ", " ?
+Wildcards.
+.TP
+.BR ext:pdf;docx ", " file: ", " folder:
+Filter by extension or type.
+.TP
+.BR path:src ", " parent:/home/u ", " depth:2..4
+Filter by location.
+.TP
+.BR size:>100mb ", " dm:today
+Filter by size or modification date.
+.TP
+.B fuzzy:reprot
+Names close to a word, allowing typos and abbreviations.
+.TP
+.BR dupe: ", " sizedupe:
+Matches that share their name or their size with another match.
+.TP
+.BR audio: ", " doc: ", " pic: ", " video: ", " zip:
+File type presets.
+.PP
+Quote search text that contains shell metacharacters such as
+.BR | ", " * ", " ! ", " > ", or " ; .
+.SH EXIT STATUS
+.TP
+.B 0
+Success.
+.TP
+.B 1
+The daemon could not be started, the request failed, or
+.B toge doctor
+found a broken component.
+.TP
+.B 2
+Invalid command line.
+.TP
+.B 8
+The daemon socket does not exist.
+.TP
+.B 9
+No results, with
+.BR \-no\-result\-error .
+.TP
+.B 10
+The index is not ready, with
+.BR \-no\-wait .
+.SH ENVIRONMENT
+.TP
+.B TOGE_SOCKET
+Path of the daemon socket.
+.SH FILES
+.TP
+.I $XDG_CONFIG_HOME/toge/config.toml
+Daemon configuration (default
+.IR ~/.config/toge/config.toml ).
+.TP
+.I $XDG_STATE_HOME/toge/
+Index and daemon socket (default
+.IR ~/.local/state/toge/ ).
+.SH EXAMPLES
+.nf
+toge report 2026
+toge \-n 20 \-sort modified\-desc \(aqext:pdf;docx\(aq
+toge \-\-json \-\-no\-wait \-\- \-draft
+.fi
+.SH SEE ALSO
+Project page:
+.I https://github.com/fishdaa/toge

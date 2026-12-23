@@ -27,6 +27,8 @@ class InstallTest(unittest.TestCase):
         shutil.copy(REPO / 'scripts/uninstall.sh', self.bundle / 'uninstall.sh')
         shutil.copy(REPO / 'packaging/toge.desktop', self.bundle / 'toge.desktop')
         shutil.copy(REPO / 'packaging/toge.svg', self.bundle / 'toge.svg')
+        shutil.copytree(REPO / 'packaging/completions', self.bundle / 'completions')
+        shutil.copytree(REPO / 'packaging/man', self.bundle / 'man')
         self.env = {'HOME': str(self.home), 'PATH': '/usr/bin:/bin'}
         self.prefix = self.root / 'prefix'
         self.data = self.root / 'data'
@@ -71,6 +73,41 @@ class InstallTest(unittest.TestCase):
         self.run_script('uninstall.sh', '--purge')
         self.assertFalse((self.config / 'toge').exists())
         self.assertFalse((self.home / '.local/state/toge').exists())
+
+    def completion_files(self):
+        return [
+            self.data / 'bash-completion/completions/toge',
+            self.data / 'zsh/site-functions/_toge',
+            self.data / 'fish/vendor_completions.d/toge.fish',
+        ]
+
+    def test_completions_and_man_page_are_installed_and_removed(self):
+        self.run_script('install.sh', '--yes')
+        man_page = self.prefix / 'share/man/man1/toge.1'
+        for path in [*self.completion_files(), man_page]:
+            self.assertTrue(path.is_file(), path)
+        other = self.data / 'zsh/site-functions/_other'
+        other.write_text('keep')
+        self.run_script('uninstall.sh')
+        for path in [*self.completion_files(), man_page]:
+            self.assertFalse(path.exists(), path)
+        self.assertTrue(other.exists())
+
+    def test_completions_and_man_page_can_be_skipped(self):
+        man_page = self.prefix / 'share/man/man1/toge.1'
+        self.run_script('install.sh', '--yes', '--no-completions', '--no-man')
+        for path in [*self.completion_files(), man_page]:
+            self.assertFalse(path.exists(), path)
+        self.run_script('install.sh', '--yes', '--no-completions')
+        self.assertTrue(man_page.is_file())
+        self.assertFalse(self.completion_files()[0].exists())
+
+    def test_installs_older_bundle_without_completions_or_man_page(self):
+        shutil.rmtree(self.bundle / 'completions')
+        shutil.rmtree(self.bundle / 'man')
+        self.run_script('install.sh', '--yes')
+        self.assertTrue((self.prefix / 'bin/toge').is_file())
+        self.assertFalse(self.completion_files()[0].exists())
 
     def test_no_autostart(self):
         self.run_script('install.sh', '--no-caps', '--yes', '--no-autostart')

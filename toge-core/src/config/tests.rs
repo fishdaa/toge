@@ -139,3 +139,22 @@ fn config_round_trips_special_characters_in_roots_and_excludes() {
     assert_eq!(loaded.roots, cfg.roots);
     assert_eq!(loaded.exclude_folders, cfg.exclude_folders);
 }
+
+#[test]
+fn folder_sizes_are_opt_in_and_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let mut cfg = Config::default_config();
+    assert!(!cfg.index_folder_sizes);
+    assert!(cfg.to_toml().contains("\nfolder_sizes = false\n"));
+    cfg.index_folder_sizes = true;
+    cfg.save(&path).unwrap();
+    assert_eq!(Config::load(&path).unwrap(), cfg);
+    for (text, expected) in [
+        ("[index]\nfolder_sizes = true\n", true),
+        ("[index]\nindex_folder_sizes = true\n", true),
+        ("[index]\nsize = true\n", false),
+    ] {
+        assert_eq!(Config::parse(text).unwrap().index_folder_sizes, expected);
+    }
+}

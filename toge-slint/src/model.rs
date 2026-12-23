@@ -34,6 +34,11 @@ pub enum Command {
         len: usize,
         action: String,
     },
+    /// Write every result to a file.
+    Export {
+        format: crate::export::Format,
+        size_indexed: bool,
+    },
     /// Table column and direction, or `None` for the query's own order.
     Resort(Option<(i32, bool)>),
     Locate {

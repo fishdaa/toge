@@ -14,9 +14,11 @@ watcher=
 watcher_explicit=no
 index_size=false
 index_size_explicit=no
+completions=yes
+man_page=yes
 
 usage() {
-  echo 'Usage: install.sh [--prefix DIR] [--roots PATHS] [--watcher inotify|fanotify] [--index-size] [--no-autostart] [--no-caps] [--yes] [--version TAG]'
+  echo 'Usage: install.sh [--prefix DIR] [--roots PATHS] [--watcher inotify|fanotify] [--index-size] [--no-autostart] [--no-caps] [--no-completions] [--no-man] [--yes] [--version TAG]'
 }
 
 while [ "$#" -gt 0 ]; do
@@ -52,6 +54,14 @@ while [ "$#" -gt 0 ]; do
       ;;
     --no-caps)
       caps=no
+      shift
+      ;;
+    --no-completions)
+      completions=no
+      shift
+      ;;
+    --no-man)
+      man_page=no
       shift
       ;;
     --yes|-y)
@@ -282,6 +292,22 @@ awk -v try_exec="$slint_bin" -v exec_val="$slint_exec" '
   { print }
 ' "$data_home/applications/toge.desktop" > "$data_home/applications/.toge.desktop.tmp"
 mv "$data_home/applications/.toge.desktop.tmp" "$data_home/applications/toge.desktop"
+
+# Releases before v0.3.0 ship neither completions nor a man page, and this script
+# can install any release with --version, so missing files are skipped.
+install_optional() {
+  [ -f "$script_dir/$1" ] || return 0
+  mkdir -p "$(dirname -- "$2")"
+  install -m 644 "$script_dir/$1" "$2"
+}
+if [ "$completions" = yes ]; then
+  install_optional completions/toge.bash "$data_home/bash-completion/completions/toge"
+  install_optional completions/_toge "$data_home/zsh/site-functions/_toge"
+  install_optional completions/toge.fish "$data_home/fish/vendor_completions.d/toge.fish"
+fi
+if [ "$man_page" = yes ]; then
+  install_optional man/toge.1 "$prefix/share/man/man1/toge.1"
+fi
 
 if [ "$autostart" = yes ]; then
   mkdir -p "$config_home/autostart"

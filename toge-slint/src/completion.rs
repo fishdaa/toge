@@ -1,0 +1,376 @@
+//! Suggestions for the filter being typed in the search field.
+use toge_core::query::{Query, TextTerm};
+
+const LIMIT: usize = 8;
+/// Shorter words are usually ordinary searches.
+const MIN_NAME: usize = 2;
+
+struct Filter {
+    name: &'static str,
+    description: &'static str,
+    /// Common values, best first. The first also checks that the query parser
+    /// knows the filter at all.
+    values: &'static [(&'static str, &'static str)],
+    /// The filter stands alone, so the next word is a new term.
+    complete: bool,
+}
+
+const fn filter(
+    name: &'static str,
+    description: &'static str,
+    values: &'static [(&'static str, &'static str)],
+) -> Filter {
+    Filter {
+        name,
+        description,
+        values,
+        complete: false,
+    }
+}
+const fn switch(name: &'static str, description: &'static str) -> Filter {
+    Filter {
+        name,
+        description,
+        values: &[],
+        complete: true,
+    }
+}
+
+const DATES: &[(&str, &str)] = &[
+    ("today", "Since midnight"),
+    ("yesterday", "The day before"),
+    ("thisweek", "This week"),
+    ("lastweek", "Last week"),
+    ("thismonth", "This month"),
+    ("lastmonth", "Last month"),
+    ("thisyear", "This year"),
+];
+
+const FILTERS: &[Filter] = &[
+    filter(
+        "ext",
+        "File extension",
+        &[
+            ("pdf", "PDF documents"),
+            ("docx", "Word documents"),
+            ("xlsx", "Spreadsheets"),
+            ("txt", "Plain text"),
+            ("md", "Markdown"),
+            ("jpg;png", "JPEG and PNG images"),
+            ("mp4", "MP4 video"),
+            ("zip", "Zip archives"),
+        ],
+    ),
+    filter("dm", "Date modified", DATES),
+    filter("dc", "Date created", DATES),
+    filter("da", "Date accessed", DATES),
+    filter(
+        "size",
+        "File size",
+        &[
+            (">10mb", "Larger than 10 MB"),
+            (">100mb", "Larger than 100 MB"),
+            (">1gb", "Larger than 1 GB"),
+            ("<1mb", "Smaller than 1 MB"),
+            ("<10kb", "Smaller than 10 KB"),
+            ("1mb..50mb", "Between 1 and 50 MB"),
+            ("empty", "Empty files"),
+        ],
+    ),
+    filter(
+        "sort",
+        "Result order",
+        &[
+            ("modified-desc", "Newest first"),
+            ("modified-asc", "Oldest first"),
+            ("size-desc", "Largest first"),
+            ("size-asc", "Smallest first"),
+            ("name-asc", "Name, A to Z"),
+            ("name-desc", "Name, Z to A"),
+            ("path-asc", "Folder path"),
+            ("extension-asc", "File extension"),
+            ("created-desc", "Recently created"),
+            ("accessed-desc", "Recently opened"),
+        ],
+    ),
+    filter("path", "Text anywhere in the path", &[]),
+    filter("parent", "Directly inside a folder", &[]),
+    filter(
+        "depth",
+        "Number of parent folders",
+        &[
+            ("<=3", "Up to 3 folders deep"),
+            ("1..4", "1 to 4 folders deep"),
+            (">5", "More than 5 folders deep"),
+        ],
+    ),
+    filter(
+        "attrib",
+        "File attributes",
+        &[("H", "Hidden"), ("D", "Folders"), ("DH", "Hidden folders")],
+    ),
+    switch("folder", "Folders only"),
+    switch("file", "Files only"),
+    switch("case", "Match upper and lower case"),
+    switch("ww", "Match whole words"),
+    filter("regex", "Regular expression", &[]),
+    switch("fuzzy", "Allow approximate matches"),
+    switch("dupe", "Files with the same name"),
+    switch("sizedupe", "Files with the same size"),
+    switch("audio", "Audio files"),
+    switch("doc", "Documents"),
+    switch("pic", "Pictures"),
+    switch("video", "Video files"),
+    switch("zip", "Archives"),
+];
+
+/// Whether the linked parser treats `token` as a filter and accepts its value,
+/// so nothing is suggested that would search for its own text or fail.
+fn supported(token: &str) -> bool {
+    Query::parse(token).is_ok_and(|query| {
+        !query
+            .terms
+            .iter()
+            .any(|term| matches!(term, TextTerm::Substring(text) | TextTerm::Wildcard(text) if text == token))
+    })
+}
+
+impl Filter {
+    fn supported(&self) -> bool {
+        // Any value will do for filters that merely require one.
+        let sample = self.values.first().map_or("x", |(value, _)| value);
+        supported(&format!("{}:{sample}", self.name))
+            || (self.complete && supported(&format!("{}:", self.name)))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Completion {
+    pub label: String,
+    pub description: &'static str,
+    /// The whole search text once this suggestion is accepted.
+    pub text: String,
+    /// Where typing continues, in bytes.
+    pub cursor: usize,
+    /// A filter name whose value may be suggested next.
+    pub expects_value: bool,
+}
+
+/// Where the text cursor is after `old` was edited into `new`. The search field
+/// does not report its cursor, so it is the end of the changed part.
+pub fn edit_position(old: &str, new: &str) -> usize {
+    let prefix: usize = old
+        .chars()
+        .zip(new.chars())
+        .take_while(|(a, b)| a == b)
+        .map(|(ch, _)| ch.len_utf8())
+        .sum();
+    let suffix: usize = old[prefix..]
+        .chars()
+        .rev()
+        .zip(new[prefix..].chars().rev())
+        .take_while(|(a, b)| a == b)
+        .map(|(ch, _)| ch.len_utf8())
+        .sum();
+    new.len() - suffix
+}
+
+/// Start of the unquoted word that ends exactly at `cursor`.
+fn word_start(raw: &str, cursor: usize) -> Option<usize> {
+    if raw[cursor..]
+        .chars()
+        .next()
+        .is_some_and(|ch| !ch.is_whitespace())
+    {
+        return None;
+    }
+    let mut start = 0;
+    let mut quoted = false;
+    for (offset, ch) in raw[..cursor].char_indices() {
+        if ch == '"' {
+            quoted = !quoted;
+        } else if ch.is_whitespace() && !quoted {
+            start = offset + ch.len_utf8();
+        }
+    }
+    (!quoted && start < cursor && !raw[start..cursor].contains('"')).then_some(start)
+}
+
+fn starts_with_ignore_case(text: &str, prefix: &str) -> bool {
+    text.get(..prefix.len())
+        .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+}
+
+pub fn suggest(raw: &str, cursor: usize) -> Vec<Completion> {
+    let Some(start) = word_start(raw, cursor) else {
+        return Vec::new();
+    };
+    let word = &raw[start..cursor];
+    let replace = |keep: &str, label: &str, space: bool| {
+        let mut text = format!("{}{keep}{label}", &raw[..start]);
+        if space && raw[cursor..].is_empty() {
+            text.push(' ');
+        }
+        let cursor_after = text.len();
+        text.push_str(&raw[cursor..]);
+        (text, cursor_after)
+    };
+    let Some((name, value)) = word.split_once(':') else {
+        if word.len() < MIN_NAME {
+            return Vec::new();
+        }
+        return FILTERS
+            .iter()
+            .filter(|filter| starts_with_ignore_case(filter.name, word) && filter.supported())
+            .take(LIMIT)
+            .map(|filter| {
+                let label = format!("{}:", filter.name);
+                let (text, cursor) = replace("", &label, filter.complete);
+                Completion {
+                    label,
+                    description: filter.description,
+                    text,
+                    cursor,
+                    expects_value: !filter.complete,
+                }
+            })
+            .collect();
+    };
+    let Some(filter) = FILTERS
+        .iter()
+        .find(|filter| filter.name.eq_ignore_ascii_case(name))
+    else {
+        return Vec::new();
+    };
+    // ext: takes a list, so complete its last item.
+    let list = if filter.name == "ext" {
+        value.rfind(';').map_or(0, |at| at + 1)
+    } else {
+        0
+    };
+    let (kept, value) = value.split_at(list);
+    let keep = format!("{name}:{kept}");
+    filter
+        .values
+        .iter()
+        .filter(|(candidate, _)| {
+            starts_with_ignore_case(candidate, value)
+                && !candidate.eq_ignore_ascii_case(value)
+                && supported(&format!("{}:{candidate}", filter.name))
+        })
+        .take(LIMIT)
+        .map(|(candidate, description)| {
+            let (text, cursor) = replace(&keep, candidate, false);
+            Completion {
+                label: format!("{}:{candidate}", filter.name),
+                description,
+                text,
+                cursor,
+                expects_value: false,
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn labels(raw: &str) -> Vec<String> {
+        suggest(raw, raw.len())
+            .into_iter()
+            .map(|completion| completion.label)
+            .collect()
+    }
+
+    #[test]
+    fn filter_names_complete_from_two_letters() {
+        assert!(labels("").is_empty());
+        assert!(labels("d").is_empty());
+        assert_eq!(labels("DE"), ["depth:"]);
+        assert_eq!(labels("pa"), ["path:", "parent:"]);
+        assert_eq!(labels("report fi"), ["file:"]);
+        assert!(labels("report ").is_empty());
+        assert!(labels("fishing").is_empty());
+    }
+
+    #[test]
+    fn values_narrow_while_typing_and_vanish_once_complete() {
+        let dates = labels("dm:");
+        assert_eq!(dates[..2], ["dm:today", "dm:yesterday"]);
+        assert_eq!(labels("dm:to"), ["dm:today"]);
+        assert!(labels("dm:today").is_empty());
+        assert_eq!(
+            labels("sort:mod"),
+            ["sort:modified-desc", "sort:modified-asc"]
+        );
+        assert_eq!(labels("size:>10"), ["size:>10mb", "size:>100mb"]);
+        assert!(labels("sort:").len() <= LIMIT);
+        assert!(labels("path:").is_empty());
+        assert!(labels("http:").is_empty());
+    }
+
+    #[test]
+    fn every_suggestion_is_a_filter_the_parser_accepts() {
+        for filter in FILTERS {
+            let known = labels(filter.name).contains(&format!("{}:", filter.name));
+            assert_eq!(known, filter.supported(), "{}", filter.name);
+            for completion in suggest(&format!("{}:", filter.name), filter.name.len() + 1) {
+                assert!(supported(&completion.text), "{}", completion.text);
+            }
+        }
+        for name in [
+            "ext", "dm", "size", "sort", "path", "parent", "depth", "attrib", "folder", "file",
+            "case", "ww", "regex", "audio", "doc", "pic", "video", "zip",
+        ] {
+            assert!(labels(name).contains(&format!("{name}:")), "{name}");
+        }
+        // Unknown filters would silently search for their own text.
+        assert!(!supported("nonsense:"));
+        assert!(!supported("dm:someday"));
+    }
+
+    #[test]
+    fn accepting_replaces_only_the_word_being_typed() {
+        let accept = |raw: &str, cursor: usize| suggest(raw, cursor).remove(0);
+        let completion = accept("report ex", 9);
+        assert_eq!(
+            (completion.text.as_str(), completion.cursor),
+            ("report ext:", 11)
+        );
+        assert!(completion.expects_value);
+        let completion = accept("fold", 4);
+        // folder: ignores text attached to it, so typing continues after a space.
+        assert_eq!(
+            (completion.text.as_str(), completion.cursor),
+            ("folder: ", 8)
+        );
+        assert!(!completion.expects_value);
+        let completion = accept("dm:y report", 4);
+        assert_eq!(
+            (completion.text.as_str(), completion.cursor),
+            ("dm:yesterday report", 12)
+        );
+        let completion = accept("ext:doc;pd", 10);
+        assert_eq!(completion.text, "ext:doc;pdf");
+    }
+
+    #[test]
+    fn quoted_text_and_words_edited_in_the_middle_are_left_alone() {
+        assert!(labels("\"dm:").is_empty());
+        assert!(labels("\"my files\" \"ex").is_empty());
+        assert!(suggest("external", 2).is_empty());
+        assert_eq!(labels("\"my ex\" ex"), ["ext:"]);
+    }
+
+    #[test]
+    fn edit_position_follows_insertions_and_deletions() {
+        assert_eq!(edit_position("fo", "foo"), 3);
+        assert_eq!(edit_position("foo", "fo"), 2);
+        assert_eq!(edit_position("d report", "dm report"), 2);
+        assert_eq!(edit_position("dmx report", "dm report"), 2);
+        assert_eq!(edit_position("", "ext"), 3);
+        assert_eq!(edit_position("é b", "éà b"), 4);
+        assert_eq!(edit_position("same", "same"), 4);
+    }
+}

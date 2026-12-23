@@ -1,20 +1,25 @@
 use crate::{
-    Daemon, IndexChange, IndexLock, WatchScope, apply_changes, apply_highlight_ranges,
+    Daemon, IndexChange, IndexLock, WatchScope, apply_changes, apply_highlight_ranges, build_index,
     canonical_starts_with, discover_roots, ensure_private_dir, hand_off_to_watcher, handle_query,
     handle_request, highlight_path, index_created_path, index_excludes, init_watcher_with,
     is_ignored_path, is_own_path, is_within_roots, mark_watcher_enospc, mark_watcher_ready,
-    mark_watcher_unavailable, read_request, remove_deleted_path, resolve_events, status_response,
-    stream_results, term_needles, write_stream_event,
+    mark_watcher_unavailable, metadata_snapshot, read_request, reconcile_served_index,
+    remove_deleted_path, replace_index, resolve_events, status_response, stream_results,
+    term_needles, write_stream_event,
 };
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
+use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 use std::{fs, io, thread};
 
 use toge_core::config::Config;
 use toge_core::index::Index;
-use toge_core::ipc::{DaemonStatus, OutputFormat, QueryRequest, Request, Response, WatcherBackend};
+use toge_core::ipc::{
+    DaemonStatus, OutputFormat, QueryRequest, Request, Response, StreamOrder, StreamQueryRequest,
+    WatcherBackend,
+};
 use toge_core::query::{Query, SearchMode, Sort, TextTerm};
 
 fn visible_tempdir() -> tempfile::TempDir {
@@ -212,6 +217,8 @@ fn highlight_path_marks_multiple_terms() {
         require_file: false,
         require_folder: false,
         whole_filename: false,
+        duplicate_names: false,
+        duplicate_sizes: false,
         terms: vec![
             TextTerm::Substring("foo".into()),
             TextTerm::Substring("bar".into()),
@@ -253,6 +260,8 @@ fn highlight_path_leaves_non_matching_name_unchanged() {
         require_file: false,
         require_folder: false,
         whole_filename: false,
+        duplicate_names: false,
+        duplicate_sizes: false,
         terms: vec![TextTerm::Substring("missing".into())],
         ext: None,
         path_filter: None,
@@ -994,4 +1003,149 @@ fn mid_run_enospc_marks_watcher_unhealthy_while_keeping_queries_ready() {
         panic!("expected query results while watcher is ENOSPC-degraded, got {resp:?}");
     };
     assert_eq!(results.total_count, 1);
+}
+
+fn query_paths(index: &IndexLock, raw: &str) -> Result<(Vec<String>, u64), String> {
+    let request = QueryRequest {
+        id: 1,
+        raw: raw.into(),
+        max_results: usize::MAX,
+        offset: 0,
+        format: OutputFormat::Default,
+        highlight: false,
+    };
+    match handle_query(index, &request, true) {
+        Response::Results(results) => Ok((results.paths(), results.total_size)),
+        Response::Error(error) => Err(error),
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[test]
+fn folder_sizes_are_built_and_kept_current_when_enabled() {
+    let dir = visible_tempdir();
+    let root = dir.path().to_path_buf();
+    let text = |path: &Path| path.to_str().unwrap().to_owned();
+    let (big, small, deep) = (
+        root.join("big"),
+        root.join("small"),
+        root.join("small/deep"),
+    );
+    fs::create_dir_all(&deep).unwrap();
+    fs::create_dir(&big).unwrap();
+    fs::write(big.join("a"), vec![0; 500]).unwrap();
+    fs::write(deep.join("b"), vec![0; 30]).unwrap();
+    let config = Config {
+        roots: vec![root.clone()],
+        index_size: false,
+        index_folder_sizes: true,
+        ..Config::default_config()
+    };
+    let daemon = Daemon::new(Index::new(), DaemonStatus::Ready, "");
+    let (index, _) = build_index(&config, &daemon);
+    replace_index(&daemon, index);
+
+    let query = "folder: sort:size-desc";
+    let (paths, total) = query_paths(&daemon.index, query).unwrap();
+    assert_eq!(paths[0], text(&big));
+    assert_eq!(paths.len(), 3);
+    assert_eq!(total, 0, "folder totals are not added up");
+    assert_eq!(query_paths(&daemon.index, "").unwrap().1, 530);
+
+    // A moved-in folder is walked, and its files count for every folder above.
+    let added = deep.join("new");
+    fs::create_dir(&added).unwrap();
+    fs::write(added.join("c"), vec![0; 900]).unwrap();
+    let changes = [IndexChange::Create {
+        path: text(&added),
+        is_dir: true,
+        metadata: metadata_snapshot(&text(&added)),
+    }];
+    apply_changes(&daemon, &changes, &config, &config.roots);
+    let size = |path: &Path| {
+        let state = daemon.index.read();
+        let id = state.index.id_by_path(&text(path)).unwrap();
+        state.index.entry(id).size
+    };
+    assert_eq!((size(&added), size(&deep), size(&small)), (900, 930, 930));
+    assert_eq!(query_paths(&daemon.index, query).unwrap().0[3], text(&big));
+
+    // Reconciling with the disk keeps totals rather than the folders' own size.
+    fs::remove_file(added.join("c")).unwrap();
+    let generation = daemon.index.read().generation;
+    assert!(reconcile_served_index(&config, &daemon, generation));
+    assert_eq!((size(&added), size(&small), size(&big)), (0, 30, 500));
+
+    let changes = [IndexChange::Delete { path: text(&deep) }];
+    apply_changes(&daemon, &changes, &config, &config.roots);
+    assert_eq!(size(&small), 0);
+}
+
+#[test]
+fn duplicate_queries_agree_across_plain_and_streamed_requests() {
+    let mut index = Index::new();
+    for (path, size) in [
+        ("/r/z/same.txt", 5),
+        ("/r/only.txt", 5),
+        ("/r/a/same.txt", 9),
+    ] {
+        index.insert_with_metadata(path, false, size, 1, 1, 1);
+    }
+    let index = IndexLock::new(index);
+    assert_eq!(
+        query_paths(&index, "dupe: sort:path").unwrap().0,
+        ["/r/a/same.txt", "/r/z/same.txt"]
+    );
+
+    let stream = |raw: &str, order, index_size| {
+        let (mut client, mut server) = UnixStream::pair().unwrap();
+        let request = StreamQueryRequest {
+            query: QueryRequest {
+                id: 1,
+                raw: raw.into(),
+                max_results: usize::MAX,
+                offset: 0,
+                format: OutputFormat::Default,
+                highlight: false,
+            },
+            order,
+        };
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                let _ = read_request(&mut server);
+                stream_results(&mut server, &request, &index, index_size).unwrap();
+            });
+            let mut paths = Vec::new();
+            toge_core::ipc::stream_query(&mut client, &request, |rows| {
+                paths.extend(rows.iter().map(|row| row.path.clone()));
+                Ok(())
+            })
+            .map(|_| paths)
+        })
+    };
+    assert_eq!(
+        stream("dupe:", StreamOrder::Index, true).unwrap(),
+        ["/r/z/same.txt", "/r/a/same.txt"]
+    );
+    assert_eq!(
+        stream("sizedupe: sort:path", StreamOrder::Sorted, true).unwrap(),
+        ["/r/only.txt", "/r/z/same.txt"]
+    );
+    // Without indexed sizes the reason is reported instead of no results.
+    let error = stream("sizedupe:", StreamOrder::Index, false).unwrap_err();
+    assert!(error.to_string().contains("size = true"), "{error}");
+}
+
+#[test]
+fn index_excludes_routes_absolute_folders_to_paths() {
+    let mut cfg = Config::default_config();
+    cfg.exclude_folders = vec!["node_modules".into(), "/tmp/project/skipme/".into()];
+    let excludes = index_excludes(&cfg);
+    assert_eq!(excludes.folders, vec!["node_modules".to_string()]);
+    assert_eq!(
+        excludes.paths,
+        vec![std::path::PathBuf::from("/tmp/project/skipme")]
+    );
+    assert!(excludes.is_excluded(Path::new("/tmp/project/skipme/file.txt")));
+    assert!(!excludes.is_excluded(Path::new("/tmp/other/skipme/file.txt")));
 }

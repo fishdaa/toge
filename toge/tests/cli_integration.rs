@@ -517,3 +517,131 @@ fn ndl_json_output_and_status_are_machine_readable() {
 
     cleanup(&dir, &mut child);
 }
+
+/// Run `toge doctor` away from the user's own files and session bus.
+fn run_doctor(dir: &Path, sock: &Path, args: &[&str]) -> (Option<i32>, String) {
+    let output = Command::new(ndl_binary())
+        .env("HOME", dir)
+        .env("XDG_CONFIG_HOME", dir.join("config-home"))
+        .env("XDG_STATE_HOME", dir.join("state-home"))
+        .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent")
+        .env("TOGE_SOCKET", sock)
+        .arg("doctor")
+        .args(args)
+        .output()
+        .expect("failed to run toge doctor");
+    (
+        output.status.code(),
+        String::from_utf8(output.stdout).unwrap(),
+    )
+}
+
+#[test]
+fn doctor_reports_a_stopped_daemon_without_starting_it() {
+    let dir = test_dir("doctor-down");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("config-home/toge")).unwrap();
+    fs::write(
+        dir.join("config-home/toge/config.toml"),
+        "[index]\nsize = maybe\n",
+    )
+    .unwrap();
+    let sock = dir.join("toged.sock");
+
+    let (code, text) = run_doctor(&dir, &sock, &[]);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(text.contains("not running (no socket)"), "{text}");
+    assert!(text.contains("config.toml (invalid)"), "{text}");
+    assert!(text.contains("[error] toged is not running"), "{text}");
+
+    let (code, json) = run_doctor(&dir, &sock, &["--json"]);
+    assert_eq!(code, Some(1), "{json}");
+    assert_eq!(json.lines().count(), 1, "{json}");
+    assert!(json.contains("\"reachable\":false"), "{json}");
+    assert!(json.contains("\"valid\":false"), "{json}");
+    assert!(!sock.exists(), "doctor started the daemon");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn doctor_and_power_queries_work_against_a_running_daemon() {
+    if !uds_available("doctor-up") {
+        return;
+    }
+    let (dir, state, cfg, root) = setup("doctor-up");
+    fs::create_dir(root.join("copy")).unwrap();
+    fs::write(root.join("copy/foo.txt"), "HELLO").unwrap();
+    fs::write(root.join("quarterly report.txt"), vec![b'x'; 9000]).unwrap();
+    let mut config = fs::read_to_string(&cfg).unwrap();
+    config.push_str("folder_sizes = true\n");
+    fs::write(&cfg, config).unwrap();
+    let sock = socket_path("doctor-up");
+    let mut child = spawn_needled(&[
+        "--socket",
+        sock.to_str().unwrap(),
+        "--config",
+        cfg.to_str().unwrap(),
+        "--state-dir",
+        state.to_str().unwrap(),
+        "--clean",
+    ]);
+    assert!(wait_for_ready(&sock, 10_000), "daemon not ready");
+
+    // The paths come from the running daemon's command line, not the defaults.
+    let (code, text) = run_doctor(&dir, &sock, &[]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(
+        text.contains(&format!("running (pid {})", child.id())),
+        "{text}"
+    );
+    assert!(text.contains("Entries:      5"), "{text}");
+    assert!(
+        text.contains(&format!("{} (valid)", cfg.display())),
+        "{text}"
+    );
+    assert!(
+        text.contains(&state.join("index.bin").display().to_string()),
+        "{text}"
+    );
+    assert!(text.contains("folder_sizes on"), "{text}");
+    assert!(text.contains(&root.display().to_string()), "{text}");
+
+    let (code, json) = run_doctor(&dir, &sock, &["--json"]);
+    assert_eq!(code, Some(0), "{json}");
+    for expected in [
+        "\"ok\":true",
+        "\"reachable\":true",
+        "\"ready\":true",
+        "\"entries\":5",
+        "\"degraded\":false",
+        "\"valid\":true",
+    ] {
+        assert!(json.contains(expected), "{expected} not in {json}");
+    }
+
+    let paths = |args: &[&str]| -> Vec<String> {
+        let output = run_ndl(&sock, args);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let text = String::from_utf8(output.stdout).unwrap();
+        text.lines().map(String::from).collect()
+    };
+    let path = |name: &str| root.join(name).display().to_string();
+    assert_eq!(
+        paths(&["fuzzy:reprot", "ext:txt"]),
+        [path("quarterly report.txt")]
+    );
+    let copies = [path("copy/foo.txt"), path("foo.txt")];
+    assert_eq!(paths(&["dupe:", "sort:path"]), copies);
+    assert_eq!(paths(&["sizedupe:", "sort:path"]), copies);
+    let folder = run_ndl(&sock, &["--json", "folder:", "sort:size-desc"]);
+    let folder = String::from_utf8(folder.stdout).unwrap();
+    assert!(folder.contains("\"size\":5,"), "{folder}");
+    // The word itself can still be searched for.
+    assert!(paths(&["--", "doctor"]).is_empty());
+
+    cleanup(&dir, &mut child);
+}

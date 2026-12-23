@@ -16,7 +16,8 @@ pub fn socket_path() -> PathBuf {
     env::var_os("TOGE_SOCKET").map_or_else(|| default_state_dir().join("toged.sock"), PathBuf::from)
 }
 
-fn default_state_dir() -> PathBuf {
+/// Where the daemon keeps its socket and index unless told otherwise.
+pub fn default_state_dir() -> PathBuf {
     env::var_os("XDG_STATE_HOME")
         .map_or_else(
             || {
@@ -250,10 +251,16 @@ fn read_response_frame(stream: &mut UnixStream) -> io::Result<Response> {
 }
 
 pub fn status(sock: &Path) -> io::Result<StatusResponse> {
+    status_with_pid(sock).map(|(status, _)| status)
+}
+
+/// The daemon's status and, if the kernel tells, its process ID.
+pub fn status_with_pid(sock: &Path) -> io::Result<(StatusResponse, Option<u32>)> {
     let mut stream = connect(sock, STATUS_TIMEOUT)?;
+    let pid = toge_core::sys::peer_pid(&stream);
     send_request(&mut stream, &Request::Status)?;
     match read_response(&mut stream)? {
-        Response::Status(s) => Ok(s),
+        Response::Status(s) => Ok((s, pid)),
         Response::Error(e) => Err(io::Error::other(e)),
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidData,

@@ -15,26 +15,44 @@
 mod access;
 #[path = "../src/actions.rs"]
 mod actions;
+#[path = "../src/bookmarks.rs"]
+mod bookmarks;
 #[path = "../src/client.rs"]
 mod client;
+#[path = "../src/completion.rs"]
+mod completion;
+#[path = "../src/diagnostics.rs"]
+mod diagnostics;
+#[path = "../src/export.rs"]
+mod export;
 #[path = "../src/format.rs"]
 mod format;
 #[path = "../src/global_shortcuts.rs"]
 mod global_shortcuts;
+#[path = "../src/highlight.rs"]
+mod highlight;
+#[path = "../src/history.rs"]
+mod history;
 #[path = "../src/instance.rs"]
 mod instance;
 #[path = "../src/model.rs"]
 mod model;
+#[path = "../src/portal.rs"]
+mod portal;
 #[path = "../src/preferences.rs"]
 mod preferences;
 #[path = "../src/preview.rs"]
 mod preview;
+#[path = "../src/search_assist.rs"]
+mod search_assist;
 #[path = "../src/search_controls.rs"]
 mod search_controls;
 #[path = "../src/settings.rs"]
 mod settings;
 #[path = "../src/shortcuts.rs"]
 mod shortcuts;
+#[path = "../src/terminal.rs"]
+mod terminal;
 #[path = "../src/tray.rs"]
 mod tray;
 #[path = "../src/windows.rs"]
@@ -380,6 +398,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     unsafe {
         std::env::set_var("TOGE_SOCKET", &sock);
         std::env::set_var("XDG_CONFIG_HOME", &config_dir);
+        std::env::set_var("XDG_STATE_HOME", config_dir.join("state"));
     }
 
     let daemon_status = Arc::new(Mutex::new(StatusResponse {
@@ -463,7 +482,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     assert_eq!(ui.get_query_text(), "Report");
                     assert_eq!(worker::results(&ui).total(), 2);
                     // Click Clear (×) button inside the right edge of the search field.
-                    click(ui.window(), 568.0, 32.0);
+                    click(ui.window(), 562.0, 32.0);
                     assert_eq!(ui.get_query_text(), "");
                 }
                 5 => {
@@ -489,7 +508,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         "Escape on empty search must dismiss window"
                     );
                     // Open Query Help (?) popover via toolbar button.
-                    click(ui.window(), 794.0, 32.0);
+                    click(ui.window(), 830.0, 32.0);
                     assert!(ui.get_help_open());
                 }
                 11 => {
@@ -497,7 +516,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     press_key(ui.window(), Key::Escape.into());
                     assert!(!ui.get_help_open());
                     // Re-open Query Help and dismiss by clicking outside the popover.
-                    click(ui.window(), 794.0, 32.0);
+                    click(ui.window(), 830.0, 32.0);
                     assert!(ui.get_help_open());
                 }
                 12 => {
@@ -509,7 +528,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 13 => {
                     // Toggle Preview Pane off -> collapse divider & preview pane.
-                    click(ui.window(), 753.0, 32.0);
+                    click(ui.window(), 789.0, 32.0);
                     assert!(!ui.get_preview_visible());
                     let saved = preferences::load(&config_dir_step.join("toge/slint-ui.toml"));
                     assert!(!saved.preview_visible, "preview_visible=false must persist");
@@ -521,7 +540,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 17 => {
                     // Restore width and toggle Preview Pane back on.
                     offscreen::set_active_size(WIDTH, HEIGHT);
-                    click(ui.window(), 753.0, 32.0);
+                    click(ui.window(), 789.0, 32.0);
                     assert!(ui.get_preview_visible());
                     let saved = preferences::load(&config_dir_step.join("toge/slint-ui.toml"));
                     assert!(saved.preview_visible, "preview_visible=true must persist");
@@ -535,7 +554,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     press_key(ui.window(), Key::Escape.into());
                     assert!(!ui.get_context_menu_open());
                     // Click Options button in the main toolbar.
-                    click(ui.window(), 851.0, 32.0);
+                    click(ui.window(), 869.0, 32.0);
                     assert!(
                         options_slot.borrow().is_some(),
                         "Options button must open OptionsWindow"

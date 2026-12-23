@@ -1,0 +1,46 @@
+# Maintainer: fishdaa <git@fishda.net>
+#
+# pkgver is updated by scripts/release/set-version.sh for stable releases. After
+# the release is tagged, run `updpkgsums` and `makepkg --printsrcinfo > .SRCINFO`
+# before pushing to the AUR (see packaging/README.md).
+
+pkgname=toge
+pkgver=0.2.5
+pkgrel=1
+pkgdesc='Fast local file search with a daemon, CLI, and desktop client'
+arch=('x86_64' 'aarch64')
+url='https://github.com/fishdaa/toge'
+license=('Apache-2.0')
+# wayland and libxkbcommon are loaded at run time by toge-slint.
+depends=('fontconfig' 'gcc-libs' 'glibc' 'hicolor-icon-theme' 'libxkbcommon' 'wayland' 'xdg-utils')
+makedepends=('cargo')
+optdepends=(
+  'ffmpeg: image, video, and audio previews'
+  'libcap: grant toged fanotify capabilities'
+  'libx11: X11 sessions'
+  'libxcursor: X11 sessions'
+  'libxi: X11 sessions'
+  'libxkbcommon-x11: X11 sessions'
+  'polkit: enable fanotify live updates from the desktop client'
+  'poppler: PDF previews'
+)
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+prepare() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo build --release --frozen --target-dir target -p toge -p toged -p toge-slint
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+  sh packaging/install-files.sh "$pkgdir" target/release /usr
+  install -Dm644 README.md CHANGELOG.md -t "$pkgdir/usr/share/doc/$pkgname"
+}

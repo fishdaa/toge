@@ -1,0 +1,12 @@
+#!/bin/sh
+# Start the desktop client, or the bundled CLI/daemon when the AppImage is run
+# through a symlink named `toge` or `toged`.
+set -eu
+
+here=$(dirname -- "$(readlink -f -- "$0")")
+case ${ARGV0:-} in
+  toge | */toge) bin=toge ;;
+  toged | */toged) bin=toged ;;
+  *) bin=toge-slint ;;
+esac
+exec "$here/usr/bin/$bin" "$@"

@@ -18,8 +18,11 @@ use toge_core::ipc::{
 };
 use toge_core::opts::{NdlOptions, OutputFormat};
 
+mod doctor;
+
 fn usage() {
     println!("toge [options] <search text>");
+    println!("toge doctor [--json]");
     println!();
     println!("Search options:");
     println!("  -r, -regex <search>   Regex search");
@@ -30,6 +33,11 @@ fn usage() {
     println!("  -n, -max-results <n>  Max results");
     println!("  --stream             Stream results in index order (--sort enables sorting)");
     println!();
+    println!("Search text may contain filters, for example:");
+    println!("  fuzzy:reprot          Names close to a word, allowing typos and abbreviations");
+    println!("  dupe:                 Matches that share their name with another match");
+    println!("  sizedupe:             Files that share their size with another match");
+    println!();
     println!("Output:");
     println!("  --json                JSON Lines output (one object per result or status)");
     println!("  --no-wait             Exit with code 10 instead of waiting for the index");
@@ -39,6 +47,8 @@ fn usage() {
     println!("  -status               Daemon status");
     println!("  -save-db              Force daemon to save index");
     println!("  -reindex              Force daemon to rebuild index");
+    println!("  doctor [--json]       Check the daemon, index, watcher, config and desktop portal");
+    println!("                        (search for the word itself with: toge -- doctor)");
     println!("  -h, -help             Show this help");
     println!("  -v, -version          Show version");
 }
@@ -173,18 +183,14 @@ fn daemon_responding(sock: &Path) -> bool {
     matches!(send_simple(sock, &Request::Status), Ok(Response::Status(_)))
 }
 
+/// The daemon installed beside this executable, if any.
+fn sibling_daemon() -> Option<PathBuf> {
+    let sibling = env::current_exe().ok()?.parent()?.join("toged");
+    sibling.exists().then_some(sibling)
+}
+
 fn daemon_command(sock: &Path) -> Command {
-    if let Ok(current) = env::current_exe()
-        && let Some(bin_dir) = current.parent()
-    {
-        let sibling = bin_dir.join("toged");
-        if sibling.exists() {
-            let mut cmd = Command::new(sibling);
-            cmd.arg("--socket").arg(sock);
-            return cmd;
-        }
-    }
-    let mut cmd = Command::new("toged");
+    let mut cmd = Command::new(sibling_daemon().unwrap_or_else(|| PathBuf::from("toged")));
     cmd.arg("--socket").arg(sock);
     cmd
 }
@@ -347,8 +353,8 @@ fn render_jsonl(rows: &[ResultRow]) -> String {
     output
 }
 
-fn render_status_json(status: &StatusResponse) -> String {
-    let name = match status.status {
+fn status_name(status: &DaemonStatus) -> &'static str {
+    match status {
         DaemonStatus::Starting => "starting",
         DaemonStatus::LoadingConfig => "loading_config",
         DaemonStatus::LoadingIndex => "loading_index",
@@ -356,7 +362,11 @@ fn render_status_json(status: &StatusResponse) -> String {
         DaemonStatus::StartingWatcher => "starting_watcher",
         DaemonStatus::Ready => "ready",
         DaemonStatus::Error => "error",
-    };
+    }
+}
+
+fn render_status_json(status: &StatusResponse) -> String {
+    let name = status_name(&status.status);
     let limit_json = status
         .watch_limit
         .map_or_else(|| "null".to_string(), |limit| limit.to_string());
@@ -402,6 +412,9 @@ fn send_simple(sock: &Path, req: &Request) -> io::Result<Response> {
 
 fn main() {
     let args: Vec<String> = env::args().collect();
+    if let Some(json) = doctor::requested(args.get(1..).unwrap_or_default()) {
+        process::exit(doctor::run(&socket_path(), json));
+    }
     let opts = match NdlOptions::parse(args) {
         Ok(o) => o,
         Err(e) => {

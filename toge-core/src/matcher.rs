@@ -2,10 +2,15 @@
 
 use crate::index::{EntryRef, Index, contains_ignore_case, entry_id};
 use crate::query::{Query, RangeFilter, TextTerm};
+use fuzzy::FuzzyNeedle;
 use memchr::{memchr2, memmem};
 use regex::{Regex, RegexBuilder};
+use std::borrow::Cow;
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
+
+mod fuzzy;
 
 struct CompiledTerms {
     items: Vec<CompiledTerm>,
@@ -169,6 +174,7 @@ enum CompiledTerm {
     Substring(String),
     Wildcard(String),
     Regex(Regex),
+    Fuzzy(Box<FuzzyNeedle>),
     Not(Box<CompiledTerm>),
     Or(Vec<CompiledTerm>),
 }
@@ -193,6 +199,7 @@ fn compile_terms(terms: &[TextTerm], match_case: bool) -> Vec<CompiledTerm> {
                     .build()
                     .expect("regex patterns should be validated during query parsing"),
             ),
+            TextTerm::Fuzzy(s) => CompiledTerm::Fuzzy(Box::new(FuzzyNeedle::new(&cased(s)))),
             TextTerm::Not(inner) => CompiledTerm::Not(Box::new(
                 compile_terms(&[inner.as_ref().clone()], match_case)
                     .into_iter()
@@ -224,7 +231,10 @@ fn compile(query: &Query) -> CompiledTerms {
 }
 
 /// A reusable matcher for incremental scans, without a result-ID buffer.
-/// Sorting and result limits are the caller's responsibility.
+/// Sorting and result limits are the caller's responsibility, and so are the
+/// filters that compare matches with each other: when
+/// [`Query::filters_duplicates`], collect the matches and pass them to
+/// [`retain_duplicates`].
 pub struct QueryMatcher {
     query: Query,
     compiled: CompiledTerms,
@@ -244,13 +254,61 @@ impl QueryMatcher {
 /// Lazily yield matching IDs in index order, using memory independent of index size.
 /// This scans entries rather than materializing trigram candidates. Dropping the
 /// iterator cancels the scan. Metadata is read as stored in the index.
+/// Duplicate filters (`dupe:`, `sizedupe:`) have to see every match before
+/// yielding any, so those queries collect their matches up front.
 pub fn iter_query<'a>(index: &'a Index, query: &Query) -> impl Iterator<Item = u32> + 'a {
-    let matcher = QueryMatcher::new(query.clone());
-    index
-        .iter()
-        .enumerate()
-        .filter(move |(_, entry)| matcher.matches(*entry))
-        .map(|(id, _)| entry_id(id))
+    let (collected, scan) = if query.filters_duplicates() {
+        (match_query(index, query), None)
+    } else {
+        let matcher = QueryMatcher::new(query.clone());
+        let scan = index
+            .iter()
+            .enumerate()
+            .filter(move |(_, entry)| matcher.matches(*entry))
+            .map(|(id, _)| entry_id(id));
+        (Vec::new(), Some(scan))
+    };
+    collected.into_iter().chain(scan.into_iter().flatten())
+}
+
+/// Apply `dupe:` and `sizedupe:` to `ids`, the entries matching the rest of
+/// `query`: keep those whose name and/or size occurs more than once among them.
+/// With both filters an entry must share its name *and* size with the same
+/// other entry. Names ignore case unless the query matches case. Sizes only
+/// compare files, and a size of 0 is never a duplicate: it also stands for a
+/// size that was not indexed.
+pub fn retain_duplicates(index: &Index, query: &Query, ids: &mut Vec<u32>) {
+    if !query.filters_duplicates() {
+        return;
+    }
+    let key = |id: u32| {
+        let entry = index.entry(id);
+        if query.duplicate_sizes && (entry.is_dir || entry.size == 0) {
+            return None;
+        }
+        let name = if !query.duplicate_names {
+            Cow::Borrowed("")
+        } else if query.match_case || is_lowercase_ascii(entry.name()) {
+            Cow::Borrowed(entry.name())
+        } else {
+            Cow::Owned(entry.name().to_lowercase())
+        };
+        let size = if query.duplicate_sizes { entry.size } else { 0 };
+        Some((name, size))
+    };
+    let mut repeated: HashMap<(Cow<'_, str>, u64), bool> = HashMap::new();
+    for key in ids.iter().filter_map(|&id| key(id)) {
+        repeated
+            .entry(key)
+            .and_modify(|repeated| *repeated = true)
+            .or_insert(false);
+    }
+    ids.retain(|&id| key(id).is_some_and(|key| repeated[&key]));
+}
+
+fn is_lowercase_ascii(text: &str) -> bool {
+    text.bytes()
+        .all(|byte| byte.is_ascii() && !byte.is_ascii_uppercase())
 }
 
 /// Sorted (index-order) IDs that may match, taken from the extension and
@@ -306,6 +364,7 @@ pub fn match_query(index: &Index, query: &Query) -> Vec<u32> {
     let compiled = compile(query);
 
     ids.retain(|&id| entry_matches(index.entry(id), query, &compiled));
+    retain_duplicates(index, query, &mut ids);
     ids
 }
 
@@ -545,6 +604,9 @@ fn compiled_term_matches(text: &str, term: &CompiledTerm, query: &Query) -> bool
             } else {
                 regex_matches(re, &text.to_lowercase(), query.match_whole_word)
             }
+        }
+        CompiledTerm::Fuzzy(needle) => {
+            needle.matches(text, !query.match_case, query.match_whole_word)
         }
         CompiledTerm::Not(inner) => !compiled_term_matches(text, inner, query),
         CompiledTerm::Or(items) => items

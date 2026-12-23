@@ -328,6 +328,7 @@ fn ui_daemon_latency() {
     // worker threads and the daemon are started below.
     unsafe {
         std::env::set_var("XDG_CONFIG_HOME", dir.join("config"));
+        std::env::set_var("XDG_STATE_HOME", dir.join("state"));
         std::env::set_var("TOGE_SOCKET", &link);
     }
     let daemon_socket = sockets.path().join("daemon/toged.sock");

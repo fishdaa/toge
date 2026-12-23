@@ -760,3 +760,32 @@ fn previews_wait_for_the_delay_or_for_slow_metadata_reads() {
     // Sizes are unknown, so sorting by size has to stat every match.
     assert_eq!(previewed(SortKey::Size, true, never), SESSION_PREVIEW_ROWS);
 }
+
+#[test]
+fn duplicate_sessions_skip_previews_and_follow_size_changes() {
+    let st = daemon(&[("/r/a", 5), ("/r/b", 5), ("/r/c", 6), ("/r/d/a", 7)]);
+    let previewed = |raw: &str| {
+        let open = SessionOpen {
+            raw: raw.into(),
+            sort: None,
+        };
+        let mut most = 0;
+        let session = Session::open_preview(&st, &open, true, Duration::ZERO, |_, ids| {
+            most = most.max(ids.len());
+            Ok(())
+        })
+        .unwrap();
+        (session.state().total_count, most)
+    };
+    assert_eq!(previewed("sizedupe:"), (2, 2));
+    assert_eq!(previewed("dupe:").0, 2);
+
+    let open_sized = SessionOpen {
+        raw: "sizedupe:".into(),
+        sort: None,
+    };
+    let session = Session::open(&st, &open_sized, true).unwrap();
+    assert!(session.depends_on_metadata());
+    let error = Session::open(&st, &open_sized, false).err().unwrap();
+    assert!(error.contains("sizedupe:"), "{error}");
+}

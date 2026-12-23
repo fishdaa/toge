@@ -1,0 +1,51 @@
+#compdef toge
+#
+# zsh completion for toge. Every flag also works with two leading dashes.
+# Keep in sync with toge-core/src/opts.rs (checked by
+# scripts/tests/test_packaging.py).
+
+local -a sort_keys
+sort_keys=({name,path,size,modified,ext}-{asc,desc})
+
+_arguments \
+  '*'{-r,-regex,--regex}'[regex search]:regular expression:' \
+  '(-i -case --case)'{-i,-case,--case}'[match case]' \
+  '(-w -ww --ww -whole-word --whole-word)'{-w,-ww,--ww,-whole-word,--whole-word}'[match whole word]' \
+  '(-p -match-path --match-path)'{-p,-match-path,--match-path}'[match full path]' \
+  '(-a -diacritics --diacritics)'{-a,-diacritics,--diacritics}'[accepted for compatibility]' \
+  '(-o -offset --offset)'{-o,-offset,--offset}'[start from result n]:offset:' \
+  '(-n -max-results --max-results)'{-n,-max-results,--max-results}'[maximum number of results]:count:' \
+  '*'{-path,--path}'[restrict results to a path]:path:_files -/' \
+  '(-s -sort --sort)-s[sort by path]' \
+  '(-s -sort --sort)'{-sort,--sort}'[sort by key]:sort key:($sort_keys)' \
+  '(-sort-descending --sort-descending)'{-sort-ascending,--sort-ascending}'[sort in ascending order]' \
+  '(-sort-ascending --sort-ascending)'{-sort-descending,--sort-descending}'[sort in descending order]' \
+  {-size,--size}'[accepted for compatibility]' \
+  {-dm,--dm,-date-modified,--date-modified}'[accepted for compatibility]' \
+  {-dc,--dc,-date-created,--date-created}'[accepted for compatibility]' \
+  {-ext,--ext,-extension,--extension}'[accepted for compatibility]' \
+  {-csv,--csv}'[CSV output]' \
+  {-tsv,--tsv}'[TSV output]' \
+  {-txt,--txt}'[plain text output]' \
+  {-efu,--efu}'[EFU-style output]' \
+  {-json,--json,-jsonl,--jsonl}'[JSON Lines output]' \
+  {-export-csv,--export-csv}'[write CSV results to a file]:file:_files' \
+  {-export-tsv,--export-tsv}'[write TSV results to a file]:file:_files' \
+  {-export-txt,--export-txt}'[write plain text results to a file]:file:_files' \
+  {-export-efu,--export-efu}'[write EFU-style results to a file]:file:_files' \
+  {-no-header,--no-header}'[omit the header row]' \
+  {-highlight,--highlight}'[highlight matches with ANSI colors]' \
+  {-highlight-color,--highlight-color}'[ANSI color number for highlights]:color number:' \
+  {-stream,--stream}'[stream results in index order]' \
+  {-no-wait,--no-wait}'[exit with code 10 instead of waiting for the index]' \
+  {-status,--status}'[show daemon status]' \
+  {-save-db,--save-db}'[force the daemon to save its index]' \
+  {-reindex,--reindex}'[force the daemon to rebuild its index]' \
+  {-get-result-count,--get-result-count}'[print only the number of matches]' \
+  {-get-total-size,--get-total-size}'[print only the total size of the matches]' \
+  {-no-result-error,--no-result-error}'[exit with code 9 when nothing matches]' \
+  {-hide-empty-search-results,--hide-empty-search-results}'[print nothing when there are no results]' \
+  '(- *)'{-h,-help,--help}'[show help]' \
+  '(- *)'{-v,-version,--version}'[show version]' \
+  '1:search text or command:((doctor\:"check the daemon, index, watcher, and desktop integration"))' \
+  '*:search text:'

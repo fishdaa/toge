@@ -75,7 +75,9 @@ jobs:
 
             const docsOnly = changedFiles.length > 0 && changedFiles.every((file) =>
               file.startsWith(".github/") ||
+              file.startsWith("docs/") ||
               file === "README.md" ||
+              file === "ROADMAP.md" ||
               file === "CONTRIBUTING.md" ||
               file === "CHANGELOG.md" ||
               file === "SECURITY.md" ||

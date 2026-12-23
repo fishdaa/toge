@@ -40,6 +40,18 @@ pub const DEFINITIONS: &[Definition] = &[
         global: false,
     },
     Definition {
+        id: "history-previous",
+        label: "Previous search",
+        default: "Alt+Up",
+        global: false,
+    },
+    Definition {
+        id: "history-next",
+        label: "Next search",
+        default: "Alt+Down",
+        global: false,
+    },
+    Definition {
         id: "open",
         label: "Open result",
         default: "Return",
@@ -149,6 +161,8 @@ const WINDOW_WIDE: &[&str] = &[
     "new-window",
     "open-options",
     "toggle-preview",
+    "history-previous",
+    "history-next",
 ];
 
 /// Punctuation keys: character, spelled-out name, XKB keysym name used by the

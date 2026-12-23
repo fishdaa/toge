@@ -391,7 +391,7 @@ fn serve_commands(
             if !mailbox.current(q.id) {
                 return Ok(());
             }
-            let adopted = !matches!(command, Command::Action { .. });
+            let adopted = !matches!(command, Command::Action { .. } | Command::Export { .. });
             match command {
                 Command::Action {
                     generation,
@@ -428,6 +428,29 @@ fn serve_commands(
                         }
                     })
                     .map_err(|error| std::io::Error::other(error.to_string()))?;
+                }
+                Command::Export {
+                    format,
+                    size_indexed,
+                } => {
+                    let outcome = crate::export::export(
+                        session,
+                        &crate::export::directory(),
+                        format,
+                        size_indexed,
+                        || mailbox.current(q.id),
+                    );
+                    let message = match outcome {
+                        Ok((path, rows)) => format!(
+                            "Exported {} to {}",
+                            crate::actions::item_count(rows),
+                            path.display()
+                        ),
+                        Err(error) => format!("Could not export: {error}"),
+                    };
+                    // Shown even if a newer search replaced this one.
+                    ui.upgrade_in_event_loop(move |ui| ui.invoke_show_notice(message.into()))
+                        .map_err(|error| std::io::Error::other(error.to_string()))?;
                 }
                 Command::Fetch(page) => {
                     let request = SessionRequest::Fetch {

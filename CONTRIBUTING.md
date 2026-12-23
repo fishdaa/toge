@@ -29,7 +29,14 @@ The Python suite includes `scripts/tests/test_docs.py`, which fails when the
 `toge`/`toged` README CLI blocks drift from each binary's `usage()` text, when a
 parsed CLI flag is missing from `toge/README.md`, when `release-notes.md` and the
 current `CHANGELOG.md` section disagree, or when a Markdown link points at a
-missing or gitignored file. Update the docs in the same change as the code.
+missing or gitignored file. `scripts/tests/test_packaging.py` does the same for
+the shell completions, man page, and [packaging](packaging/README.md) metadata.
+Tests that need a missing distribution tool are skipped locally and run in CI's
+`packaging` job. Update the docs in the same change as the code.
+
+See [docs/agent-workflow.md](docs/agent-workflow.md) for the crate boundaries,
+offscreen Slint and mock portal testing, the cross-desktop checklist, and the
+lockfile rules for version bumps. It applies to people and coding agents alike.
 
 The guides describe the current checkout. Document new behavior under
 `CHANGELOG.md`'s Unreleased section; keep `release-notes.md` aligned with the
@@ -40,8 +47,8 @@ claiming new visual coverage from a documentation update.
 For UI changes, follow [AGENTS.md](AGENTS.md): run automated tests first, then
 record and inspect the affected visual flow. Slint verification must exercise
 `toge-slint/ui/main.slint`, using a native window where possible or the offscreen
-Slint software renderer. Keep artifacts outside version control and share a
-tailnet-only recording URL when Tailscale is available.
+Slint software renderer. Keep artifacts outside version control and share the
+recording as AGENTS.md describes.
 
 ## Versioning
 
@@ -50,6 +57,9 @@ Toge follows Semantic Versioning:
 - `MAJOR` for breaking public API or CLI behavior changes
 - `MINOR` for backward-compatible features
 - `PATCH` for backward-compatible fixes
+
+Before `1.0`, breaking changes use `release:minor`: the release automation turns
+`release:major` into `1.0.0`. See [ROADMAP.md](ROADMAP.md#versioning-during-0x).
 
 The canonical version lives in the workspace root `Cargo.toml`.
 

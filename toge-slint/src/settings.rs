@@ -8,6 +8,35 @@ use toge_core::config::Config;
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
+/// Replace `path` with `contents`, readable only by the user. The old file stays
+/// intact if anything fails.
+pub fn write_atomic(path: &Path, contents: &str) -> io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other("Missing settings directory"))?;
+    std::fs::create_dir_all(parent)?;
+    let temp = parent.join(format!(
+        ".toge-{}-{}.tmp",
+        std::process::id(),
+        NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temp)?;
+    let result = (|| {
+        file.write_all(contents.as_bytes())?;
+        file.sync_all()?;
+        std::fs::rename(&temp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(temp);
+    }
+    result
+}
+
 fn desktop_exec_arg(arg: &str) -> String {
     let needs_quotes = arg.is_empty()
         || arg.chars().any(|ch| {
@@ -212,6 +241,53 @@ pub fn add_exclude_folder(path: &Path, raw: &str) -> Result<Config, String> {
     Ok(config)
 }
 
+/// The folders to exclude for the selected results: a folder itself, or the
+/// parent of a file. Folders inside another chosen folder are left out.
+pub fn exclusion_targets(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+    let mut folders = Vec::new();
+    for path in paths {
+        // A stale row must not turn into excluding its parent.
+        let metadata = std::fs::symlink_metadata(path)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        let folder = if metadata.is_dir() {
+            path
+        } else {
+            path.parent().unwrap_or(path)
+        };
+        folders.push(folder.to_path_buf());
+    }
+    folders.sort();
+    folders.dedup_by(|folder, kept| folder.starts_with(kept));
+    Ok(folders)
+}
+
+/// Add folder paths to `exclude_folders` in `config.toml`, all or none. Refuses
+/// folders that hold an indexed folder or `home`, since excluding one from a
+/// result would empty the index.
+pub fn add_excludes(path: &Path, folders: &[PathBuf], home: &Path) -> Result<Config, String> {
+    let mut config = Config::load(path)?;
+    let mut added = false;
+    for folder in folders {
+        let holds = |inner: &Path| inner.starts_with(folder);
+        if holds(home) || config.roots.iter().any(|root| holds(root)) {
+            return Err(format!(
+                "{} contains an indexed folder. Change indexed folders in Options.",
+                folder.display()
+            ));
+        }
+        let entry = folder.to_string_lossy().into_owned();
+        if !config.exclude_folders.contains(&entry) {
+            config.exclude_folders.push(entry);
+            added = true;
+        }
+    }
+    if !added {
+        return Err("Already in the excluded folders".to_string());
+    }
+    config.save(path)?;
+    Ok(config)
+}
+
 /// Remove an excluded folder entry from `config.toml`.
 pub fn remove_exclude_folder(path: &Path, target: &str) -> Result<Config, String> {
     let mut config = Config::load(path)?;
@@ -325,5 +401,44 @@ mod tests {
         assert!(entry.contains("Exec=\"/opt/My Apps/toge-slint\" --background"));
         let plain = autostart_desktop_entry(Some(Path::new("/usr/local/bin/toge-slint")));
         assert!(plain.contains("Exec=/usr/local/bin/toge-slint --background"));
+    }
+
+    #[test]
+    fn excluding_results_uses_folders_and_parents_but_never_an_indexed_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("toge/config.toml");
+        let root = dir.path().join("root");
+        let (docs, sub) = (root.join("docs"), root.join("docs/sub"));
+        let logs = root.join("logs");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&logs).unwrap();
+        let file = logs.join("a.log");
+        std::fs::write(&file, "").unwrap();
+        std::fs::write(root.join("top.txt"), "").unwrap();
+        Config {
+            roots: vec![root.clone()],
+            ..Config::default_config()
+        }
+        .save(&config)
+        .unwrap();
+
+        let targets = exclusion_targets(&[sub.clone(), file, docs.clone(), logs.join("a.log")]);
+        assert_eq!(targets.unwrap(), [docs.clone(), logs.clone()]);
+        assert!(exclusion_targets(&[root.join("gone.txt")]).is_err());
+
+        let home = dir.path().join("elsewhere/home");
+        let saved = add_excludes(&config, &[docs.clone(), logs.clone()], &home).unwrap();
+        let expected = [&docs, &logs].map(|path| path.to_string_lossy().into_owned());
+        assert_eq!(saved.exclude_folders, expected);
+        assert_eq!(load_config(&config).unwrap().exclude_folders, expected);
+        assert!(add_excludes(&config, &[docs], &home).is_err());
+
+        // A file directly in the root, an ancestor of it, and the home folder.
+        let top = exclusion_targets(&[root.join("top.txt")]).unwrap();
+        for refused in [top, vec![dir.path().into()], vec![home.clone()]] {
+            let error = add_excludes(&config, &refused, &home).unwrap_err();
+            assert!(error.contains("indexed folder"), "{error}");
+        }
+        assert_eq!(load_config(&config).unwrap().exclude_folders, expected);
     }
 }
