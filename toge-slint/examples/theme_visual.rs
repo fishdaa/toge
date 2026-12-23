@@ -288,6 +288,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     options.set_active_tab(0);
     options.set_live_updates_status("Live updates active (fanotify)".into());
     options.set_live_updates_headroom_note("".into());
+    options.set_live_updates_active(true);
     options.set_live_updates_degraded(false);
     options.set_live_updates_can_upgrade(false);
     options.show()?;
@@ -299,6 +300,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     app.set_status("3 items".into());
     app.set_result_summary("3 items (87.8 KB)".into());
     app.set_index_status("128,420 items indexed · fanotify".into());
+    app.set_index_health(IndexHealth::Ready);
     app.set_watcher_degraded(true);
     app.set_watcher_banner_text(
         "Live file updates are off — newly changed files won’t appear until reindexed.".into(),

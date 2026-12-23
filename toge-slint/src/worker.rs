@@ -190,6 +190,7 @@ fn wait_until_ready(
         }
         let message = crate::format::daemon_busy_status(&status);
         let summary = crate::format::index_status(&status);
+        let health = crate::format::index_health(Some(&status));
         let degraded = watcher_degraded(&status);
         let (banner_text, action_label) = crate::format::watcher_banner_copy(&status);
         let m = mailbox.clone();
@@ -198,6 +199,7 @@ fn wait_until_ready(
             if m.current(id) {
                 ui.set_status(message.into());
                 ui.set_index_status(summary.into());
+                ui.set_index_health(health);
                 if !ui.get_watcher_granting() {
                     ui.set_watcher_degraded(degraded);
                     if degraded {
@@ -645,15 +647,17 @@ fn poll_index_status(
     socket: &std::path::Path,
     mailbox: &Mailbox,
 ) {
-    let mut shown: Option<(String, Option<WatcherBannerState>)> = None;
+    let mut shown: Option<(String, crate::IndexHealth, Option<WatcherBannerState>)> = None;
     while !mailbox.closed() {
         let raw_status = crate::client::status(socket).ok();
+        let health = crate::format::index_health(raw_status.as_ref());
         let next = match &raw_status {
             Some(status) => {
                 let degraded = watcher_degraded(status);
                 let (text, action_label) = crate::format::watcher_banner_copy(status);
                 (
                     crate::format::index_status(status),
+                    health,
                     Some(WatcherBannerState {
                         degraded,
                         text,
@@ -661,14 +665,15 @@ fn poll_index_status(
                     }),
                 )
             }
-            None => ("Index unavailable".to_string(), None),
+            None => ("Index unavailable".to_string(), health, None),
         };
         if shown.as_ref() != Some(&next) {
             shown = Some(next.clone());
-            let (text, watcher_state) = next;
+            let (text, health, watcher_state) = next;
             let raw_for_options = raw_status;
             let posted = ui.clone().upgrade_in_event_loop(move |ui| {
                 ui.set_index_status(text.into());
+                ui.set_index_health(health);
                 if let Some(banner) = watcher_state
                     && !ui.get_watcher_granting()
                 {

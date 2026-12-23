@@ -444,7 +444,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let options_for_open = options_slot.clone();
     ui.on_open_options(move || {
         let opt = windows::create_options_window().unwrap();
-        offscreen::set_active_size(660, 550);
+        offscreen::set_active_size(760, 580);
         opt.show().unwrap();
         *options_for_open.borrow_mut() = Some(opt);
     });
@@ -582,7 +582,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     // Switch to Folders tab by clicking the Folders tab button.
                     let opt = options_slot.borrow();
                     let opt = opt.as_ref().unwrap();
-                    click(opt.window(), 128.0, 36.0);
+                    click(opt.window(), 80.0, 67.0);
                     assert_eq!(opt.get_active_tab(), 1);
                 }
                 27 => {
@@ -602,7 +602,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     // Switch to Shortcuts tab by clicking the Shortcuts tab button.
                     let opt = options_slot.borrow();
                     let opt = opt.as_ref().unwrap();
-                    click(opt.window(), 210.0, 36.0);
+                    click(opt.window(), 80.0, 105.0);
                     assert_eq!(opt.get_active_tab(), 2);
                 }
                 31 => {

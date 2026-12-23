@@ -104,6 +104,7 @@ pub fn open() -> Result<AppWindow, slint::PlatformError> {
     preferences::connect(&ui, preferences::path(), state, mailbox.clone());
     let shortcut_state = shortcut_state();
     ui.set_context_menu_hints(shortcut_state.borrow().context_menu_hints());
+    ui.set_status_hints(shortcut_state.borrow().status_hints());
     ui.on_shortcut_action(move |text, control, alt, shift, meta| {
         let event = shortcuts::Chord::from_event(&text, control, alt, shift, meta);
         event
@@ -314,6 +315,7 @@ fn apply_live_updates_to_options(ui: &OptionsWindow, status: &toge_core::ipc::St
     let view = crate::format::live_updates_view(status, worker::watcher_degraded(status));
     ui.set_live_updates_status(view.status_text.into());
     ui.set_live_updates_headroom_note(view.headroom_note.into());
+    ui.set_live_updates_active(view.active);
     ui.set_live_updates_degraded(view.degraded);
     ui.set_live_updates_can_upgrade(view.can_upgrade);
     ui.set_live_updates_action_label(view.action_label.into());
@@ -395,6 +397,7 @@ fn refresh_options_daemon_status(weak: slint::Weak<OptionsWindow>) {
             } else {
                 ui.set_live_updates_status("Background index service is not running yet.".into());
                 ui.set_live_updates_headroom_note("".into());
+                ui.set_live_updates_active(false);
                 ui.set_live_updates_degraded(false);
                 ui.set_live_updates_can_upgrade(false);
             }
@@ -900,6 +903,9 @@ fn enable_live_updates() {
                         }
                         if let Some(ref text) = index_status {
                             entry.ui.set_index_status(text.clone().into());
+                            entry
+                                .ui
+                                .set_index_health(crate::format::index_health(status.as_ref()));
                         }
                         entry.ui.set_has_error(false);
                         entry.ui.set_has_query_error(false);
@@ -916,6 +922,7 @@ fn enable_live_updates() {
                         if let Some(ref s) = status {
                             apply_live_updates_to_options(options, s);
                         } else {
+                            options.set_live_updates_active(false);
                             options.set_live_updates_degraded(degraded);
                             options.set_live_updates_can_upgrade(false);
                             options.set_live_updates_headroom_note("".into());
@@ -1004,9 +1011,11 @@ fn apply_shortcuts(
         crate::global_shortcuts::refresh(&updated);
     }
     let hints = updated.context_menu_hints();
+    let status_hints = updated.status_hints();
     APP.with_borrow(|app| {
         for entry in &app.windows {
             entry.ui.set_context_menu_hints(hints.clone());
+            entry.ui.set_status_hints(status_hints.clone());
         }
     });
     ui.set_error_message("".into());
