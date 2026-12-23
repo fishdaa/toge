@@ -567,7 +567,7 @@ pub fn create_options_window() -> Result<OptionsWindow, slint::PlatformError> {
         if let Some(ui) = weak.upgrade() {
             let mut updated = reset_state.borrow().clone();
             updated.reset_defaults();
-            apply_shortcuts(&ui, &reset_state, updated);
+            apply_shortcuts(&ui, &reset_state, updated, false);
         }
     });
     ui.on_configure_global_shortcuts(crate::global_shortcuts::configure);
@@ -813,7 +813,10 @@ fn update_shortcut(
         ui.set_error_message(message.into());
         return false;
     }
-    apply_shortcuts(ui, state, updated)
+    let is_global = shortcuts::DEFINITIONS
+        .iter()
+        .any(|definition| definition.id == id && definition.global);
+    apply_shortcuts(ui, state, updated, is_global)
 }
 
 /// Save changed shortcuts, then apply them to the desktop and every open window.
@@ -821,12 +824,13 @@ fn apply_shortcuts(
     ui: &OptionsWindow,
     state: &Rc<RefCell<shortcuts::Shortcuts>>,
     updated: shortcuts::Shortcuts,
+    force_global_refresh: bool,
 ) -> bool {
     if updated.save(&shortcuts::path()).is_err() {
         ui.set_error_message("Could not save shortcuts".into());
         return false;
     }
-    if state.borrow().global_entries() != updated.global_entries() {
+    if force_global_refresh || state.borrow().global_entries() != updated.global_entries() {
         crate::global_shortcuts::refresh(&updated);
     }
     let hints = updated.context_menu_hints();

@@ -316,6 +316,7 @@ component ContextMenuItem {
             vertical-alignment: center;
             horizontal-alignment: right;
             font-size: 11px;
+            overflow: elide;
         }
     }
     touch-area := TouchArea {
@@ -1543,7 +1544,8 @@ export component AppWindow inherits Window {
                 if root.context-menu-open: Rectangle {
                     x: max(8px, min(root.context-menu-x, parent.width - self.width - 8px));
                     y: max(8px, min(root.context-menu-y, parent.height - self.height - 8px));
-                    width: 248px; height: min(context-menu-list.preferred-height + 2px, parent.height - 16px);
+                    width: min(max(248px, context-menu-list.preferred-width + 2px), parent.width - 16px);
+                    height: min(context-menu-list.preferred-height + 2px, parent.height - 16px);
                     background: Palette.background;
                     border-width: 1px;
                     border-color: Palette.foreground;

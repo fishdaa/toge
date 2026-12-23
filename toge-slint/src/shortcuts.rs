@@ -448,6 +448,13 @@ impl Shortcuts {
                     "This shortcut also works while typing, so it requires a modifier (Ctrl, Alt, or Meta) or a function key",
                 );
             }
+            if matches!(id, "up" | "down")
+                && !matches!(chord.key.as_str(), "Up" | "Down" | "PageUp" | "PageDown")
+            {
+                return Err(
+                    "Previous/Next result also works while typing, so it requires Up, Down, PageUp, PageDown, a modifier (Ctrl, Alt, or Meta), or a function key",
+                );
+            }
         }
         if let Some(ref chord) = binding
             && DEFINITIONS.iter().enumerate().any(|(other, definition)| {
@@ -738,6 +745,26 @@ mod tests {
             );
         }
         assert!(shortcuts.global_entries().is_empty());
+    }
+
+    #[test]
+    fn navigation_shortcuts_reject_typing_and_editing_keys() {
+        let mut shortcuts = Shortcuts::default();
+        for bad in ["/", "a", "Backspace", "Left", "Right", "Space"] {
+            assert!(
+                shortcuts.set("down", bad).is_err(),
+                "down should reject {bad}"
+            );
+            assert!(shortcuts.set("up", bad).is_err(), "up should reject {bad}");
+        }
+        for ok in ["Up", "Down", "PageUp", "PageDown", "Ctrl+J", "Alt+K", "F3"] {
+            let mut copy = Shortcuts::default();
+            copy.set("up", "").unwrap();
+            copy.set("down", "").unwrap();
+            copy.set("page-up", "").unwrap();
+            copy.set("page-down", "").unwrap();
+            assert!(copy.set("down", ok).is_ok(), "down should accept {ok}");
+        }
     }
 
     #[test]
