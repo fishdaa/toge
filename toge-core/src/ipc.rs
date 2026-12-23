@@ -152,6 +152,41 @@ impl ResultsResponse {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WatcherBackend {
+    #[default]
+    None,
+    Inotify,
+    Fanotify,
+}
+
+impl WatcherBackend {
+    pub fn to_u8(self) -> u8 {
+        match self {
+            Self::None => 0,
+            Self::Inotify => 1,
+            Self::Fanotify => 2,
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::None),
+            1 => Some(Self::Inotify),
+            2 => Some(Self::Fanotify),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Inotify => "inotify",
+            Self::Fanotify => "fanotify",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatusResponse {
     pub indexed_count: usize,
@@ -164,6 +199,8 @@ pub struct StatusResponse {
     pub watcher_log: Vec<String>,
     pub last_updated_unix: i64,
     pub build_duration_ms: u64,
+    pub watcher_backend: WatcherBackend,
+    pub watch_limit: Option<usize>,
 }
 
 impl OutputFormat {
@@ -395,6 +432,8 @@ impl Response {
                 }
                 push_u64(&mut buf, s.last_updated_unix.cast_unsigned());
                 push_u64(&mut buf, s.build_duration_ms);
+                buf.push(s.watcher_backend.to_u8());
+                push_u64(&mut buf, s.watch_limit.map_or(0, |limit| limit as u64));
             }
             Response::Ok => buf.push(3),
             Response::Error(e) => {
@@ -490,6 +529,16 @@ impl Response {
                     .cast_signed();
                 let build_duration_ms =
                     take_u64(bytes, &mut off).ok_or("missing build_duration")?;
+                let (watcher_backend, watch_limit) = if off < bytes.len() {
+                    let backend_u8 = bytes.get(off).copied().ok_or("missing watcher_backend")?;
+                    off += 1;
+                    let backend =
+                        WatcherBackend::from_u8(backend_u8).ok_or("invalid watcher_backend")?;
+                    let limit = take_usize(bytes, &mut off).ok_or("missing watch_limit")?;
+                    (backend, (limit > 0).then_some(limit))
+                } else {
+                    (WatcherBackend::None, None)
+                };
                 Ok(Response::Status(StatusResponse {
                     indexed_count,
                     status,
@@ -501,6 +550,8 @@ impl Response {
                     watcher_log,
                     last_updated_unix,
                     build_duration_ms,
+                    watcher_backend,
+                    watch_limit,
                 }))
             }
             3 => Ok(Response::Ok),

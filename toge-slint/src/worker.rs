@@ -191,6 +191,7 @@ fn wait_until_ready(
         let message = crate::format::daemon_busy_status(&status);
         let summary = crate::format::index_status(&status);
         let degraded = watcher_degraded(&status);
+        let (banner_text, action_label) = crate::format::watcher_banner_copy(&status);
         let m = mailbox.clone();
         let id = q.id;
         let _ = ui.upgrade_in_event_loop(move |ui| {
@@ -199,6 +200,10 @@ fn wait_until_ready(
                 ui.set_index_status(summary.into());
                 if !ui.get_watcher_granting() {
                     ui.set_watcher_degraded(degraded);
+                    if degraded {
+                        ui.set_watcher_banner_text(banner_text.into());
+                        ui.set_watcher_action_label(action_label.into());
+                    }
                 }
             }
         });
@@ -603,6 +608,13 @@ pub fn watcher_degraded(status: &toge_core::ipc::StatusResponse) -> bool {
         && (status.watch_failure_count > 0 || status.status == toge_core::ipc::DaemonStatus::Ready)
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct WatcherBannerState {
+    degraded: bool,
+    text: String,
+    action_label: String,
+}
+
 /// Keep the status bar's index summary and watcher health current, checking
 /// every 3s and waking the UI only when something changed.
 /// Only reads daemon status; searches are what start the daemon. Stops when
@@ -612,25 +624,36 @@ fn poll_index_status(
     socket: &std::path::Path,
     mailbox: &Mailbox,
 ) {
-    let mut shown: Option<(String, Option<bool>)> = None;
+    let mut shown: Option<(String, Option<WatcherBannerState>)> = None;
     while !mailbox.closed() {
         let next = match crate::client::status(socket) {
-            Ok(status) => (
-                crate::format::index_status(&status),
-                Some(watcher_degraded(&status)),
-            ),
+            Ok(status) => {
+                let degraded = watcher_degraded(&status);
+                let (text, action_label) = crate::format::watcher_banner_copy(&status);
+                (
+                    crate::format::index_status(&status),
+                    Some(WatcherBannerState {
+                        degraded,
+                        text,
+                        action_label,
+                    }),
+                )
+            }
             Err(_) => ("Index unavailable".to_string(), None),
         };
         if shown.as_ref() != Some(&next) {
             shown = Some(next.clone());
-            let (text, degraded) = next;
+            let (text, watcher_state) = next;
             let posted = ui.clone().upgrade_in_event_loop(move |ui| {
                 ui.set_index_status(text.into());
-                if let Some(degraded) = degraded
+                if let Some(banner) = watcher_state
                     && !ui.get_watcher_granting()
                 {
-                    ui.set_watcher_degraded(degraded);
-                    if !degraded {
+                    ui.set_watcher_degraded(banner.degraded);
+                    if banner.degraded {
+                        ui.set_watcher_banner_text(banner.text.into());
+                        ui.set_watcher_action_label(banner.action_label.into());
+                    } else {
                         ui.set_watcher_error("".into());
                     }
                 }
@@ -1075,6 +1098,8 @@ mod tests {
             watcher_log: Vec::new(),
             last_updated_unix: 0,
             build_duration_ms: 0,
+            watcher_backend: toge_core::ipc::WatcherBackend::None,
+            watch_limit: None,
         };
         for starting in [
             toge_core::ipc::DaemonStatus::Starting,

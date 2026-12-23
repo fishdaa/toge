@@ -271,8 +271,11 @@ export component OptionsWindow inherits Window {
     in-out property <bool> autostart-enabled: false;
     in-out property <bool> index-size: true;
     in property <string> live-updates-status: "Checking…";
+    in property <string> live-updates-headroom-note: "";
     in property <bool> live-updates-degraded: false;
+    in property <bool> live-updates-can-upgrade: false;
     in property <bool> live-updates-granting: false;
+    in property <string> live-updates-action-label: "Enable live updates";
     in property <bool> reindexing: false;
     in-out property <string> general-message: "";
     // Folders
@@ -372,7 +375,21 @@ export component OptionsWindow inherits Window {
                             color: Palette.foreground;
                             wrap: word-wrap;
                         }
-                        if root.live-updates-degraded || root.live-updates-granting: HorizontalLayout {
+                        if !root.live-updates-granting && root.live-updates-headroom-note != "": Rectangle {
+                            background: Palette.color-scheme == ColorScheme.dark ? #3a2d14 : #fff4d6;
+                            border-radius: 6px;
+                            HorizontalLayout {
+                                padding-left: 10px; padding-right: 10px;
+                                padding-top: 6px; padding-bottom: 6px;
+                                Text {
+                                    text: root.live-updates-headroom-note;
+                                    font-size: 12px;
+                                    color: Palette.foreground;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+                        if root.live-updates-degraded || root.live-updates-can-upgrade || root.live-updates-granting: HorizontalLayout {
                             spacing: 10px;
                             if root.live-updates-granting: Spinner {
                                 width: 16px; height: 16px;
@@ -380,11 +397,20 @@ export component OptionsWindow inherits Window {
                                 indeterminate: true;
                             }
                             Button {
-                                text: root.live-updates-granting ? "Enabling…" : "Enable live updates";
+                                text: root.live-updates-granting
+                                    ? (root.live-updates-can-upgrade ? "Upgrading…" : "Enabling…")
+                                    : root.live-updates-action-label;
                                 enabled: !root.live-updates-granting;
                                 clicked => { root.enable-live-updates(); }
                             }
                             Rectangle { horizontal-stretch: 1; }
+                        }
+                        if root.live-updates-can-upgrade && !root.live-updates-granting: Text {
+                            text: "fanotify watches entire filesystems with a single kernel mark, removing the per-directory inotify watch limit.";
+                            font-size: 12px;
+                            color: Palette.foreground;
+                            opacity: 0.65;
+                            wrap: word-wrap;
                         }
                     }
                     Rectangle { height: 1px; background: Palette.foreground; opacity: 0.10; }
@@ -616,6 +642,8 @@ export component AppWindow inherits Window {
     in-out property <bool> watcher-banner-dismissed: false;
     in property <bool> watcher-granting: false;
     in property <string> watcher-error: "";
+    in property <string> watcher-banner-text: "Live file updates are off — newly changed files won’t appear until reindexed.";
+    in property <string> watcher-action-label: "Enable live updates";
     callback enable-live-updates();
     in property <image> preview-image;
     in property <bool> preview-ready: false;
@@ -1056,7 +1084,7 @@ export component AppWindow inherits Window {
                             horizontal-stretch: 1;
                             text: root.watcher-granting
                                 ? "Enabling live file updates… Waiting for system approval and restarting the index service."
-                                : "Live file updates are off — newly changed files won’t appear until reindexed.";
+                                : root.watcher-banner-text;
                             font-size: 12px;
                             color: Palette.foreground;
                             vertical-alignment: center;
@@ -1072,7 +1100,7 @@ export component AppWindow inherits Window {
                                     indeterminate: true;
                                 }
                                 Button {
-                                    text: root.watcher-granting ? "Enabling…" : "Enable live updates";
+                                    text: root.watcher-granting ? "Enabling…" : root.watcher-action-label;
                                     enabled: !root.watcher-granting;
                                     clicked => { root.enable-live-updates(); }
                                 }

@@ -54,9 +54,156 @@ pub fn daemon_busy_status(status: &toge_core::ipc::StatusResponse) -> String {
     }
 }
 
+/// Whether the daemon reported an `inotify` watch-limit (`ENOSPC`) failure.
+pub fn watcher_hit_watch_limit(status: &toge_core::ipc::StatusResponse) -> bool {
+    !status.watcher_healthy
+        && (status.status_message.contains("ENOSPC")
+            || status.status_message.contains("max_user_watches")
+            || status.status_message.contains("watch limit"))
+}
+
+/// Non-intrusive headroom note shown when `inotify` usage exceeds 80% of
+/// `fs.inotify.max_user_watches`.
+pub fn inotify_headroom_note(status: &toge_core::ipc::StatusResponse) -> String {
+    if status.watcher_backend != toge_core::ipc::WatcherBackend::Inotify || !status.watcher_healthy
+    {
+        return String::new();
+    }
+    let Some(limit) = status.watch_limit.filter(|&limit| limit > 0) else {
+        return String::new();
+    };
+    let watched = status.watched_dir_count;
+    if (watched as u128) * 100 < (limit as u128) * 80 {
+        return String::new();
+    }
+    let pct = ((watched as u128) * 100 / (limit as u128)).min(100);
+    format!(
+        "Using {pct}% of the kernel inotify watch limit ({} / {}). Upgrade to fanotify to remove this limit.",
+        group_digits(watched),
+        group_digits(limit)
+    )
+}
+
+/// Banner copy and action label for the in-app degraded-watcher banner.
+pub fn watcher_banner_copy(status: &toge_core::ipc::StatusResponse) -> (String, String) {
+    if watcher_hit_watch_limit(status) {
+        let message = match status.watch_limit {
+            Some(limit) if status.watched_dir_count > 0 => format!(
+                "Live updates paused — inotify watch limit hit ({} / {}). Upgrade to fanotify.",
+                group_digits(status.watched_dir_count),
+                group_digits(limit)
+            ),
+            _ => "Live updates paused — inotify watch limit hit. Upgrade to fanotify.".to_string(),
+        };
+        (message, "Upgrade to fanotify…".to_string())
+    } else {
+        (
+            "Live file updates are off — newly changed files won’t appear until reindexed."
+                .to_string(),
+            "Enable live updates".to_string(),
+        )
+    }
+}
+
+/// View model for the "Live file updates" section in `OptionsWindow` → General.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveUpdatesView {
+    pub status_text: String,
+    pub headroom_note: String,
+    pub degraded: bool,
+    pub can_upgrade: bool,
+    pub action_label: String,
+}
+
+/// Build the `OptionsWindow` live-updates view from a daemon status snapshot.
+pub fn live_updates_view(
+    status: &toge_core::ipc::StatusResponse,
+    degraded: bool,
+) -> LiveUpdatesView {
+    use toge_core::ipc::WatcherBackend;
+    if degraded {
+        let (status_text, action_label) = watcher_banner_copy(status);
+        return LiveUpdatesView {
+            status_text,
+            headroom_note: String::new(),
+            degraded: true,
+            can_upgrade: false,
+            action_label,
+        };
+    }
+    if status.watcher_healthy {
+        return match status.watcher_backend {
+            WatcherBackend::Inotify => {
+                let status_text = match status.watch_limit {
+                    Some(limit) => format!(
+                        "Active: inotify ({} / {} directories)",
+                        group_digits(status.watched_dir_count),
+                        group_digits(limit)
+                    ),
+                    None => format!(
+                        "Active: inotify ({} directories)",
+                        group_digits(status.watched_dir_count)
+                    ),
+                };
+                LiveUpdatesView {
+                    status_text,
+                    headroom_note: inotify_headroom_note(status),
+                    degraded: false,
+                    can_upgrade: true,
+                    action_label: "Upgrade to fanotify…".to_string(),
+                }
+            }
+            WatcherBackend::Fanotify => {
+                let status_text = match status.watched_dir_count {
+                    0 => "Active: fanotify (system-wide)".to_string(),
+                    1 => "Active: fanotify (system-wide, 1 filesystem)".to_string(),
+                    n => format!(
+                        "Active: fanotify (system-wide, {} filesystems)",
+                        group_digits(n)
+                    ),
+                };
+                LiveUpdatesView {
+                    status_text,
+                    headroom_note: String::new(),
+                    degraded: false,
+                    can_upgrade: false,
+                    action_label: String::new(),
+                }
+            }
+            WatcherBackend::None => {
+                let status_text = if status.watched_dir_count > 0 {
+                    format!(
+                        "Live file updates are active ({} directories watched).",
+                        group_digits(status.watched_dir_count)
+                    )
+                } else {
+                    "Live file updates are active.".to_string()
+                };
+                LiveUpdatesView {
+                    status_text,
+                    headroom_note: String::new(),
+                    degraded: false,
+                    can_upgrade: false,
+                    action_label: String::new(),
+                }
+            }
+        };
+    }
+    LiveUpdatesView {
+        status_text: daemon_busy_status(status),
+        headroom_note: String::new(),
+        degraded: false,
+        can_upgrade: false,
+        action_label: String::new(),
+    }
+}
+
 /// Daemon summary shown in the status bar.
 pub fn index_status(status: &toge_core::ipc::StatusResponse) -> String {
     let count = format!("{} indexed", group_digits(status.indexed_count));
+    if watcher_hit_watch_limit(status) {
+        return format!("Live updates paused (watch limit) | {count}");
+    }
     if !status.watcher_healthy && status.watch_failure_count > 0 {
         return format!("Live updates unavailable | {count}");
     }
@@ -69,7 +216,7 @@ pub fn index_status(status: &toge_core::ipc::StatusResponse) -> String {
     }
 }
 
-fn group_digits(n: usize) -> String {
+pub fn group_digits(n: usize) -> String {
     let digits = n.to_string();
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
     for (i, c) in digits.chars().enumerate() {
@@ -186,6 +333,8 @@ mod tests {
             watcher_log: Vec::new(),
             last_updated_unix: 0,
             build_duration_ms: 0,
+            watcher_backend: toge_core::ipc::WatcherBackend::None,
+            watch_limit: None,
         };
         assert_eq!(index_status(&status), "Ready | 1,234,567 indexed");
         status.status = toge_core::ipc::DaemonStatus::Indexing;
@@ -216,6 +365,8 @@ mod tests {
             watcher_log: Vec::new(),
             last_updated_unix: 0,
             build_duration_ms: 0,
+            watcher_backend: toge_core::ipc::WatcherBackend::None,
+            watch_limit: None,
         };
         assert_eq!(
             daemon_busy_status(&status),
@@ -237,5 +388,79 @@ mod tests {
         status.status_message = String::new();
         status.indexed_count = 0;
         assert_eq!(daemon_busy_status(&status), "Starting…");
+    }
+
+    #[test]
+    fn live_updates_view_formats_inotify_headroom_fanotify_and_enospc() {
+        use toge_core::ipc::{DaemonStatus, StatusResponse, WatcherBackend};
+        let base = StatusResponse {
+            indexed_count: 10_000,
+            status: DaemonStatus::Ready,
+            status_message: "Indexed 10000 entries".into(),
+            watcher_healthy: true,
+            watched_dir_count: 4_120,
+            watch_failure_count: 0,
+            watch_overflow_count: 0,
+            watcher_log: Vec::new(),
+            last_updated_unix: 0,
+            build_duration_ms: 50,
+            watcher_backend: WatcherBackend::Inotify,
+            watch_limit: Some(207_486),
+        };
+
+        let inotify = live_updates_view(&base, false);
+        assert_eq!(
+            inotify.status_text,
+            "Active: inotify (4,120 / 207,486 directories)"
+        );
+        assert!(inotify.headroom_note.is_empty());
+        assert!(inotify.can_upgrade);
+        assert!(!inotify.degraded);
+        assert_eq!(inotify.action_label, "Upgrade to fanotify…");
+
+        // >= 80% triggers non-intrusive headroom note
+        let high_usage = StatusResponse {
+            watched_dir_count: 170_000,
+            ..base.clone()
+        };
+        let high_view = live_updates_view(&high_usage, false);
+        assert!(high_view.headroom_note.contains("81%"));
+        assert!(high_view.headroom_note.contains("170,000 / 207,486"));
+        assert!(high_view.can_upgrade);
+
+        // fanotify mode hides upgrade button and headroom note
+        let fanotify = StatusResponse {
+            watcher_backend: WatcherBackend::Fanotify,
+            watched_dir_count: 2,
+            watch_limit: None,
+            ..base.clone()
+        };
+        let fanotify_view = live_updates_view(&fanotify, false);
+        assert_eq!(
+            fanotify_view.status_text,
+            "Active: fanotify (system-wide, 2 filesystems)"
+        );
+        assert!(fanotify_view.headroom_note.is_empty());
+        assert!(!fanotify_view.can_upgrade);
+        assert!(!fanotify_view.degraded);
+
+        // ENOSPC degraded state shows explicit watch-limit wording
+        let enospc = StatusResponse {
+            watcher_healthy: false,
+            watched_dir_count: 207_486,
+            watch_failure_count: 1,
+            status_message: "Live updates unavailable: ENOSPC: inotify watch limit reached".into(),
+            ..base
+        };
+        let enospc_view = live_updates_view(&enospc, true);
+        assert!(enospc_view.degraded);
+        assert!(!enospc_view.can_upgrade);
+        assert!(enospc_view.status_text.contains("watch limit"));
+        assert!(enospc_view.status_text.contains("207,486 / 207,486"));
+        assert_eq!(enospc_view.action_label, "Upgrade to fanotify…");
+        assert_eq!(
+            index_status(&enospc),
+            "Live updates paused (watch limit) | 10,000 indexed"
+        );
     }
 }

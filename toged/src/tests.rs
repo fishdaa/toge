@@ -2,9 +2,9 @@ use crate::{
     Daemon, IndexChange, IndexLock, WatchScope, apply_changes, apply_highlight_ranges,
     canonical_starts_with, discover_roots, ensure_private_dir, hand_off_to_watcher, handle_query,
     handle_request, highlight_path, index_created_path, index_excludes, init_watcher_with,
-    is_ignored_path, is_own_path, is_within_roots, mark_watcher_ready, mark_watcher_unavailable,
-    read_request, remove_deleted_path, resolve_events, status_response, stream_results,
-    term_needles, write_stream_event,
+    is_ignored_path, is_own_path, is_within_roots, mark_watcher_enospc, mark_watcher_ready,
+    mark_watcher_unavailable, read_request, remove_deleted_path, resolve_events, status_response,
+    stream_results, term_needles, write_stream_event,
 };
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
@@ -14,7 +14,7 @@ use std::{fs, io, thread};
 
 use toge_core::config::Config;
 use toge_core::index::Index;
-use toge_core::ipc::{DaemonStatus, OutputFormat, QueryRequest, Request, Response};
+use toge_core::ipc::{DaemonStatus, OutputFormat, QueryRequest, Request, Response, WatcherBackend};
 use toge_core::query::{Query, SearchMode, Sort, TextTerm};
 
 fn visible_tempdir() -> tempfile::TempDir {
@@ -845,12 +845,13 @@ fn unprivileged_fanotify_fallback_uses_inotify_and_receives_live_events() {
     let dirs = discover_roots(&config);
     let excludes = index_excludes(&config);
 
-    let mut initialized = init_watcher_with(&dirs, excludes.clone(), || {
+    let mut initialized = init_watcher_with(&dirs, excludes.clone(), None, || {
         Err(io::Error::from_raw_os_error(libc::EPERM))
     })
     .expect("EPERM from fanotify should fall back to inotify");
 
     assert!(initialized.status.is_healthy);
+    assert_eq!(initialized.status.backend, WatcherBackend::Inotify);
     assert_eq!(initialized.status.watched_dir_count, 2);
     assert_eq!(
         initialized.log_message,
@@ -870,7 +871,12 @@ fn unprivileged_fanotify_fallback_uses_inotify_and_receives_live_events() {
     };
     assert_eq!(status.status, DaemonStatus::Ready);
     assert!(status.watcher_healthy);
+    assert_eq!(status.watcher_backend, WatcherBackend::Inotify);
     assert_eq!(status.watched_dir_count, 2);
+    assert!(
+        status.watch_limit.is_some(),
+        "expected /proc/sys/fs/inotify/max_user_watches to be readable on Linux"
+    );
     assert!(
         status
             .watcher_log
@@ -902,4 +908,90 @@ fn unprivileged_fanotify_fallback_uses_inotify_and_receives_live_events() {
         indexed,
         "expected inotify fallback to index live created file {created_str}"
     );
+}
+
+#[test]
+fn inotify_init_uses_known_index_dirs_without_missing_events() {
+    use toge_core::sys::FsWatcher;
+
+    let root = visible_tempdir();
+    let nested = root.path().join("alpha").join("beta");
+    fs::create_dir_all(&nested).unwrap();
+
+    let mut index = Index::new();
+    toge_core::walker::walk(
+        root.path(),
+        &mut index,
+        &toge_core::walker::Excludes::default(),
+        false,
+    );
+    let known_dirs = index.dir_paths();
+    let dirs = vec![root.path().to_path_buf()];
+
+    let mut initialized = init_watcher_with(
+        &dirs,
+        toge_core::walker::Excludes::default(),
+        Some(&known_dirs),
+        || Err(io::Error::from_raw_os_error(libc::EPERM)),
+    )
+    .unwrap();
+
+    assert_eq!(initialized.status.backend, WatcherBackend::Inotify);
+    assert_eq!(initialized.status.watched_dir_count, 3);
+
+    let created = nested.join("fast.txt");
+    let created_str = created.to_string_lossy().into_owned();
+    fs::write(&created, b"fast").unwrap();
+
+    assert!(
+        initialized
+            .watcher
+            .wait_for_events(Duration::from_secs(2))
+            .unwrap()
+    );
+    let events = initialized.watcher.poll_events().unwrap();
+    assert!(events.iter().any(|ev| matches!(
+        ev,
+        toge_core::sys::WatchEvent::Create { path, is_dir: false } if *path == created_str
+    )));
+}
+
+#[test]
+fn mid_run_enospc_marks_watcher_unhealthy_while_keeping_queries_ready() {
+    let mut index = Index::new();
+    index.insert("/home/user/notes.txt", false);
+    let daemon = Daemon::new(index, DaemonStatus::Ready, "Indexed 1 entries");
+
+    mark_watcher_enospc(&daemon, 207_486, Some(207_486), "new subdirectory");
+
+    let status = {
+        let st = daemon.status();
+        status_response(&st, daemon.index.count())
+    };
+    assert_eq!(status.status, DaemonStatus::Ready);
+    assert!(!status.watcher_healthy);
+    assert_eq!(status.watcher_backend, WatcherBackend::Inotify);
+    assert_eq!(status.watched_dir_count, 207_486);
+    assert_eq!(status.watch_limit, Some(207_486));
+    assert!(status.status_message.contains("ENOSPC"));
+    assert!(status.status_message.contains("fanotify"));
+
+    // Queries must continue to be served while watcher is degraded.
+    let resp = handle_request(
+        Request::Query(QueryRequest {
+            id: 1,
+            raw: "notes".into(),
+            max_results: 10,
+            offset: 0,
+            format: OutputFormat::Default,
+            highlight: false,
+        }),
+        &std::env::temp_dir(),
+        &Config::default_config(),
+        &daemon,
+    );
+    let Response::Results(results) = resp else {
+        panic!("expected query results while watcher is ENOSPC-degraded, got {resp:?}");
+    };
+    assert_eq!(results.total_count, 1);
 }

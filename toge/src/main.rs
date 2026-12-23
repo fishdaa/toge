@@ -13,7 +13,8 @@ use std::time::Duration;
 use toge_core::highlight::render_ansi;
 use toge_core::ipc::{
     DaemonStatus, MAX_IPC_MESSAGE_SIZE, OutputFormat as IpcFormat, QueryRequest, Request, Response,
-    ResultRow, StatusResponse, StreamOrder, StreamQueryRequest, StreamSummary, stream_query,
+    ResultRow, StatusResponse, StreamOrder, StreamQueryRequest, StreamSummary, WatcherBackend,
+    stream_query,
 };
 use toge_core::opts::{NdlOptions, OutputFormat};
 
@@ -356,14 +357,19 @@ fn render_status_json(status: &StatusResponse) -> String {
         DaemonStatus::Ready => "ready",
         DaemonStatus::Error => "error",
     };
+    let limit_json = status
+        .watch_limit
+        .map_or_else(|| "null".to_string(), |limit| limit.to_string());
     format!(
-        "{{\"status\":\"{}\",\"ready\":{},\"message\":{},\"indexed_count\":{},\"watcher_healthy\":{},\"watched_dir_count\":{},\"build_duration_ms\":{}}}",
+        "{{\"status\":\"{}\",\"ready\":{},\"message\":{},\"indexed_count\":{},\"watcher_healthy\":{},\"watcher_backend\":\"{}\",\"watched_dir_count\":{},\"watch_limit\":{},\"build_duration_ms\":{}}}",
         name,
         status.status == DaemonStatus::Ready,
         json_string(&status.status_message),
         status.indexed_count,
         status.watcher_healthy,
+        status.watcher_backend.as_str(),
         status.watched_dir_count,
+        limit_json,
         status.build_duration_ms,
     )
 }
@@ -430,11 +436,20 @@ fn main() {
                 println!("{}", render_status_json(&s));
             }
             Ok(Response::Status(s)) => {
+                let watcher_summary = match s.watcher_backend {
+                    WatcherBackend::Inotify => match s.watch_limit {
+                        Some(limit) => format!("inotify ({}/{})", s.watched_dir_count, limit),
+                        None => format!("inotify ({} dirs)", s.watched_dir_count),
+                    },
+                    WatcherBackend::Fanotify => format!("fanotify ({} fs)", s.watched_dir_count),
+                    WatcherBackend::None => "none".to_string(),
+                };
                 println!(
-                    "Index: {} files | status: {:?} | {} | watcher healthy: {} | watched dirs: {} | watch failures: {} | overflows: {} | build time: {} ms",
+                    "Index: {} files | status: {:?} | {} | watcher: {} | watcher healthy: {} | watched dirs: {} | watch failures: {} | overflows: {} | build time: {} ms",
                     s.indexed_count,
                     s.status,
                     s.status_message,
+                    watcher_summary,
                     s.watcher_healthy,
                     s.watched_dir_count,
                     s.watch_failure_count,
@@ -442,9 +457,7 @@ fn main() {
                     s.build_duration_ms
                 );
                 if !s.watcher_healthy && s.watch_failure_count > 0 {
-                    eprintln!(
-                        "warning: live updates are unavailable because fanotify setup failed. Run `sudo setcap cap_sys_admin,cap_dac_read_search+ep <path-to-toged>` (the `toged` beside your Toge binaries, or `$(command -v toged)`), then restart Toge."
-                    );
+                    eprintln!("warning: {}", s.status_message);
                 }
             }
             Ok(_) => eprintln!("unexpected response"),

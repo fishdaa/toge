@@ -75,6 +75,8 @@ fn test_response_status_roundtrip() {
         ],
         last_updated_unix: 1_700_000_000,
         build_duration_ms: 567,
+        watcher_backend: WatcherBackend::Inotify,
+        watch_limit: Some(207_486),
     });
     let bytes = resp.encode();
     let decoded = Response::decode(&bytes).unwrap();
@@ -156,6 +158,44 @@ fn test_response_status_decode_supports_legacy_payload_without_watcher_log() {
             watcher_log: vec![],
             last_updated_unix: 1_700_000_000,
             build_duration_ms: 567,
+            watcher_backend: WatcherBackend::None,
+            watch_limit: None,
+        })
+    );
+}
+
+#[test]
+fn test_response_status_decode_supports_v2_payload_without_backend_or_limit() {
+    let message = "Indexed 42 entries";
+    let mut bytes = vec![2];
+    bytes.extend_from_slice(&42u64.to_le_bytes()); // indexed_count
+    bytes.push(DaemonStatus::Ready.to_u8());
+    bytes.extend_from_slice(&(message.len() as u64).to_le_bytes());
+    bytes.extend_from_slice(message.as_bytes());
+    bytes.push(1); // watcher_healthy
+    bytes.extend_from_slice(&5u64.to_le_bytes()); // watched_dir_count
+    bytes.extend_from_slice(&0u64.to_le_bytes()); // watch_failure_count
+    bytes.extend_from_slice(&0u64.to_le_bytes()); // watch_overflow_count
+    bytes.extend_from_slice(&0u64.to_le_bytes()); // watcher_log_count
+    bytes.extend_from_slice(&1_700_000_000u64.to_le_bytes()); // last_updated_unix
+    bytes.extend_from_slice(&10u64.to_le_bytes()); // build_duration_ms
+
+    let decoded = Response::decode(&bytes).unwrap();
+    assert_eq!(
+        decoded,
+        Response::Status(StatusResponse {
+            indexed_count: 42,
+            status: DaemonStatus::Ready,
+            status_message: message.to_string(),
+            watcher_healthy: true,
+            watched_dir_count: 5,
+            watch_failure_count: 0,
+            watch_overflow_count: 0,
+            watcher_log: vec![],
+            last_updated_unix: 1_700_000_000,
+            build_duration_ms: 10,
+            watcher_backend: WatcherBackend::None,
+            watch_limit: None,
         })
     );
 }

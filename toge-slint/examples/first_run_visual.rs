@@ -333,6 +333,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         watcher_log: Vec::new(),
         last_updated_unix: 0,
         build_duration_ms: 0,
+        watcher_backend: toge_core::ipc::WatcherBackend::None,
+        watch_limit: None,
     }));
     let stop = Arc::new(AtomicBool::new(false));
     let _daemon = spawn_mock_daemon(&sock, daemon_status.clone(), stop.clone());

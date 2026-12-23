@@ -268,28 +268,13 @@ fn apply_config_to_options(ui: &OptionsWindow, config: &toge_core::config::Confi
     ui.set_excluded_folders(string_model(config.exclude_folders.clone()));
 }
 
-fn format_live_updates_status(status: &toge_core::ipc::StatusResponse) -> (String, bool) {
-    if worker::watcher_degraded(status) {
-        (
-            "Live file updates are off — newly changed files won’t appear until reindexed."
-                .to_string(),
-            true,
-        )
-    } else if status.watcher_healthy {
-        if status.watched_dir_count > 0 {
-            (
-                format!(
-                    "Live file updates are active ({} directories watched).",
-                    status.watched_dir_count
-                ),
-                false,
-            )
-        } else {
-            ("Live file updates are active.".to_string(), false)
-        }
-    } else {
-        (crate::format::daemon_busy_status(status), false)
-    }
+fn apply_live_updates_to_options(ui: &OptionsWindow, status: &toge_core::ipc::StatusResponse) {
+    let view = crate::format::live_updates_view(status, worker::watcher_degraded(status));
+    ui.set_live_updates_status(view.status_text.into());
+    ui.set_live_updates_headroom_note(view.headroom_note.into());
+    ui.set_live_updates_degraded(view.degraded);
+    ui.set_live_updates_can_upgrade(view.can_upgrade);
+    ui.set_live_updates_action_label(view.action_label.into());
 }
 
 fn refresh_options_state(ui: &OptionsWindow) {
@@ -312,12 +297,12 @@ fn refresh_options_daemon_status(weak: slint::Weak<OptionsWindow>) {
                 return;
             }
             if let Ok(status) = result {
-                let (text, degraded) = format_live_updates_status(&status);
-                ui.set_live_updates_status(text.into());
-                ui.set_live_updates_degraded(degraded);
+                apply_live_updates_to_options(&ui, &status);
             } else {
                 ui.set_live_updates_status("Background index service is not running yet.".into());
+                ui.set_live_updates_headroom_note("".into());
                 ui.set_live_updates_degraded(false);
+                ui.set_live_updates_can_upgrade(false);
             }
         });
     });
@@ -584,6 +569,11 @@ fn enable_live_updates() {
     {
         return;
     }
+    let upgrading_from_inotify = APP.with_borrow(|app| {
+        app.options
+            .as_ref()
+            .is_some_and(OptionsWindow::get_live_updates_can_upgrade)
+    });
     APP.with_borrow(|app| {
         for entry in &app.windows {
             entry.ui.set_watcher_granting(true);
@@ -592,6 +582,7 @@ fn enable_live_updates() {
         if let Some(options) = &app.options {
             options.set_live_updates_granting(true);
             options.set_error_message("".into());
+            options.set_general_message("".into());
         }
     });
     let socket = crate::client::socket_path();
@@ -606,19 +597,48 @@ fn enable_live_updates() {
             GRANTING_LIVE_UPDATES.store(false, Ordering::Release);
             APP.with_borrow(|app| match outcome {
                 Ok(status) => {
-                    let (index_status, degraded, error) = match status {
+                    let (index_status, degraded, banner_copy, error, general_note) = match status {
                         Some(ref s) if worker::watcher_degraded(s) => (
                             Some(crate::format::index_status(s)),
                             true,
+                            Some(crate::format::watcher_banner_copy(s)),
                             "Live updates could not start. Kernel policy or container restrictions may block fanotify.",
+                            "",
                         ),
-                        Some(ref s) => (Some(crate::format::index_status(s)), false, ""),
-                        None => (None, false, ""),
+                        Some(ref s)
+                            if upgrading_from_inotify
+                                && s.watcher_backend == toge_core::ipc::WatcherBackend::Inotify =>
+                        {
+                            (
+                                Some(crate::format::index_status(s)),
+                                false,
+                                None,
+                                "Capabilities were granted, but fanotify did not activate (kernel policy or container restrictions may block fanotify). Continuing with inotify.",
+                                "",
+                            )
+                        }
+                        Some(ref s)
+                            if s.watcher_backend == toge_core::ipc::WatcherBackend::Fanotify =>
+                        {
+                            (
+                                Some(crate::format::index_status(s)),
+                                false,
+                                None,
+                                "",
+                                "Switched to fanotify live updates.",
+                            )
+                        }
+                        Some(ref s) => (Some(crate::format::index_status(s)), false, None, "", ""),
+                        None => (None, false, None, "", ""),
                     };
                     for entry in &app.windows {
                         entry.ui.set_watcher_granting(false);
                         entry.ui.set_watcher_degraded(degraded);
                         entry.ui.set_watcher_error(error.into());
+                        if let Some((ref text, ref label)) = banner_copy {
+                            entry.ui.set_watcher_banner_text(text.clone().into());
+                            entry.ui.set_watcher_action_label(label.clone().into());
+                        }
                         if let Some(ref text) = index_status {
                             entry.ui.set_index_status(text.clone().into());
                         }
@@ -630,13 +650,18 @@ fn enable_live_updates() {
                     }
                     if let Some(options) = &app.options {
                         options.set_live_updates_granting(false);
-                        options.set_live_updates_degraded(degraded);
                         options.set_error_message(error.into());
-                        let status_text = status.as_ref().map_or_else(
-                            || "Live file updates are active.".to_string(),
-                            |s| format_live_updates_status(s).0,
-                        );
-                        options.set_live_updates_status(status_text.into());
+                        if !general_note.is_empty() {
+                            options.set_general_message(general_note.into());
+                        }
+                        if let Some(ref s) = status {
+                            apply_live_updates_to_options(options, s);
+                        } else {
+                            options.set_live_updates_degraded(degraded);
+                            options.set_live_updates_can_upgrade(false);
+                            options.set_live_updates_headroom_note("".into());
+                            options.set_live_updates_status("Live file updates are active.".into());
+                        }
                     }
                 }
                 Err(error) => {

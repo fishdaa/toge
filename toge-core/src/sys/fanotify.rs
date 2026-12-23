@@ -23,9 +23,10 @@ use std::env;
 use std::ffi::{CString, OsStr, OsString, c_char, c_void};
 use std::fs;
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 // ===== FFI =====
 
@@ -153,6 +154,11 @@ impl FanotifyWatcher {
 
     pub fn fs_count(&self) -> usize {
         self.marked_count
+    }
+
+    /// Block until filesystem events are ready to read or `timeout` elapses.
+    pub fn wait_for_events(&self, timeout: Duration) -> io::Result<bool> {
+        super::poll_fd(self.fd.as_raw_fd(), timeout)
     }
 
     fn mount_point_of(path: &Path) -> io::Result<PathBuf> {
@@ -453,6 +459,12 @@ impl FanotifyWatcher {
             off += info_len;
         }
         None
+    }
+}
+
+impl AsRawFd for FanotifyWatcher {
+    fn as_raw_fd(&self) -> RawFd {
+        self.fd.as_raw_fd()
     }
 }
 
