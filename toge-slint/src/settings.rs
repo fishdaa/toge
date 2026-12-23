@@ -8,17 +8,55 @@ use toge_core::config::Config;
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
-const AUTOSTART_DESKTOP_ENTRY: &str = "\
-[Desktop Entry]
-Type=Application
-Name=Toge
-Comment=Fast local file search
-Exec=toge-slint --background
-Icon=system-search
-Terminal=false
-Categories=Utility;
-X-GNOME-Autostart-enabled=true
-";
+fn desktop_exec_arg(arg: &str) -> String {
+    let needs_quotes = arg.is_empty()
+        || arg.chars().any(|ch| {
+            ch.is_whitespace()
+                || matches!(
+                    ch,
+                    '"' | '\''
+                        | '\\'
+                        | '`'
+                        | '$'
+                        | '>'
+                        | '<'
+                        | '~'
+                        | '|'
+                        | '&'
+                        | ';'
+                        | '*'
+                        | '?'
+                        | '#'
+                        | '('
+                        | ')'
+                        | '='
+                )
+        });
+    if !needs_quotes {
+        return arg.to_string();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    for ch in arg.chars() {
+        if matches!(ch, '"' | '`' | '$' | '\\') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push('"');
+    out
+}
+
+fn autostart_desktop_entry(exe: Option<&Path>) -> String {
+    let program = exe.map_or_else(
+        || "toge-slint".to_string(),
+        |path| path.to_string_lossy().into_owned(),
+    );
+    let exec = format!("{} --background", desktop_exec_arg(&program));
+    format!(
+        "[Desktop Entry]\nType=Application\nName=Toge\nComment=Fast local file search\nExec={exec}\nIcon=toge\nTerminal=false\nCategories=Utility;\nX-GNOME-Autostart-enabled=true\n"
+    )
+}
 
 /// Base XDG configuration directory (`$XDG_CONFIG_HOME`, or `$HOME/.config`).
 pub fn xdg_config_home() -> PathBuf {
@@ -88,7 +126,8 @@ pub fn set_autostart(config_home: &Path, enabled: bool) -> io::Result<()> {
         .create_new(true)
         .open(&temp)?;
     let result = (|| {
-        file.write_all(AUTOSTART_DESKTOP_ENTRY.as_bytes())?;
+        let entry = autostart_desktop_entry(env::current_exe().ok().as_deref());
+        file.write_all(entry.as_bytes())?;
         file.sync_all()?;
         std::fs::rename(&temp, &path)
     })();
@@ -217,7 +256,7 @@ mod tests {
         let desktop = autostart_path(&config_home);
         assert!(desktop.is_file());
         let contents = std::fs::read_to_string(&desktop).unwrap();
-        assert!(contents.contains("Exec=toge-slint --background"));
+        assert!(contents.contains("Exec=") && contents.contains(" --background"));
         assert!(contents.contains("Type=Application"));
         assert!(contents.contains("Name=Toge"));
 
@@ -278,5 +317,13 @@ mod tests {
         let cfg = remove_exclude_folder(&path, "node_modules").unwrap();
         assert_eq!(cfg.exclude_folders, vec!["/srv/projects/target"]);
         assert!(remove_exclude_folder(&path, "missing").is_err());
+    }
+
+    #[test]
+    fn autostart_entry_quotes_executable_paths_with_spaces() {
+        let entry = autostart_desktop_entry(Some(Path::new("/opt/My Apps/toge-slint")));
+        assert!(entry.contains("Exec=\"/opt/My Apps/toge-slint\" --background"));
+        let plain = autostart_desktop_entry(Some(Path::new("/usr/local/bin/toge-slint")));
+        assert!(plain.contains("Exec=/usr/local/bin/toge-slint --background"));
     }
 }

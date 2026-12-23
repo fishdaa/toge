@@ -92,7 +92,7 @@ impl Config {
         let mut keyboard_shortcuts_result_list = Vec::new();
 
         for (line_no, raw) in text.lines().enumerate() {
-            let line = raw.split('#').next().unwrap_or("").trim();
+            let line = strip_toml_comment(raw).trim();
             if line.is_empty() {
                 continue;
             }
@@ -256,6 +256,53 @@ fn parse_bool(s: &str) -> Result<bool, String> {
     }
 }
 
+fn strip_toml_comment(raw: &str) -> &str {
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (idx, ch) in raw.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_quotes {
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_quotes = false;
+            }
+        } else if ch == '"' {
+            in_quotes = true;
+        } else if ch == '#' {
+            return &raw[..idx];
+        }
+    }
+    raw
+}
+
+fn unescape_toml_string(inner: &str) -> Result<String, String> {
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('\\') => out.push('\\'),
+            Some('"') => out.push('"'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => return Err("unterminated escape in string".to_string()),
+        }
+    }
+    Ok(out)
+}
+
 fn parse_string_array(s: &str) -> Result<Vec<String>, String> {
     let s = s.trim();
     if !s.starts_with('[') || !s.ends_with(']') {
@@ -263,13 +310,45 @@ fn parse_string_array(s: &str) -> Result<Vec<String>, String> {
     }
     let inner = &s[1..s.len() - 1];
     let mut out = Vec::new();
-    for item in inner.split(',') {
-        let item = item.trim();
-        if item.is_empty() {
+    let mut chars = inner.char_indices().peekable();
+    while let Some(&(start, ch)) = chars.peek() {
+        if ch.is_whitespace() || ch == ',' {
+            chars.next();
             continue;
         }
-        let item = item.trim_matches('"').to_string();
-        out.push(item);
+        if ch == '"' {
+            chars.next();
+            let content_start = start + 1;
+            let mut escaped = false;
+            let mut content_end = None;
+            for (idx, c) in chars.by_ref() {
+                if escaped {
+                    escaped = false;
+                    continue;
+                }
+                if c == '\\' {
+                    escaped = true;
+                } else if c == '"' {
+                    content_end = Some(idx);
+                    break;
+                }
+            }
+            let end = content_end.ok_or_else(|| format!("unterminated string in array: {s}"))?;
+            out.push(unescape_toml_string(&inner[content_start..end])?);
+        } else {
+            let mut end = inner.len();
+            while let Some(&(idx, c)) = chars.peek() {
+                if c == ',' {
+                    end = idx;
+                    break;
+                }
+                chars.next();
+            }
+            let item = inner[start..end].trim();
+            if !item.is_empty() {
+                out.push(item.to_string());
+            }
+        }
     }
     Ok(out)
 }
@@ -279,7 +358,7 @@ fn parse_string(s: &str) -> Result<String, String> {
     if s.len() < 2 || !s.starts_with('"') || !s.ends_with('"') {
         return Err(format!("expected string, got: {s}"));
     }
-    Ok(s[1..s.len() - 1].replace("\\\"", "\""))
+    unescape_toml_string(&s[1..s.len() - 1])
 }
 
 fn parse_keyboard_shortcuts(
@@ -310,7 +389,13 @@ fn parse_keyboard_shortcuts(
 }
 
 fn format_string(value: &str) -> String {
-    format!("\"{}\"", value.replace('"', "\\\""))
+    let escaped = value
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
+        .replace('\t', "\\t");
+    format!("\"{escaped}\"")
 }
 
 fn format_string_array(values: &[String]) -> String {

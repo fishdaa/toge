@@ -340,16 +340,22 @@ fn trigger_reindex(ui: &OptionsWindow, config_changed: bool, folder_tab: bool) {
     ui.set_reindexing(true);
     ui.set_error_message("".into());
     if folder_tab {
-        ui.set_folders_message("Saved to config.toml. Requesting reindex…".into());
+        ui.set_folders_message("Saved to config.toml. Reloading daemon…".into());
     } else if config_changed {
-        ui.set_general_message("Saved to config.toml. Requesting reindex…".into());
+        ui.set_general_message("Saved to config.toml. Reloading daemon…".into());
     } else {
         ui.set_general_message("Reindexing…".into());
     }
     let weak = ui.as_weak();
     let socket = crate::client::socket_path();
     std::thread::spawn(move || {
-        let outcome = crate::client::reindex(&socket);
+        let outcome = if config_changed {
+            crate::client::restart_daemon(&socket).map(|()| {
+                let _ = wait_for_watcher_status(&socket, Duration::from_secs(5));
+            })
+        } else {
+            crate::client::reindex(&socket)
+        };
         let _ = slint::invoke_from_event_loop(move || {
             REINDEXING.store(false, Ordering::Release);
             if let Some(ui) = weak.upgrade() {
@@ -357,7 +363,7 @@ fn trigger_reindex(ui: &OptionsWindow, config_changed: bool, folder_tab: bool) {
                 match &outcome {
                     Ok(()) => {
                         let msg = if config_changed {
-                            "Saved and reindexed. Restart toged if new config options need a reload."
+                            "Saved and reloaded daemon."
                         } else {
                             "Reindex complete."
                         };
