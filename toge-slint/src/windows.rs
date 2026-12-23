@@ -1,7 +1,7 @@
 //! Search windows. Each window has its own query, daemon session and worker;
 //! table settings and the About window are shared.
 use crate::instance::Request;
-use crate::{AboutWindow, AppWindow, OptionsWindow, preferences, shortcuts, worker};
+use crate::{AboutWindow, AppWindow, OptionsWindow, preferences, settings, shortcuts, worker};
 use slint::ComponentHandle;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 static GRANTING_LIVE_UPDATES: AtomicBool = AtomicBool::new(false);
+static REINDEXING: AtomicBool = AtomicBool::new(false);
 
 struct Entry {
     id: u64,
@@ -112,6 +113,7 @@ pub fn open() -> Result<AppWindow, slint::PlatformError> {
             .into()
     });
     ui.on_about(show_about);
+    ui.on_open_options(show_options);
     ui.on_new_window(|| handle(Request::NewWindow));
     ui.on_enable_live_updates(enable_live_updates);
     if GRANTING_LIVE_UPDATES.load(Ordering::Relaxed) {
@@ -122,6 +124,16 @@ pub fn open() -> Result<AppWindow, slint::PlatformError> {
     let id = APP.with_borrow_mut(|app| {
         app.next_id += 1;
         app.next_id
+    });
+    let weak = ui.as_weak();
+    ui.on_dismiss_window(move || {
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
+        let _ = ui.hide();
+        if !crate::tray::resident() {
+            close(id);
+        }
     });
     ui.window().on_close_requested(move || {
         close(id);
@@ -216,6 +228,7 @@ pub fn show_about() {
             Some(ui) => ui,
             None => match AboutWindow::new() {
                 Ok(ui) => {
+                    ui.set_version(concat!("v", env!("CARGO_PKG_VERSION")).into());
                     APP.with_borrow_mut(|app| app.about = Some(ui.clone_strong()));
                     ui
                 }
@@ -238,47 +251,301 @@ fn shortcut_state() -> Rc<RefCell<shortcuts::Shortcuts>> {
     })
 }
 
+fn string_model(values: Vec<String>) -> slint::ModelRc<slint::SharedString> {
+    let items: Vec<slint::SharedString> = values.into_iter().map(Into::into).collect();
+    slint::ModelRc::from(Rc::new(slint::VecModel::from(items)))
+}
+
+fn apply_config_to_options(ui: &OptionsWindow, config: &toge_core::config::Config) {
+    ui.set_index_size(config.index_size);
+    ui.set_indexed_folders(string_model(
+        config
+            .roots
+            .iter()
+            .map(|p| p.to_string_lossy().to_string())
+            .collect(),
+    ));
+    ui.set_excluded_folders(string_model(config.exclude_folders.clone()));
+}
+
+fn format_live_updates_status(status: &toge_core::ipc::StatusResponse) -> (String, bool) {
+    if worker::watcher_degraded(status) {
+        (
+            "Live file updates are off — newly changed files won’t appear until reindexed."
+                .to_string(),
+            true,
+        )
+    } else if status.watcher_healthy {
+        if status.watched_dir_count > 0 {
+            (
+                format!(
+                    "Live file updates are active ({} directories watched).",
+                    status.watched_dir_count
+                ),
+                false,
+            )
+        } else {
+            ("Live file updates are active.".to_string(), false)
+        }
+    } else {
+        (crate::format::daemon_busy_status(status), false)
+    }
+}
+
+fn refresh_options_state(ui: &OptionsWindow) {
+    ui.set_autostart_enabled(settings::autostart_enabled(&settings::xdg_config_home()));
+    match settings::load_config(&settings::config_path()) {
+        Ok(config) => apply_config_to_options(ui, &config),
+        Err(error) => ui.set_error_message(format!("Could not load config.toml: {error}").into()),
+    }
+    ui.set_live_updates_granting(GRANTING_LIVE_UPDATES.load(Ordering::Relaxed));
+    ui.set_reindexing(REINDEXING.load(Ordering::Relaxed));
+    refresh_options_daemon_status(ui.as_weak());
+}
+
+fn refresh_options_daemon_status(weak: slint::Weak<OptionsWindow>) {
+    let socket = crate::client::socket_path();
+    std::thread::spawn(move || {
+        let result = crate::client::status(&socket);
+        let _ = weak.upgrade_in_event_loop(move |ui| {
+            if GRANTING_LIVE_UPDATES.load(Ordering::Relaxed) {
+                return;
+            }
+            if let Ok(status) = result {
+                let (text, degraded) = format_live_updates_status(&status);
+                ui.set_live_updates_status(text.into());
+                ui.set_live_updates_degraded(degraded);
+            } else {
+                ui.set_live_updates_status("Background index service is not running yet.".into());
+                ui.set_live_updates_degraded(false);
+            }
+        });
+    });
+}
+
+fn trigger_reindex(ui: &OptionsWindow, config_changed: bool, folder_tab: bool) {
+    if REINDEXING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        if folder_tab {
+            ui.set_folders_message(
+                "Saved to config.toml. A reindex is already in progress.".into(),
+            );
+        } else {
+            ui.set_general_message("A reindex is already in progress.".into());
+        }
+        return;
+    }
+    ui.set_reindexing(true);
+    ui.set_error_message("".into());
+    if folder_tab {
+        ui.set_folders_message("Saved to config.toml. Requesting reindex…".into());
+    } else if config_changed {
+        ui.set_general_message("Saved to config.toml. Requesting reindex…".into());
+    } else {
+        ui.set_general_message("Reindexing…".into());
+    }
+    let weak = ui.as_weak();
+    let socket = crate::client::socket_path();
+    std::thread::spawn(move || {
+        let outcome = crate::client::reindex(&socket);
+        let _ = slint::invoke_from_event_loop(move || {
+            REINDEXING.store(false, Ordering::Release);
+            if let Some(ui) = weak.upgrade() {
+                ui.set_reindexing(false);
+                match &outcome {
+                    Ok(()) => {
+                        let msg = if config_changed {
+                            "Saved and reindexed. Restart toged if new config options need a reload."
+                        } else {
+                            "Reindex complete."
+                        };
+                        if folder_tab {
+                            ui.set_folders_message(msg.into());
+                        } else {
+                            ui.set_general_message(msg.into());
+                        }
+                        refresh_options_daemon_status(ui.as_weak());
+                    }
+                    Err(error) if config_changed && crate::client::daemon_unavailable(error) => {
+                        let msg =
+                            "Saved to config.toml. Changes will apply next time toged starts.";
+                        if folder_tab {
+                            ui.set_folders_message(msg.into());
+                        } else {
+                            ui.set_general_message(msg.into());
+                        }
+                    }
+                    Err(error) => {
+                        ui.set_error_message(format!("Reindex failed: {error}").into());
+                        if folder_tab {
+                            ui.set_folders_message("Saved to config.toml.".into());
+                        } else {
+                            ui.set_general_message("".into());
+                        }
+                    }
+                }
+            }
+            if outcome.is_ok() {
+                APP.with_borrow(|app| {
+                    for entry in &app.windows {
+                        entry
+                            .mailbox
+                            .submit(entry.ui.get_query_text().to_string(), true);
+                    }
+                });
+            }
+        });
+    });
+}
+
+/// Build and wire an [`OptionsWindow`] (used both by [`show_options`] and visual tests).
+pub fn create_options_window() -> Result<OptionsWindow, slint::PlatformError> {
+    let ui = OptionsWindow::new()?;
+    let state = shortcut_state();
+    ui.set_shortcuts(slint::ModelRc::from(Rc::new(slint::VecModel::from(
+        state.borrow().rows(),
+    ))));
+    ui.set_global_status(crate::global_shortcuts::status().into());
+    refresh_options_state(&ui);
+
+    let weak = ui.as_weak();
+    ui.on_toggle_autostart(move |enabled| {
+        let Some(ui) = weak.upgrade() else { return };
+        match settings::set_autostart(&settings::xdg_config_home(), enabled) {
+            Ok(()) => {
+                ui.set_error_message("".into());
+                ui.set_general_message(
+                    if enabled {
+                        "Enabled start on login (toge-slint --background)."
+                    } else {
+                        "Disabled start on login."
+                    }
+                    .into(),
+                );
+            }
+            Err(error) => {
+                ui.set_autostart_enabled(!enabled);
+                ui.set_error_message(format!("Could not update autostart: {error}").into());
+            }
+        }
+    });
+
+    let weak = ui.as_weak();
+    ui.on_toggle_index_size(move |enabled| {
+        let Some(ui) = weak.upgrade() else { return };
+        match settings::set_index_size(&settings::config_path(), enabled) {
+            Ok(config) => {
+                apply_config_to_options(&ui, &config);
+                trigger_reindex(&ui, true, false);
+            }
+            Err(error) => {
+                ui.set_index_size(!enabled);
+                ui.set_error_message(format!("Could not save config.toml: {error}").into());
+            }
+        }
+    });
+
+    ui.on_enable_live_updates(enable_live_updates);
+
+    let weak = ui.as_weak();
+    ui.on_reindex_now(move || {
+        if let Some(ui) = weak.upgrade() {
+            trigger_reindex(&ui, false, false);
+        }
+    });
+
+    let weak = ui.as_weak();
+    ui.on_add_indexed_folder(move |folder| {
+        let Some(ui) = weak.upgrade() else { return };
+        match settings::add_root(&settings::config_path(), &folder) {
+            Ok(config) => {
+                ui.set_new_indexed_folder("".into());
+                apply_config_to_options(&ui, &config);
+                trigger_reindex(&ui, true, true);
+            }
+            Err(error) => ui.set_error_message(error.into()),
+        }
+    });
+
+    let weak = ui.as_weak();
+    ui.on_remove_indexed_folder(move |folder| {
+        let Some(ui) = weak.upgrade() else { return };
+        match settings::remove_root(&settings::config_path(), &folder) {
+            Ok(config) => {
+                apply_config_to_options(&ui, &config);
+                trigger_reindex(&ui, true, true);
+            }
+            Err(error) => ui.set_error_message(error.into()),
+        }
+    });
+
+    let weak = ui.as_weak();
+    ui.on_add_excluded_folder(move |folder| {
+        let Some(ui) = weak.upgrade() else { return };
+        match settings::add_exclude_folder(&settings::config_path(), &folder) {
+            Ok(config) => {
+                ui.set_new_excluded_folder("".into());
+                apply_config_to_options(&ui, &config);
+                trigger_reindex(&ui, true, true);
+            }
+            Err(error) => ui.set_error_message(error.into()),
+        }
+    });
+
+    let weak = ui.as_weak();
+    ui.on_remove_excluded_folder(move |folder| {
+        let Some(ui) = weak.upgrade() else { return };
+        match settings::remove_exclude_folder(&settings::config_path(), &folder) {
+            Ok(config) => {
+                apply_config_to_options(&ui, &config);
+                trigger_reindex(&ui, true, true);
+            }
+            Err(error) => ui.set_error_message(error.into()),
+        }
+    });
+
+    let weak = ui.as_weak();
+    let clear_state = state.clone();
+    ui.on_save_shortcut(move |id, binding| {
+        if let Some(ui) = weak.upgrade() {
+            update_shortcut(&ui, &clear_state, &id, &binding);
+        }
+    });
+    let weak = ui.as_weak();
+    ui.on_record_shortcut(move |id, text, control, alt, shift, meta| {
+        let Some(ui) = weak.upgrade() else {
+            return false;
+        };
+        let Some(chord) = shortcuts::Chord::from_event(&text, control, alt, shift, meta) else {
+            return false;
+        };
+        update_shortcut(&ui, &state, &id, &chord.display())
+    });
+    ui.window().on_close_requested(|| {
+        slint::Timer::single_shot(std::time::Duration::ZERO, || {
+            if count() == 0 && !crate::tray::resident() {
+                let _ = slint::quit_event_loop();
+            }
+        });
+        slint::CloseRequestResponse::HideWindow
+    });
+    Ok(ui)
+}
+
 pub fn show_options() {
     let options = match APP.with_borrow(|app| {
         app.options
             .as_ref()
             .map(slint::ComponentHandle::clone_strong)
     }) {
-        Some(ui) => ui,
-        None => match OptionsWindow::new() {
+        Some(ui) => {
+            refresh_options_state(&ui);
+            ui
+        }
+        None => match create_options_window() {
             Ok(ui) => {
-                let state = shortcut_state();
-                ui.set_shortcuts(slint::ModelRc::from(Rc::new(slint::VecModel::from(
-                    state.borrow().rows(),
-                ))));
-                ui.set_global_status(crate::global_shortcuts::status().into());
-                let weak = ui.as_weak();
-                let clear_state = state.clone();
-                ui.on_save_shortcut(move |id, binding| {
-                    if let Some(ui) = weak.upgrade() {
-                        update_shortcut(&ui, &clear_state, &id, &binding);
-                    }
-                });
-                let weak = ui.as_weak();
-                ui.on_record_shortcut(move |id, text, control, alt, shift, meta| {
-                    let Some(ui) = weak.upgrade() else {
-                        return false;
-                    };
-                    let Some(chord) =
-                        shortcuts::Chord::from_event(&text, control, alt, shift, meta)
-                    else {
-                        return false;
-                    };
-                    update_shortcut(&ui, &state, &id, &chord.display())
-                });
-                ui.window().on_close_requested(|| {
-                    slint::Timer::single_shot(std::time::Duration::ZERO, || {
-                        if count() == 0 && !crate::tray::resident() {
-                            let _ = slint::quit_event_loop();
-                        }
-                    });
-                    slint::CloseRequestResponse::HideWindow
-                });
                 APP.with_borrow_mut(|app| app.options = Some(ui.clone_strong()));
                 ui
             }
@@ -316,6 +583,10 @@ fn enable_live_updates() {
             entry.ui.set_watcher_granting(true);
             entry.ui.set_watcher_error("".into());
         }
+        if let Some(options) = &app.options {
+            options.set_live_updates_granting(true);
+            options.set_error_message("".into());
+        }
     });
     let socket = crate::client::socket_path();
     std::thread::spawn(move || {
@@ -351,12 +622,26 @@ fn enable_live_updates() {
                             .mailbox
                             .submit(entry.ui.get_query_text().to_string(), true);
                     }
+                    if let Some(options) = &app.options {
+                        options.set_live_updates_granting(false);
+                        options.set_live_updates_degraded(degraded);
+                        options.set_error_message(error.into());
+                        let status_text = status.as_ref().map_or_else(
+                            || "Live file updates are active.".to_string(),
+                            |s| format_live_updates_status(s).0,
+                        );
+                        options.set_live_updates_status(status_text.into());
+                    }
                 }
                 Err(error) => {
                     let message = error.to_string();
                     for entry in &app.windows {
                         entry.ui.set_watcher_granting(false);
                         entry.ui.set_watcher_error(message.clone().into());
+                    }
+                    if let Some(options) = &app.options {
+                        options.set_live_updates_granting(false);
+                        options.set_error_message(message.into());
                     }
                 }
             });

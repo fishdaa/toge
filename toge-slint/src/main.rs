@@ -10,6 +10,7 @@ mod model;
 mod preferences;
 mod preview;
 mod search_controls;
+mod settings;
 mod shortcuts;
 mod tray;
 mod windows;

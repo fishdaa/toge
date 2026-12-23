@@ -25,6 +25,8 @@ mod preferences;
 mod preview;
 #[path = "../src/search_controls.rs"]
 mod search_controls;
+#[path = "../src/settings.rs"]
+mod settings;
 #[path = "../src/shortcuts.rs"]
 mod shortcuts;
 #[path = "../src/tray.rs"]
