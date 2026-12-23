@@ -6,6 +6,14 @@ The format is based on Keep a Changelog and the project follows Semantic Version
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-23
+
+### Added
+
+- feat(ui): activity rail, inline search options, filter pills and resizable preview (#77)
+- refactor(ui): modular Slint UI, semantic theme tokens and SVG icons (#76)
+
+
 ## [0.4.0] - 2026-12-23
 
 ### Added
@@ -281,7 +289,8 @@ This version was released without a Git tag.
 - Initial public workspace structure for `needle-core`, `needled`, and `ndl`
 - Initial open source project scaffolding
 
-[Unreleased]: https://github.com/fishdaa/toge/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/fishdaa/toge/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/fishdaa/toge/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/fishdaa/toge/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/fishdaa/toge/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/fishdaa/toge/compare/v0.2.5...v0.3.0
