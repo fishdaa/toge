@@ -43,7 +43,7 @@ mod windows;
 mod worker;
 slint::include_modules!();
 
-use slint::ComponentHandle;
+use slint::{ComponentHandle, Model};
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -285,11 +285,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     app.show()?;
     app.invoke_select_row(0);
 
+    let initial_system_dark = options.global::<Theme>().get_is_dark();
     let options_weak = options.as_weak();
     let app_weak = app.as_weak();
     let step = Rc::new(Cell::new(0u32));
     let light_options_luma = Rc::new(Cell::new(0.0f64));
     let light_app_luma = Rc::new(Cell::new(0.0f64));
+    let light_token_color = Rc::new(Cell::new(slint::Color::default()));
     let timer = slint::Timer::default();
     let sample_dir = sample.parent().unwrap().to_path_buf();
     let _keep_temp = temp;
@@ -355,6 +357,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     // Wait one extra tick so async syntax-highlighted preview finishes.
                 }
                 4 => {
+                    assert!(app.get_preview_text_ready(), "Light code preview should be ready");
+                    let light_line = app.get_preview_text().row_data(1).expect("line 2");
+                    let light_tok = light_line.tokens.row_data(0).expect("token 0");
+                    light_token_color.set(light_tok.color);
+                    // Enable Wrap explicitly and verify theme switching preserves it.
+                    app.set_preview_wrap(true);
                     light_app_luma.set(offscreen::last_luma());
                     // Stage 4: Switch AppWindow to Dark theme -> triggers preview-dark re-render.
                     options.set_theme_index(preferences::Theme::Dark.index());
@@ -370,11 +378,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         light_app_luma.get(),
                         dark_app_luma
                     );
-                    // Stage 6: Switch back to System and verify persistence.
+                    assert!(app.get_preview_text_ready(), "Dark code preview should be ready");
+                    assert!(app.get_preview_wrap(), "theme switch should preserve Wrap");
+                    let dark_line = app.get_preview_text().row_data(1).expect("line 2");
+                    let dark_tok = dark_line.tokens.row_data(0).expect("token 0");
+                    assert_ne!(
+                        light_token_color.get(),
+                        dark_tok.color,
+                        "syntax-highlighted preview token color should change between Light and Dark"
+                    );
+                    // Stage 6: Switch back to System and verify persistence + effective palette.
                     offscreen::set_active(0, WIDTH, HEIGHT);
                     options.set_theme_index(preferences::Theme::System.index());
                     options.invoke_theme_changed(preferences::Theme::System.index());
                     preferences::apply_theme(&app, preferences::Theme::System);
+                    assert_eq!(
+                        options.global::<Theme>().get_is_dark(),
+                        initial_system_dark,
+                        "returning to System should restore initial desktop palette"
+                    );
                     assert_eq!(
                         preferences::UiState::load(&preferences::path())
                             .unwrap()

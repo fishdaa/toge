@@ -450,7 +450,11 @@ pub fn create_options_window() -> Result<OptionsWindow, slint::PlatformError> {
                 ui.set_general_message(format!("Theme set to {}.", theme.label()).into());
             }
             Err(error) => {
-                ui.set_error_message(format!("Could not save theme setting: {error}").into());
+                ui.set_general_message("".into());
+                ui.set_error_message(
+                    format!("Theme applied for this session, but could not be saved: {error}")
+                        .into(),
+                );
             }
         }
     });

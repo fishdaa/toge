@@ -709,10 +709,9 @@ export component AppWindow inherits Window {
     in property <bool> preview-audio-active: false;
     in property <string> preview-audio-details;
     out property <bool> preview-dark: Theme.is-dark;
+    callback preview-theme-changed();
     changed preview-dark => {
-        if (root.selected-preview-path != "" && !root.preview-pdf-active && !root.preview-video-active && !root.preview-audio-active && !root.preview-ready) {
-            root.preview-requested(root.selected-preview-path, 1);
-        }
+        root.preview-theme-changed();
     }
     in-out property <bool> preview-wrap: true;
     in property <string> preview-message: "Select a file";

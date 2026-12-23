@@ -44,6 +44,7 @@ struct Request {
     serial: u64,
     width: u32,
     dark: bool,
+    preserve_wrap: bool,
 }
 
 enum Preview {
@@ -60,7 +61,11 @@ enum Preview {
         next: Option<PdfPage>,
     },
     Text(String),
-    FormattedText(text::TextPreview),
+    FormattedText {
+        contents: text::TextPreview,
+        dark: bool,
+        preserve_wrap: bool,
+    },
     Audio {
         pixels: Option<Pixels>,
         details: String,
@@ -200,14 +205,24 @@ fn publish(
                 ui.set_preview_ready(true);
                 ui.set_preview_message("".into());
             }
-            Ok(Preview::FormattedText(contents)) => {
+            Ok(Preview::FormattedText {
+                contents,
+                dark,
+                preserve_wrap,
+            }) => {
+                if ui.get_preview_dark() != dark {
+                    ui.invoke_preview_theme_changed();
+                    return;
+                }
                 ui.set_preview_ready(false);
                 ui.set_preview_image(slint::Image::default());
                 ui.set_preview_font_family(contents.font.into());
                 ui.set_preview_copy_text(contents.source.into());
                 ui.set_preview_text_columns(contents.columns);
                 ui.set_preview_text_label(contents.label.into());
-                ui.set_preview_wrap(contents.wrap);
+                if !preserve_wrap {
+                    ui.set_preview_wrap(contents.wrap);
+                }
                 ui.set_preview_text(text::model(contents.lines));
                 ui.set_preview_text_ready(true);
                 ui.set_preview_message("".into());
@@ -318,13 +333,17 @@ pub fn connect(ui: &crate::AppWindow) {
             }
             let result = load(&request.path, request.page, request.serial, &worker_serial);
             let result = result.map(|preview| match preview {
-                Preview::Text(contents) => Preview::FormattedText(text::prepare(
-                    &contents,
-                    Path::new(&request.path),
-                    request.dark,
-                    request.serial,
-                    &worker_serial,
-                )),
+                Preview::Text(contents) => Preview::FormattedText {
+                    contents: text::prepare(
+                        &contents,
+                        Path::new(&request.path),
+                        request.dark,
+                        request.serial,
+                        &worker_serial,
+                    ),
+                    dark: request.dark,
+                    preserve_wrap: request.preserve_wrap,
+                },
                 other => other,
             });
             if worker_serial.load(Ordering::Acquire) != request.serial {
@@ -356,6 +375,34 @@ pub fn connect(ui: &crate::AppWindow) {
             .into(),
         );
     });
+    let current_path = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+    let weak_theme = ui.as_weak();
+    let serial_theme = serial.clone();
+    let pending_theme = pending.clone();
+    let send_theme = send.clone();
+    let theme_path = current_path.clone();
+    ui.on_preview_theme_changed(move || {
+        let Some(ui) = weak_theme.upgrade() else {
+            return;
+        };
+        let path = theme_path.borrow().clone();
+        if path.is_empty()
+            || !matches!(kind(&path), Kind::Text | Kind::Document | Kind::Spreadsheet)
+        {
+            return;
+        }
+        let id = serial_theme.fetch_add(1, Ordering::AcqRel) + 1;
+        pending_theme.lock().unwrap().take();
+        let _ = send_theme.send(Request {
+            path,
+            page: 1,
+            serial: id,
+            width: pdf_width(&ui),
+            dark: ui.get_preview_dark(),
+            preserve_wrap: true,
+        });
+    });
+
     let send_resize = send.clone();
     let serial_resize = serial.clone();
     let pending_resize = pending.clone();
@@ -365,6 +412,7 @@ pub fn connect(ui: &crate::AppWindow) {
     let cancel_on_drop = CancelOnDrop(serial.clone());
     let weak = ui.as_weak();
     ui.on_preview_requested(move |path, page| {
+        *current_path.borrow_mut() = path.to_string();
         let _keep_alive = &cancel_on_drop;
         let Some(ui) = weak.upgrade() else { return };
         let id = serial.fetch_add(1, Ordering::AcqRel) + 1;
@@ -420,6 +468,7 @@ pub fn connect(ui: &crate::AppWindow) {
                     serial: id,
                     width: pdf_width(&ui),
                     dark: ui.get_preview_dark(),
+                    preserve_wrap: false,
                 });
             }
         }
@@ -448,6 +497,7 @@ pub fn connect(ui: &crate::AppWindow) {
             serial: id,
             width: pdf_width(&ui),
             dark: ui.get_preview_dark(),
+            preserve_wrap: false,
         });
     });
     let weak = ui.as_weak();
@@ -464,6 +514,7 @@ pub fn connect(ui: &crate::AppWindow) {
             serial: id,
             width: pdf_width(&ui),
             dark: ui.get_preview_dark(),
+            preserve_wrap: false,
         });
     });
 }
@@ -1805,6 +1856,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn formatted_text_reformats_when_theme_changes_and_preserves_wrap() {
+        let light = text::prepare(
+            "pub fn demo() {}",
+            Path::new("demo.rs"),
+            false,
+            1,
+            &AtomicU64::new(1),
+        );
+        let dark = text::prepare(
+            "pub fn demo() {}",
+            Path::new("demo.rs"),
+            true,
+            1,
+            &AtomicU64::new(1),
+        );
+        let light_colors: Vec<_> = light.lines[0].tokens.iter().map(|t| t.color).collect();
+        let dark_colors: Vec<_> = dark.lines[0].tokens.iter().map(|t| t.color).collect();
+        assert_ne!(light_colors, dark_colors);
+
+        let sheet_light = text::prepare(
+            "ColA\tColB\n1\t2",
+            Path::new("sheet.xlsx"),
+            false,
+            1,
+            &AtomicU64::new(1),
+        );
+        let sheet_dark = text::prepare(
+            "ColA\tColB\n1\t2",
+            Path::new("sheet.xlsx"),
+            true,
+            1,
+            &AtomicU64::new(1),
+        );
+        assert!(!sheet_light.wrap);
+        assert_ne!(
+            sheet_light.lines[0].tokens[0].color,
+            sheet_dark.lines[0].tokens[0].color
+        );
+    }
+
+    #[test]
     fn common_formats_are_classified() {
         for name in [
             "photo.BMP",
@@ -1923,6 +2015,7 @@ mod tests {
             serial: 1,
             width: 300,
             dark: false,
+            preserve_wrap: false,
         };
         let mut seen = Vec::new();
         let mut poster_seen = false;
@@ -2086,6 +2179,7 @@ mod tests {
             serial: 1,
             width: 248,
             dark: false,
+            preserve_wrap: false,
         };
         stream_pdf_preview(&request, &serial, &mut cache, |preview| {
             let Preview::Pdf { current, next, .. } = preview else {
