@@ -1,12 +1,42 @@
 import { LineEdit, Button, CheckBox, ComboBox, ScrollView, Spinner } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { ShortcutEntry, DiagnosticSection } from "types.slint";
-import { OptionsTab, ShortcutRow, CommandRow, DiagnosticLine } from "components.slint";
+import { OptionsTab, PageHeading, HintText, Card, StatusPill, ShortcutRow, CommandRow, DiagnosticLine } from "components.slint";
+
+// A configured folder that can be removed.
+component FolderRow {
+    in property <string> folder;
+    callback removed();
+    HorizontalLayout {
+        spacing: 8px;
+        Image {
+            y: (parent.height - self.height) / 2;
+            width: 16px; height: 16px;
+            source: @image-url("icons/folder.svg");
+            colorize: Theme.accent;
+            accessible-role: none;
+        }
+        Text {
+            horizontal-stretch: 1;
+            text: root.folder;
+            font-size: 13px;
+            color: Theme.text;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        Button {
+            text: "Remove";
+            width: 76px;
+            accessible-label: "Remove " + root.folder;
+            clicked => { root.removed(); }
+        }
+    }
+}
 
 export component OptionsWindow inherits Window {
     title: "Toge — Options";
-    preferred-width: 660px; preferred-height: 550px;
-    min-width: 500px; min-height: 400px;
+    preferred-width: 760px; preferred-height: 580px;
+    min-width: 640px; min-height: 400px;
     background: Theme.canvas;
     in-out property <int> active-tab: 0;
     // General
@@ -16,6 +46,7 @@ export component OptionsWindow inherits Window {
     in-out property <bool> index-size: true;
     in property <string> live-updates-status: "Checking…";
     in property <string> live-updates-headroom-note: "";
+    in property <bool> live-updates-active: false;
     in property <bool> live-updates-degraded: false;
     in property <bool> live-updates-can-upgrade: false;
     in property <bool> live-updates-granting: false;
@@ -77,464 +108,421 @@ export component OptionsWindow inherits Window {
             }
             return accept;
         }
-        VerticalLayout {
-            padding: 20px; spacing: 14px;
-            HorizontalLayout {
-                spacing: 6px;
-                OptionsTab {
-                    label: "General";
-                    active: root.active-tab == 0;
-                    clicked => { root.recording-id = ""; root.error-message = ""; root.active-tab = 0; }
-                }
-                OptionsTab {
-                    label: "Folders";
-                    active: root.active-tab == 1;
-                    clicked => { root.recording-id = ""; root.error-message = ""; root.active-tab = 1; }
-                }
-                OptionsTab {
-                    label: "Shortcuts";
-                    active: root.active-tab == 2;
-                    clicked => { root.error-message = ""; root.active-tab = 2; }
-                }
-                OptionsTab {
-                    label: "Diagnostics";
-                    active: root.active-tab == 3;
-                    clicked => {
-                        root.recording-id = "";
-                        root.error-message = "";
-                        root.active-tab = 3;
-                        root.refresh-diagnostics(false);
-                    }
-                }
-                Rectangle { horizontal-stretch: 1; }
-            }
-            Rectangle { height: 1px; background: Theme.divider; }
-
-            if root.active-tab == 0: ScrollView {
-                vertical-stretch: 1;
-                viewport-width: self.visible-width;
+        HorizontalLayout {
+            Rectangle {
+                width: 164px;
+                background: Theme.surface;
                 VerticalLayout {
-                    spacing: 16px;
-                    padding-right: 12px;
-                    VerticalLayout {
-                        spacing: 8px;
-                        Text { text: "Appearance"; font-size: 16px; font-weight: 700; color: Theme.text; }
-                        HorizontalLayout {
-                            spacing: 12px;
-                            Text {
-                                text: "Theme";
-                                color: Theme.text;
-                                vertical-alignment: center;
-                            }
-                            ComboBox {
-                                width: 160px;
-                                model: ["System", "Light", "Dark"];
-                                current-index <=> root.theme-index;
-                                selected(_) => { root.theme-changed(self.current-index); }
-                            }
-                            Rectangle { horizontal-stretch: 1; }
-                        }
-                        Text {
-                            text: "Follows your desktop theme when set to System.";
-                            font-size: 12px;
-                            color: Theme.text-secondary;
-                            wrap: word-wrap;
-                        }
+                    padding: 8px; padding-top: 12px; padding-right: 9px;
+                    spacing: 4px;
+                    alignment: start;
+                    accessible-role: tab-list;
+                    accessible-label: "Options pages";
+                    OptionsTab {
+                        label: "General";
+                        icon: @image-url("icons/sliders.svg");
+                        active: root.active-tab == 0;
+                        clicked => { root.recording-id = ""; root.error-message = ""; root.active-tab = 0; }
                     }
-                    Rectangle { height: 1px; background: Theme.divider; }
-                    VerticalLayout {
-                        spacing: 8px;
-                        Text { text: "Search window"; font-size: 16px; font-weight: 700; color: Theme.text; }
-                        CheckBox {
-                            text: "Hide window after opening a result";
-                            checked <=> root.hide-on-open;
-                            toggled => { root.toggle-hide-on-open(self.checked); }
-                        }
-                        Text {
-                            text: "Use Toge as a quick launcher: open it with a shortcut, pick a result, and it gets out of the way. Without a tray icon the window closes instead.";
-                            font-size: 12px;
-                            color: Theme.text-secondary;
-                            wrap: word-wrap;
-                        }
+                    OptionsTab {
+                        label: "Folders";
+                        icon: @image-url("icons/folder.svg");
+                        active: root.active-tab == 1;
+                        clicked => { root.recording-id = ""; root.error-message = ""; root.active-tab = 1; }
                     }
-                    Rectangle { height: 1px; background: Theme.divider; }
-                    VerticalLayout {
-                        spacing: 8px;
-                        Text { text: "Startup & indexing"; font-size: 16px; font-weight: 700; color: Theme.text; }
-                        CheckBox {
-                            text: "Start on login (background tray & hotkeys)";
-                            checked <=> root.autostart-enabled;
-                            toggled => { root.toggle-autostart(self.checked); }
-                        }
-                        CheckBox {
-                            text: "Index file sizes";
-                            checked <=> root.index-size;
-                            toggled => { root.toggle-index-size(self.checked); }
-                        }
-                        Text {
-                            text: "Storing file sizes enables size: filters and total size summaries. Changing this writes config.toml.";
-                            font-size: 12px;
-                            color: Theme.text-secondary;
-                            wrap: word-wrap;
-                        }
+                    OptionsTab {
+                        label: "Shortcuts";
+                        icon: @image-url("icons/keyboard.svg");
+                        active: root.active-tab == 2;
+                        clicked => { root.error-message = ""; root.active-tab = 2; }
                     }
-                    Rectangle { height: 1px; background: Theme.divider; }
-                    VerticalLayout {
-                        spacing: 8px;
-                        Text { text: "Live file updates"; font-size: 16px; font-weight: 700; color: Theme.text; }
-                        Text {
-                            text: root.live-updates-granting
-                                ? "Waiting for system approval and restarting the index service…"
-                                : root.live-updates-status;
-                            color: Theme.text;
-                            wrap: word-wrap;
-                        }
-                        if !root.live-updates-granting && root.live-updates-headroom-note != "": Rectangle {
-                            background: Theme.status-warn-bg;
-                            border-radius: Theme.radius-md;
-                            HorizontalLayout {
-                                padding-left: 10px; padding-right: 10px;
-                                padding-top: 6px; padding-bottom: 6px;
-                                Text {
-                                    text: root.live-updates-headroom-note;
-                                    font-size: 12px;
-                                    color: Theme.text;
-                                    wrap: word-wrap;
-                                }
-                            }
-                        }
-                        if root.live-updates-degraded || root.live-updates-can-upgrade || root.live-updates-granting: HorizontalLayout {
-                            spacing: 10px;
-                            if root.live-updates-granting: Spinner {
-                                width: 16px; height: 16px;
-                                y: (parent.height - self.height) / 2;
-                                indeterminate: true;
-                            }
-                            Button {
-                                text: root.live-updates-granting
-                                    ? (root.live-updates-can-upgrade ? "Upgrading…" : "Enabling…")
-                                    : root.live-updates-action-label;
-                                enabled: !root.live-updates-granting;
-                                clicked => { root.enable-live-updates(); }
-                            }
-                            Rectangle { horizontal-stretch: 1; }
-                        }
-                        if root.live-updates-can-upgrade && !root.live-updates-granting: Text {
-                            text: "fanotify watches entire filesystems with a single kernel mark, removing the per-directory inotify watch limit.";
-                            font-size: 12px;
-                            color: Theme.text-secondary;
-                            wrap: word-wrap;
-                        }
-                    }
-                    Rectangle { height: 1px; background: Theme.divider; }
-                    VerticalLayout {
-                        spacing: 8px;
-                        Text { text: "Index maintenance"; font-size: 16px; font-weight: 700; color: Theme.text; }
-                        Text {
-                            text: "Rebuild the full file index from disk immediately.";
-                            font-size: 12px;
-                            color: Theme.text-secondary;
-                            wrap: word-wrap;
-                        }
-                        HorizontalLayout {
-                            spacing: 10px;
-                            if root.reindexing: Spinner {
-                                width: 16px; height: 16px;
-                                y: (parent.height - self.height) / 2;
-                                indeterminate: true;
-                            }
-                            Button {
-                                text: root.reindexing ? "Reindexing…" : "Reindex now";
-                                enabled: !root.reindexing;
-                                clicked => { root.reindex-now(); }
-                            }
-                            Rectangle { horizontal-stretch: 1; }
-                        }
-                    }
-                    if root.general-message != "": Text {
-                        text: root.general-message;
-                        font-size: 12px;
-                        color: Theme.text-secondary;
-                        wrap: word-wrap;
-                    }
-                }
-            }
-
-            if root.active-tab == 1: ScrollView {
-                vertical-stretch: 1;
-                viewport-width: self.visible-width;
-                VerticalLayout {
-                    spacing: 16px;
-                    padding-right: 12px;
-                    VerticalLayout {
-                        spacing: 8px;
-                        Text { text: "Indexed folders"; font-size: 16px; font-weight: 700; color: Theme.text; }
-                        Text {
-                            text: "Root directories scanned by Toge (saved to config.toml).";
-                            font-size: 12px;
-                            color: Theme.text-secondary;
-                            wrap: word-wrap;
-                        }
-                        HorizontalLayout {
-                            spacing: 8px;
-                            LineEdit {
-                                horizontal-stretch: 1;
-                                placeholder-text: "/path/to/folder";
-                                text <=> root.new-indexed-folder;
-                                accepted(text) => { root.add-indexed-folder(text); }
-                            }
-                            Button {
-                                text: "Add";
-                                width: 76px;
-                                enabled: root.new-indexed-folder != "";
-                                clicked => { root.add-indexed-folder(root.new-indexed-folder); }
-                            }
-                        }
-                        if root.indexed-folders.length == 0: Text {
-                            text: "No explicit roots configured (uses default auto-detected root).";
-                            font-size: 12px;
-                            color: Theme.text-muted;
-                            wrap: word-wrap;
-                        }
-                        for folder in root.indexed-folders: HorizontalLayout {
-                            spacing: 8px;
-                            Text {
-                                horizontal-stretch: 1;
-                                text: folder;
-                                font-size: 13px;
-                                color: Theme.text;
-                                vertical-alignment: center;
-                                overflow: elide;
-                            }
-                            Button {
-                                text: "Remove";
-                                width: 76px;
-                                clicked => { root.remove-indexed-folder(folder); }
-                            }
-                        }
-                    }
-                    Rectangle { height: 1px; background: Theme.divider; }
-                    VerticalLayout {
-                        spacing: 8px;
-                        Text { text: "Excluded folders"; font-size: 16px; font-weight: 700; color: Theme.text; }
-                        Text {
-                            text: "Folder names or paths skipped while indexing (for example, node_modules or /home/user/tmp).";
-                            font-size: 12px;
-                            color: Theme.text-secondary;
-                            wrap: word-wrap;
-                        }
-                        HorizontalLayout {
-                            spacing: 8px;
-                            LineEdit {
-                                horizontal-stretch: 1;
-                                placeholder-text: "Folder name or path";
-                                text <=> root.new-excluded-folder;
-                                accepted(text) => { root.add-excluded-folder(text); }
-                            }
-                            Button {
-                                text: "Add";
-                                width: 76px;
-                                enabled: root.new-excluded-folder != "";
-                                clicked => { root.add-excluded-folder(root.new-excluded-folder); }
-                            }
-                        }
-                        if root.excluded-folders.length == 0: Text {
-                            text: "No excluded folders configured.";
-                            font-size: 12px;
-                            color: Theme.text-muted;
-                        }
-                        for folder in root.excluded-folders: HorizontalLayout {
-                            spacing: 8px;
-                            Text {
-                                horizontal-stretch: 1;
-                                text: folder;
-                                font-size: 13px;
-                                color: Theme.text;
-                                vertical-alignment: center;
-                                overflow: elide;
-                            }
-                            Button {
-                                text: "Remove";
-                                width: 76px;
-                                clicked => { root.remove-excluded-folder(folder); }
-                            }
-                        }
-                    }
-                    if root.folders-message != "": Text {
-                        text: root.folders-message;
-                        font-size: 12px;
-                        color: Theme.text-secondary;
-                        wrap: word-wrap;
-                    }
-                }
-            }
-
-            if root.active-tab == 2: VerticalLayout {
-                vertical-stretch: 1;
-                spacing: 12px;
-                HorizontalLayout {
-                    spacing: 12px;
-                    Text {
-                        text: root.recording-id == "" ? "Click Record, then press a key combination. Escape cancels; Clear disables it."
-                            : "Press the new key combination now. Escape cancels.";
-                        horizontal-stretch: 1;
-                        min-width: 0px;
-                        vertical-alignment: center;
-                        wrap: word-wrap; color: Theme.text;
-                    }
-                    Button {
-                        text: "Reset defaults";
-                        clicked => { root.recording-id = ""; root.reset-shortcuts(); }
-                    }
-                }
-                ScrollView {
-                    vertical-stretch: 1;
-                    viewport-width: self.visible-width;
-                    VerticalLayout {
-                        spacing: 8px;
-                        padding-right: 12px;
-                        Text { text: "In-app shortcuts"; font-size: 16px; font-weight: 700; color: Theme.text; }
-                        for shortcut in root.shortcuts: ShortcutRow {
-                            shortcut: shortcut;
-                            recording: root.recording-id == shortcut.id;
-                            record => { root.record(shortcut.id); }
-                            clear => { root.recording-id = ""; root.save-shortcut(shortcut.id, ""); }
-                        }
-                        Rectangle { height: 1px; background: Theme.divider; }
-                        HorizontalLayout {
-                            spacing: 12px;
-                            Text {
-                                text: "Systemwide shortcuts";
-                                horizontal-stretch: 1;
-                                font-size: 16px; font-weight: 700;
-                                vertical-alignment: center;
-                                color: Theme.text;
-                            }
-                            if root.can-configure-global: Button {
-                                text: "Configure in Desktop…";
-                                clicked => { root.recording-id = ""; root.configure-global-shortcuts(); }
-                            }
-                        }
-                        Text {
-                            text: "These work while Toge is in the background. Your desktop may assign a different key than the one requested.";
-                            font-size: 12px;
-                            color: Theme.text-secondary;
-                            wrap: word-wrap;
-                        }
-                        for shortcut in root.global-shortcuts: ShortcutRow {
-                            shortcut: shortcut;
-                            recording: root.recording-id == shortcut.id;
-                            record => { root.record(shortcut.id); }
-                            clear => { root.recording-id = ""; root.save-shortcut(shortcut.id, ""); }
-                        }
-                        if root.global-status != "": Text {
-                            text: root.global-status;
-                            font-size: 12px;
-                            color: Theme.text-secondary;
-                            wrap: word-wrap;
-                        }
-                        if !root.portal-available: Rectangle {
-                            height: fallback.preferred-height;
-                            background: Theme.surface;
-                            border-width: 1px;
-                            border-color: Theme.border;
-                            border-radius: Theme.radius-md;
-                            fallback := VerticalLayout {
-                                width: parent.width;
-                                padding: 12px;
-                                spacing: 8px;
-                                Text {
-                                    text: "Bind keys in your compositor instead";
-                                    font-weight: 700;
-                                    color: Theme.text;
-                                }
-                                Text {
-                                    text: "This desktop does not offer systemwide shortcuts to apps. Bind a key to one of these commands in its settings.";
-                                    font-size: 12px;
-                                    color: Theme.text-secondary;
-                                    wrap: word-wrap;
-                                }
-                                CommandRow { label: "Toggle window"; command: "toge-slint --toggle"; }
-                                CommandRow { label: "New window"; command: "toge-slint --new-window"; }
-                            }
-                        }
-                    }
-                }
-            }
-
-            if root.active-tab == 3: VerticalLayout {
-                vertical-stretch: 1;
-                spacing: 12px;
-                HorizontalLayout {
-                    spacing: 8px;
-                    Text {
-                        text: "Current state of Toge and its index service. The report contains folder paths.";
-                        horizontal-stretch: 1;
-                        min-width: 0px;
-                        vertical-alignment: center;
-                        wrap: word-wrap; color: Theme.text;
-                    }
-                    Button {
-                        text: "Refresh";
-                        enabled: !root.diagnostics-loading;
-                        clicked => { root.refresh-diagnostics(false); }
-                    }
-                    Button {
-                        text: root.report-copied ? "Copied" : "Copy report";
-                        width: 110px;
-                        enabled: root.diagnostics-report != "";
+                    OptionsTab {
+                        label: "Diagnostics";
+                        icon: @image-url("icons/activity.svg");
+                        active: root.active-tab == 3;
                         clicked => {
-                            report-text.select-all();
-                            report-text.copy();
-                            report-text.clear-selection();
-                            root.report-copied = true;
-                            copied-reset.start();
+                            root.recording-id = "";
+                            root.error-message = "";
+                            root.active-tab = 3;
+                            root.refresh-diagnostics(false);
                         }
                     }
                 }
-                ScrollView {
-                    vertical-stretch: 1;
-                    viewport-width: self.visible-width;
-                    VerticalLayout {
-                        spacing: 8px;
-                        padding-right: 12px;
-                        alignment: start;
-                        for section in root.diagnostics: VerticalLayout {
-                            spacing: 5px;
-                            padding-bottom: 8px;
-                            Text { text: section.title; font-size: 16px; font-weight: 700; color: Theme.text; }
-                            for entry in section.rows: DiagnosticLine { entry: entry; }
-                        }
-                    }
-                }
-                // Holds the report for the clipboard; never drawn.
                 Rectangle {
-                    height: 0px;
-                    clip: true;
-                    report-text := TextInput {
-                        visible: false;
-                        text: root.diagnostics-report;
-                        read-only: true;
-                        single-line: false;
-                        accessible-role: none;
-                    }
-                }
-                copied-reset := Timer {
-                    interval: 2s;
-                    running: false;
-                    triggered => { self.stop(); root.report-copied = false; }
-                }
-                Timer {
-                    interval: 5s;
-                    running: true;
-                    triggered => { root.refresh-diagnostics(true); }
+                    x: parent.width - 1px;
+                    width: 1px; height: 100%;
+                    background: Theme.border;
                 }
             }
 
-            if root.error-message != "": Text {
-                text: root.error-message;
-                color: Theme.status-err;
-                wrap: word-wrap;
+            VerticalLayout {
+                horizontal-stretch: 1;
+                // The scrolled pages keep another 12px for their scroll bar.
+                padding: 20px; padding-right: 8px; padding-bottom: 0px; spacing: 14px;
+
+                if root.active-tab == 0: VerticalLayout {
+                    vertical-stretch: 1;
+                    spacing: 14px;
+                    HorizontalLayout {
+                        padding-right: 12px;
+                        PageHeading { title: "General"; description: "Appearance, startup and how the index stays up to date."; }
+                    }
+                    ScrollView {
+                        vertical-stretch: 1;
+                        viewport-width: self.visible-width;
+                        VerticalLayout {
+                            spacing: 12px;
+                            padding-right: 12px; padding-bottom: 20px;
+                            alignment: start;
+                            Card {
+                                title: "Appearance";
+                                HorizontalLayout {
+                                    spacing: 12px;
+                                    Text {
+                                        text: "Theme";
+                                        color: Theme.text;
+                                        vertical-alignment: center;
+                                    }
+                                    ComboBox {
+                                        width: 160px;
+                                        accessible-label: "Theme";
+                                        model: ["System", "Light", "Dark"];
+                                        current-index <=> root.theme-index;
+                                        selected(_) => { root.theme-changed(self.current-index); }
+                                    }
+                                    Rectangle { horizontal-stretch: 1; }
+                                }
+                                HintText { text: "Follows your desktop theme when set to System."; }
+                            }
+                            Card {
+                                title: "Search window";
+                                CheckBox {
+                                    text: "Hide window after opening a result";
+                                    checked <=> root.hide-on-open;
+                                    toggled => { root.toggle-hide-on-open(self.checked); }
+                                }
+                                HintText { text: "Use Toge as a quick launcher: open it with a shortcut, pick a result, and it gets out of the way. Without a tray icon the window closes instead."; }
+                            }
+                            Card {
+                                title: "Startup & indexing";
+                                CheckBox {
+                                    text: "Start on login (background tray & hotkeys)";
+                                    checked <=> root.autostart-enabled;
+                                    toggled => { root.toggle-autostart(self.checked); }
+                                }
+                                CheckBox {
+                                    text: "Index file sizes";
+                                    checked <=> root.index-size;
+                                    toggled => { root.toggle-index-size(self.checked); }
+                                }
+                                HintText { text: "Storing file sizes enables size: filters and total size summaries. Changing this writes config.toml."; }
+                            }
+                            Card {
+                                accessible-label: "Live file updates";
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    Text {
+                                        text: "Live file updates";
+                                        horizontal-stretch: 1;
+                                        font-size: 14px; font-weight: 700;
+                                        vertical-alignment: center;
+                                        color: Theme.text;
+                                    }
+                                    StatusPill {
+                                        ok: root.live-updates-active && !root.live-updates-degraded && !root.live-updates-granting;
+                                        text: root.live-updates-granting ? "Restarting"
+                                            : root.live-updates-degraded ? "Degraded"
+                                            : root.live-updates-active ? "Active" : "Not ready";
+                                    }
+                                }
+                                Text {
+                                    text: root.live-updates-granting
+                                        ? "Waiting for system approval and restarting the index service…"
+                                        : root.live-updates-status;
+                                    color: Theme.text;
+                                    wrap: word-wrap;
+                                }
+                                if !root.live-updates-granting && root.live-updates-headroom-note != "": Rectangle {
+                                    // Counts the wrapped lines, like the card about compositors.
+                                    height: headroom.preferred-height;
+                                    background: Theme.status-warn-bg;
+                                    border-radius: Theme.radius-sm;
+                                    headroom := HorizontalLayout {
+                                        width: parent.width;
+                                        padding-left: 10px; padding-right: 10px;
+                                        padding-top: 6px; padding-bottom: 6px;
+                                        Text {
+                                            text: root.live-updates-headroom-note;
+                                            font-size: 12px;
+                                            color: Theme.text;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                }
+                                if root.live-updates-degraded || root.live-updates-can-upgrade || root.live-updates-granting: HorizontalLayout {
+                                    spacing: 10px;
+                                    if root.live-updates-granting: Spinner {
+                                        width: 16px; height: 16px;
+                                        y: (parent.height - self.height) / 2;
+                                        indeterminate: true;
+                                    }
+                                    Button {
+                                        text: root.live-updates-granting
+                                            ? (root.live-updates-can-upgrade ? "Upgrading…" : "Enabling…")
+                                            : root.live-updates-action-label;
+                                        enabled: !root.live-updates-granting;
+                                        clicked => { root.enable-live-updates(); }
+                                    }
+                                    Rectangle { horizontal-stretch: 1; }
+                                }
+                                if root.live-updates-can-upgrade && !root.live-updates-granting: HintText {
+                                    text: "fanotify watches entire filesystems with a single kernel mark, removing the per-directory inotify watch limit.";
+                                }
+                            }
+                            Card {
+                                title: "Index maintenance";
+                                HintText { text: "Rebuild the full file index from disk immediately."; }
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    if root.reindexing: Spinner {
+                                        width: 16px; height: 16px;
+                                        y: (parent.height - self.height) / 2;
+                                        indeterminate: true;
+                                    }
+                                    Button {
+                                        text: root.reindexing ? "Reindexing…" : "Reindex now";
+                                        enabled: !root.reindexing;
+                                        clicked => { root.reindex-now(); }
+                                    }
+                                    Rectangle { horizontal-stretch: 1; }
+                                }
+                            }
+                            if root.general-message != "": HintText { text: root.general-message; }
+                        }
+                    }
+                }
+
+                if root.active-tab == 1: VerticalLayout {
+                    vertical-stretch: 1;
+                    spacing: 14px;
+                    HorizontalLayout {
+                        padding-right: 12px;
+                        PageHeading { title: "Folders"; description: "What Toge scans and what it skips. Saved to config.toml."; }
+                    }
+                    ScrollView {
+                        vertical-stretch: 1;
+                        viewport-width: self.visible-width;
+                        VerticalLayout {
+                            spacing: 12px;
+                            padding-right: 12px; padding-bottom: 20px;
+                            alignment: start;
+                            Card {
+                                title: "Indexed folders";
+                                HintText { text: "Root directories scanned by Toge."; }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    LineEdit {
+                                        horizontal-stretch: 1;
+                                        placeholder-text: "/path/to/folder";
+                                        text <=> root.new-indexed-folder;
+                                        accepted(text) => { root.add-indexed-folder(text); }
+                                    }
+                                    Button {
+                                        text: "Add";
+                                        width: 76px;
+                                        enabled: root.new-indexed-folder != "";
+                                        clicked => { root.add-indexed-folder(root.new-indexed-folder); }
+                                    }
+                                }
+                                if root.indexed-folders.length == 0: HintText { text: "No explicit roots configured (uses default auto-detected root)."; }
+                                for folder in root.indexed-folders: FolderRow {
+                                    folder: folder;
+                                    removed => { root.remove-indexed-folder(folder); }
+                                }
+                            }
+                            Card {
+                                title: "Excluded folders";
+                                HintText { text: "Folder names or paths skipped while indexing (for example, node_modules or /home/user/tmp)."; }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    LineEdit {
+                                        horizontal-stretch: 1;
+                                        placeholder-text: "Folder name or path";
+                                        text <=> root.new-excluded-folder;
+                                        accepted(text) => { root.add-excluded-folder(text); }
+                                    }
+                                    Button {
+                                        text: "Add";
+                                        width: 76px;
+                                        enabled: root.new-excluded-folder != "";
+                                        clicked => { root.add-excluded-folder(root.new-excluded-folder); }
+                                    }
+                                }
+                                if root.excluded-folders.length == 0: HintText { text: "No excluded folders configured."; }
+                                for folder in root.excluded-folders: FolderRow {
+                                    folder: folder;
+                                    removed => { root.remove-excluded-folder(folder); }
+                                }
+                            }
+                            if root.folders-message != "": HintText { text: root.folders-message; }
+                        }
+                    }
+                }
+
+                if root.active-tab == 2: VerticalLayout {
+                    vertical-stretch: 1;
+                    spacing: 14px;
+                    HorizontalLayout {
+                        spacing: 12px;
+                        padding-right: 12px;
+                        PageHeading {
+                            title: "Shortcuts";
+                            description: root.recording-id == "" ? "Click Record, then press a key combination. Escape cancels; Clear disables it."
+                                : "Press the new key combination now. Escape cancels.";
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            Button {
+                                text: "Reset defaults";
+                                clicked => { root.recording-id = ""; root.reset-shortcuts(); }
+                            }
+                        }
+                    }
+                    ScrollView {
+                        vertical-stretch: 1;
+                        viewport-width: self.visible-width;
+                        VerticalLayout {
+                            spacing: 12px;
+                            padding-right: 12px; padding-bottom: 20px;
+                            alignment: start;
+                            Card {
+                                title: "In-app shortcuts";
+                                for shortcut in root.shortcuts: ShortcutRow {
+                                    shortcut: shortcut;
+                                    recording: root.recording-id == shortcut.id;
+                                    record => { root.record(shortcut.id); }
+                                    clear => { root.recording-id = ""; root.save-shortcut(shortcut.id, ""); }
+                                }
+                            }
+                            Card {
+                                accessible-label: "Systemwide shortcuts";
+                                HorizontalLayout {
+                                    spacing: 12px;
+                                    Text {
+                                        text: "Systemwide shortcuts";
+                                        horizontal-stretch: 1;
+                                        font-size: 14px; font-weight: 700;
+                                        vertical-alignment: center;
+                                        color: Theme.text;
+                                    }
+                                    if root.can-configure-global: Button {
+                                        text: "Configure in Desktop…";
+                                        clicked => { root.recording-id = ""; root.configure-global-shortcuts(); }
+                                    }
+                                }
+                                HintText { text: "These work while Toge is in the background. Your desktop may assign a different key than the one requested."; }
+                                for shortcut in root.global-shortcuts: ShortcutRow {
+                                    shortcut: shortcut;
+                                    recording: root.recording-id == shortcut.id;
+                                    record => { root.record(shortcut.id); }
+                                    clear => { root.recording-id = ""; root.save-shortcut(shortcut.id, ""); }
+                                }
+                                if root.global-status != "": HintText { text: root.global-status; }
+                            }
+                            if !root.portal-available: Rectangle {
+                                // A conditional card does not count its wrapped lines by itself.
+                                height: fallback.preferred-height;
+                                fallback := Card {
+                                    width: parent.width;
+                                    title: "Bind keys in your compositor instead";
+                                    HintText { text: "This desktop does not offer systemwide shortcuts to apps. Bind a key to one of these commands in its settings."; }
+                                    CommandRow { label: "Toggle window"; command: "toge-slint --toggle"; }
+                                    CommandRow { label: "New window"; command: "toge-slint --new-window"; }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if root.active-tab == 3: VerticalLayout {
+                    vertical-stretch: 1;
+                    spacing: 14px;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        padding-right: 12px;
+                        PageHeading {
+                            title: "Diagnostics";
+                            description: "Current state of Toge and its index service. The report contains folder paths.";
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            Button {
+                                text: "Refresh";
+                                enabled: !root.diagnostics-loading;
+                                clicked => { root.refresh-diagnostics(false); }
+                            }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            Button {
+                                text: root.report-copied ? "Copied" : "Copy report";
+                                width: 110px;
+                                enabled: root.diagnostics-report != "";
+                                clicked => {
+                                    report-text.select-all();
+                                    report-text.copy();
+                                    report-text.clear-selection();
+                                    root.report-copied = true;
+                                    copied-reset.start();
+                                }
+                            }
+                        }
+                    }
+                    ScrollView {
+                        vertical-stretch: 1;
+                        viewport-width: self.visible-width;
+                        VerticalLayout {
+                            spacing: 12px;
+                            padding-right: 12px; padding-bottom: 20px;
+                            alignment: start;
+                            for section in root.diagnostics: Card {
+                                title: section.title;
+                                for entry in section.rows: DiagnosticLine { entry: entry; }
+                            }
+                        }
+                    }
+                    // Holds the report for the clipboard; never drawn.
+                    Rectangle {
+                        height: 0px;
+                        clip: true;
+                        report-text := TextInput {
+                            visible: false;
+                            text: root.diagnostics-report;
+                            read-only: true;
+                            single-line: false;
+                            accessible-role: none;
+                        }
+                    }
+                    copied-reset := Timer {
+                        interval: 2s;
+                        running: false;
+                        triggered => { self.stop(); root.report-copied = false; }
+                    }
+                    Timer {
+                        interval: 5s;
+                        running: true;
+                        triggered => { root.refresh-diagnostics(true); }
+                    }
+                }
+
+                if root.error-message != "": HorizontalLayout {
+                    padding-right: 12px; padding-bottom: 14px;
+                    Text {
+                        text: root.error-message;
+                        color: Theme.status-err;
+                        wrap: word-wrap;
+                    }
+                }
             }
         }
     }

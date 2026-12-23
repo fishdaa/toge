@@ -84,7 +84,7 @@ use toge_core::ipc::{DaemonStatus, Request, Response, StatusResponse, WatcherBac
 
 const WIDTH: u32 = 900;
 const HEIGHT: u32 = 580;
-const OPTIONS_SIZE: (u32, u32) = (660, 550);
+const OPTIONS_SIZE: (u32, u32) = (760, 580);
 
 mod offscreen {
     use super::{HEIGHT, WIDTH};
@@ -285,7 +285,7 @@ fn scroll(window: usize, delta_y: f32) {
     offscreen::dispatch(
         window,
         WindowEvent::PointerScrolled {
-            position: LogicalPosition::new(300.0, 300.0),
+            position: LogicalPosition::new(450.0, 300.0),
             delta_x: 0.0,
             delta_y,
         },
@@ -494,15 +494,15 @@ fn saved(id: &str) -> String {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Positions in the 660 x 550 Options window.
-    const SHORTCUTS_TAB: (f32, f32) = (210.0, 36.0);
-    const RESET: (f32, f32) = (580.0, 88.0);
-    const RECORD_FOCUS_SEARCH: (f32, f32) = (515.0, 172.0);
-    const RECORD_COPY: (f32, f32) = (515.0, 452.0);
+    // Positions in the 760 x 580 Options window.
+    const SHORTCUTS_TAB: (f32, f32) = (80.0, 105.0);
+    const RESET: (f32, f32) = (688.0, 44.0);
+    const RECORD_FOCUS_SEARCH: (f32, f32) = (615.0, 138.0);
+    const RECORD_COPY: (f32, f32) = (615.0, 418.0);
     // With the list scrolled to the end.
-    const RECORD_TOGGLE: (f32, f32) = (515.0, 368.0);
-    const COPY_TOGGLE_COMMAND: (f32, f32) = (550.0, 460.0);
-    const CONFIGURE: (f32, f32) = (540.0, 286.0);
+    const RECORD_TOGGLE: (f32, f32) = (615.0, 386.0);
+    const COPY_TOGGLE_COMMAND: (f32, f32) = (665.0, 492.0);
+    const CONFIGURE: (f32, f32) = (650.0, 304.0);
 
     let out_dir = std::env::args().nth(1).map_or_else(
         || PathBuf::from("visual-test-artifacts/shortcuts-frames"),

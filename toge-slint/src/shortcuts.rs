@@ -414,6 +414,16 @@ impl Shortcuts {
         }
     }
 
+    /// Shortcut hints for the status bar, naming keys as keycaps do.
+    pub fn status_hints(&self) -> crate::StatusHints {
+        let hint = |id| self.binding_display(id).replace("Return", "Enter").into();
+        crate::StatusHints {
+            open: hint("open"),
+            properties: hint("properties"),
+            options: hint("open-options"),
+        }
+    }
+
     #[cfg(test)]
     pub fn get(&self, id: &str) -> Option<&Chord> {
         let index = DEFINITIONS
@@ -723,6 +733,10 @@ mod tests {
         assert_eq!(action(false), Some("open"));
         assert_eq!(Chord::parse("Alt+Enter"), Chord::parse("Alt+Return"));
         assert_eq!(shortcuts.context_menu_hints().properties, "Alt+Return");
+        let hints = shortcuts.status_hints();
+        assert_eq!(hints.open, "Enter");
+        assert_eq!(hints.properties, "Alt+Enter");
+        assert_eq!(hints.options, "Ctrl+,");
     }
 
     #[test]

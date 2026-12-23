@@ -1,7 +1,7 @@
 import { LineEdit, Button, ScrollView, ListView, Spinner } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { PreviewLine, PreviewEntry, DiagnosticRow, ContextMenuHints, BatchRenameEntry, MatchSpan, BookmarkEntry, CompletionEntry, FilterPreset, FilterPill } from "types.slint";
-import { IconButton, TextButton, FileIcon, RailButton, RailPopover, BookmarkRow, SyntaxHelpRow, ContextMenuItem } from "components.slint";
+import { PreviewLine, PreviewEntry, DiagnosticRow, ContextMenuHints, BatchRenameEntry, MatchSpan, BookmarkEntry, CompletionEntry, FilterPreset, FilterPill, StatusHints, IndexHealth } from "types.slint";
+import { IconButton, TextButton, FileIcon, RailButton, RailPopover, BookmarkRow, SyntaxHelpRow, ContextMenuItem, KeyHint } from "components.slint";
 import { SearchField, FilterPills } from "search.slint";
 import { ResultsTable } from "results.slint";
 import { PropertiesDialog, BatchRenameDialog } from "dialogs.slint";
@@ -41,6 +41,8 @@ export component AppWindow inherits Window {
     // Export every result as "csv", "tsv" or "json".
     callback export-results(string);
     in property <string> index-status: "Index unavailable";
+    in property <IndexHealth> index-health: IndexHealth.unavailable;
+    in property <StatusHints> status-hints: { open: "Enter", properties: "Alt+Enter", options: "Ctrl+," };
     in property <bool> busy: true;
     in property <bool> has-error: false;
     in property <bool> has-query-error: false;
@@ -51,6 +53,13 @@ export component AppWindow inherits Window {
     in property <string> watcher-banner-text: "Live file updates are off — newly changed files won’t appear until reindexed.";
     in property <string> watcher-action-label: "Enable live updates";
     callback enable-live-updates();
+    // An invalid query says nothing about the index, and neither does a missing
+    // answer while a search is still starting the service.
+    private property <bool> index-broken: (root.has-error && !root.has-query-error)
+        || root.index-health == IndexHealth.failed
+        || (root.index-health == IndexHealth.unavailable && !root.busy);
+    out property <bool> index-healthy: !root.index-broken && !root.watcher-degraded
+        && root.index-health == IndexHealth.ready;
     in property <image> preview-image;
     in property <bool> preview-ready: false;
     in property <bool> preview-text-ready: false;
@@ -1358,8 +1367,28 @@ export component AppWindow inherits Window {
                 height: 26px;
                 background: Theme.surface;
                 HorizontalLayout {
-                    padding-left: 8px; padding-right: 8px;
-                    padding-top: 3px; padding-bottom: 3px; spacing: 16px;
+                    // Placed by hand, so that the window's own size does not
+                    // depend on what fits here.
+                    x: 0px; width: parent.width; height: parent.height;
+                    padding-left: 10px; padding-right: 8px;
+                    padding-top: 3px; padding-bottom: 3px; spacing: 10px;
+                    health := Rectangle {
+                        width: 7px;
+                        accessible-role: text;
+                        accessible-label: "Index: " + root.index-status;
+                        Rectangle {
+                            y: (parent.height - self.height) / 2;
+                            height: 7px;
+                            border-radius: 3.5px;
+                            background: root.index-broken ? Theme.status-err
+                                : root.index-healthy ? Theme.status-ok : Theme.status-warn;
+                        }
+                        // Easier to point at than the dot.
+                        TouchArea {
+                            x: -8px; width: parent.width + 16px;
+                            Tooltip { text: @markdown("\{root.index-status}"); }
+                        }
+                    }
                     if root.notice != "": Text {
                         text: root.notice;
                         overflow: elide; horizontal-stretch: 1;
@@ -1380,8 +1409,9 @@ export component AppWindow inherits Window {
                     if root.notice == "": HorizontalLayout {
                         horizontal-stretch: root.selected-details-visible ? 0 : 1; spacing: 8px;
                         max-width: root.selected-details-visible ? 200px : 400px;
+                        alignment: root.selected-details-visible ? stretch : start;
                         // Reserve space before the summary so its right edge stays fixed.
-                        Spinner {
+                        if root.selected-details-visible: Spinner {
                             width: 12px; height: 12px; y: (parent.height - self.height) / 2;
                             indeterminate: true;
                             opacity: root.busy ? 1 : 0;
@@ -1394,6 +1424,13 @@ export component AppWindow inherits Window {
                             horizontal-alignment: root.selected-details-visible ? right : left;
                             font-size: 12px; vertical-alignment: center;
                             color: Theme.text-secondary;
+                        }
+                        // On its own the summary starts at the left instead.
+                        if !root.selected-details-visible: Spinner {
+                            width: 12px; height: 12px; y: (parent.height - self.height) / 2;
+                            indeterminate: true;
+                            opacity: root.busy ? 1 : 0;
+                            animate opacity { duration: 120ms; }
                         }
                     }
                     if root.notice == "" && !root.selected-details-visible: HorizontalLayout {
@@ -1413,6 +1450,14 @@ export component AppWindow inherits Window {
                         text: "Retry"; accessible-name: "Retry the search";
                         height: 20px;
                         clicked => { root.submit(search.text); }
+                    }
+                    // Only where there is room to spare.
+                    if root.notice == "" && root.width >= 780px: HorizontalLayout {
+                        horizontal-stretch: 0;
+                        padding-left: 6px; spacing: 12px;
+                        if root.status-hints.open != "": KeyHint { keys: root.status-hints.open; label: "Open"; }
+                        if root.status-hints.properties != "": KeyHint { keys: root.status-hints.properties; label: "Info"; }
+                        if root.status-hints.options != "": KeyHint { keys: root.status-hints.options; label: "Options"; }
                     }
                 }
             }

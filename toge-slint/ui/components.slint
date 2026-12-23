@@ -242,14 +242,17 @@ export component BookmarkRow {
     }
 }
 
+// One page of the Options sidebar; a bar at the left edge marks the open one.
 export component OptionsTab {
     in property <string> label;
+    in property <image> icon;
     in property <bool> active: false;
     callback clicked;
     height: 34px;
-    min-width: tab-label.preferred-width + 24px;
     accessible-role: tab;
     accessible-label: root.label;
+    accessible-item-selected: root.active;
+    accessible-action-default => { root.clicked(); }
 
     focus-scope := FocusScope {
         width: 100%; height: 100%;
@@ -264,33 +267,145 @@ export component OptionsTab {
 
     Rectangle {
         width: 100%; height: 100%;
-        border-radius: Theme.radius-sm;
+        border-radius: Theme.radius-md;
+        border-width: focus-scope.has-focus ? 1.5px : 0px;
+        border-color: Theme.accent;
         background: root.active ? Theme.accent-soft : touch.has-hover ? Theme.hover : transparent;
     }
 
-    tab-label := Text {
-        width: 100%; height: 100%;
+    if root.active: Rectangle {
+        x: 0px; y: 8px;
+        width: 3px; height: parent.height - 16px;
+        border-radius: 1.5px;
+        background: Theme.accent;
+    }
+
+    Image {
+        x: 12px; y: (parent.height - self.height) / 2;
+        width: 16px; height: 16px;
+        source: root.icon;
+        colorize: root.active ? Theme.accent : Theme.text-secondary;
+        accessible-role: none;
+    }
+
+    Text {
+        x: 38px; width: parent.width - self.x - 8px; height: 100%;
         text: root.label;
         font-size: 13px;
         font-weight: root.active ? 700 : 500;
-        color: root.active ? Theme.text : Theme.text-secondary;
-        horizontal-alignment: center;
+        color: root.active ? Theme.accent : touch.has-hover ? Theme.text : Theme.text-secondary;
         vertical-alignment: center;
-    }
-
-    if root.active: Rectangle {
-        x: 8px;
-        y: parent.height - 2px;
-        width: parent.width - 16px;
-        height: 2px;
-        border-radius: 1px;
-        background: Theme.accent;
+        overflow: elide;
+        accessible-role: none;
     }
 
     touch := TouchArea {
         width: 100%; height: 100%;
         mouse-cursor: pointer;
         clicked => { root.clicked(); }
+    }
+}
+
+// Title of an Options page with a line about it. Buttons may follow in a row.
+export component PageHeading inherits VerticalLayout {
+    in property <string> title;
+    in property <string> description;
+    horizontal-stretch: 1;
+    min-width: 0px;
+    alignment: center;
+    spacing: 3px;
+    Text { text: root.title; font-size: 20px; font-weight: 700; color: Theme.text; }
+    Text {
+        text: root.description;
+        font-size: 12px;
+        color: Theme.text-secondary;
+        wrap: word-wrap;
+    }
+}
+
+// Smaller text explaining the control next to it.
+export component HintText inherits Text {
+    font-size: 12px;
+    color: Theme.text-secondary;
+    wrap: word-wrap;
+}
+
+// A group of related settings.
+export component Card inherits Rectangle {
+    in property <string> title;
+    background: Theme.surface;
+    border-width: 1px;
+    border-color: Theme.border;
+    border-radius: Theme.radius-md;
+    accessible-role: groupbox;
+    accessible-label: root.title;
+    VerticalLayout {
+        padding: 12px;
+        spacing: 8px;
+        if root.title != "": Text { text: root.title; font-size: 14px; font-weight: 700; color: Theme.text; }
+        @children
+    }
+}
+
+// A short state in color, such as "Active", with a dot.
+export component StatusPill inherits Rectangle {
+    in property <string> text;
+    in property <bool> ok;
+    private property <color> tint: root.ok ? Theme.status-ok : Theme.status-warn;
+    width: pill-label.preferred-width + 28px;
+    height: 20px;
+    border-radius: self.height / 2;
+    background: root.ok ? Theme.status-ok-bg : Theme.status-warn-bg;
+    Rectangle {
+        x: 9px; y: (parent.height - self.height) / 2;
+        width: 6px; height: 6px;
+        border-radius: 3px;
+        background: root.tint;
+    }
+    pill-label := Text {
+        x: 19px; height: 100%;
+        text: root.text;
+        font-size: 12px; font-weight: 600;
+        vertical-alignment: center;
+        color: root.tint;
+    }
+}
+
+// A key combination drawn as a keycap, and what it does.
+export component KeyHint {
+    in property <string> keys;
+    in property <string> label;
+    horizontal-stretch: 0;
+    accessible-role: text;
+    accessible-label: root.keys + ": " + root.label;
+    HorizontalLayout {
+        spacing: 5px;
+        Rectangle {
+            width: key-text.preferred-width + 10px;
+            Rectangle {
+                y: (parent.height - self.height) / 2;
+                height: 18px;
+                border-radius: Theme.radius-sm;
+                border-width: 1px;
+                border-color: Theme.border;
+                background: Theme.elevated;
+                key-text := Text {
+                    x: 5px; height: 100%;
+                    text: root.keys;
+                    font-size: 11px;
+                    vertical-alignment: center;
+                    color: Theme.text-secondary;
+                    accessible-role: none;
+                }
+            }
+        }
+        Text {
+            text: root.label;
+            font-size: 11px;
+            vertical-alignment: center;
+            color: Theme.text-secondary;
+            accessible-role: none;
+        }
     }
 }
 
@@ -303,7 +418,7 @@ export component ShortcutRow {
         spacing: 8px;
         Text {
             text: root.shortcut.label;
-            width: 165px;
+            width: 150px;
             wrap: word-wrap;
             vertical-alignment: center;
             color: Theme.text;

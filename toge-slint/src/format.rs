@@ -152,6 +152,8 @@ pub fn watcher_banner_copy(status: &toge_core::ipc::StatusResponse) -> (String, 
 pub struct LiveUpdatesView {
     pub status_text: String,
     pub headroom_note: String,
+    /// Changes are being watched right now.
+    pub active: bool,
     pub degraded: bool,
     pub can_upgrade: bool,
     pub action_label: String,
@@ -168,6 +170,7 @@ pub fn live_updates_view(
         return LiveUpdatesView {
             status_text,
             headroom_note: String::new(),
+            active: false,
             degraded: true,
             can_upgrade: false,
             action_label,
@@ -190,6 +193,7 @@ pub fn live_updates_view(
                 LiveUpdatesView {
                     status_text,
                     headroom_note: inotify_headroom_note(status),
+                    active: true,
                     degraded: false,
                     can_upgrade: true,
                     action_label: "Upgrade to fanotify…".to_string(),
@@ -207,6 +211,7 @@ pub fn live_updates_view(
                 LiveUpdatesView {
                     status_text,
                     headroom_note: String::new(),
+                    active: true,
                     degraded: false,
                     can_upgrade: false,
                     action_label: String::new(),
@@ -224,6 +229,7 @@ pub fn live_updates_view(
                 LiveUpdatesView {
                     status_text,
                     headroom_note: String::new(),
+                    active: true,
                     degraded: false,
                     can_upgrade: false,
                     action_label: String::new(),
@@ -234,9 +240,22 @@ pub fn live_updates_view(
     LiveUpdatesView {
         status_text: daemon_busy_status(status),
         headroom_note: String::new(),
+        active: false,
         degraded: false,
         can_upgrade: false,
         action_label: String::new(),
+    }
+}
+
+/// The part of the status bar's health dot that depends on the daemon itself;
+/// `None` when it did not answer.
+pub fn index_health(status: Option<&toge_core::ipc::StatusResponse>) -> crate::IndexHealth {
+    use toge_core::ipc::DaemonStatus;
+    match status.map(|status| &status.status) {
+        None => crate::IndexHealth::Unavailable,
+        Some(DaemonStatus::Ready) => crate::IndexHealth::Ready,
+        Some(DaemonStatus::Error) => crate::IndexHealth::Failed,
+        Some(_) => crate::IndexHealth::Working,
     }
 }
 
@@ -399,6 +418,8 @@ mod tests {
             watch_limit: None,
         };
         assert_eq!(index_status(&status), "Ready | 1,234,567 indexed");
+        assert_eq!(index_health(Some(&status)), crate::IndexHealth::Ready);
+        assert_eq!(index_health(None), crate::IndexHealth::Unavailable);
         status.status = toge_core::ipc::DaemonStatus::Indexing;
         status.status_message = "Scanning /home".into();
         status.indexed_count = 999;
@@ -406,12 +427,15 @@ mod tests {
             index_status(&status),
             "Indexing | Scanning /home | 999 indexed"
         );
+        assert_eq!(index_health(Some(&status)), crate::IndexHealth::Working);
         status.watcher_healthy = false;
         status.watch_failure_count = 2;
         assert_eq!(
             index_status(&status),
             "Live updates unavailable | 999 indexed"
         );
+        status.status = toge_core::ipc::DaemonStatus::Error;
+        assert_eq!(index_health(Some(&status)), crate::IndexHealth::Failed);
     }
 
     #[test]
@@ -476,6 +500,7 @@ mod tests {
             "Active: inotify (4,120 / 207,486 directories)"
         );
         assert!(inotify.headroom_note.is_empty());
+        assert!(inotify.active);
         assert!(inotify.can_upgrade);
         assert!(!inotify.degraded);
         assert_eq!(inotify.action_label, "Upgrade to fanotify…");
@@ -503,7 +528,17 @@ mod tests {
             "Active: fanotify (system-wide, 2 filesystems)"
         );
         assert!(fanotify_view.headroom_note.is_empty());
+        assert!(fanotify_view.active);
         assert!(!fanotify_view.can_upgrade);
+
+        // Still starting: neither active nor degraded
+        let starting = StatusResponse {
+            status: DaemonStatus::Indexing,
+            watcher_healthy: false,
+            ..base.clone()
+        };
+        let starting_view = live_updates_view(&starting, false);
+        assert!(!starting_view.active && !starting_view.degraded);
         assert!(!fanotify_view.degraded);
 
         // ENOSPC degraded state shows explicit watch-limit wording
@@ -515,7 +550,7 @@ mod tests {
             ..base
         };
         let enospc_view = live_updates_view(&enospc, true);
-        assert!(enospc_view.degraded);
+        assert!(enospc_view.degraded && !enospc_view.active);
         assert!(!enospc_view.can_upgrade);
         assert!(enospc_view.status_text.contains("watch limit"));
         assert!(enospc_view.status_text.contains("207,486 / 207,486"));

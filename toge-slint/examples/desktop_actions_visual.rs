@@ -400,14 +400,14 @@ impl Scene {
                 assert_eq!(app.get_status(), "Opened");
                 assert!(app.window().is_visible());
                 options.show().unwrap();
-                offscreen::activate(1, 660, 580);
+                offscreen::activate(1, 760, 580);
                 self.set_theme(preferences::Theme::Light);
                 options.set_active_tab(0);
                 assert!(!options.get_hide_on_open());
             }
             13 => {
                 // The checkbox under "Search window".
-                click(options.window(), 29.0, 242.0);
+                click(options.window(), 205.0, 252.0);
                 assert!(options.get_hide_on_open());
                 assert!(preferences::load(&preferences::path()).hide_on_open);
             }
@@ -418,7 +418,7 @@ impl Scene {
                 options
                     .window()
                     .dispatch_event(WindowEvent::PointerScrolled {
-                        position: LogicalPosition::new(300.0, 400.0),
+                        position: LogicalPosition::new(450.0, 400.0),
                         delta_x: 0.0,
                         delta_y: -600.0,
                     });
@@ -426,7 +426,7 @@ impl Scene {
             15 => {
                 self.set_theme(preferences::Theme::Light);
                 // The Diagnostics tab.
-                click(options.window(), 316.0, 37.0);
+                click(options.window(), 80.0, 143.0);
                 assert_eq!(options.get_active_tab(), 3);
             }
             16 => {
@@ -434,7 +434,7 @@ impl Scene {
                 let report = options.get_diagnostics_report();
                 assert!(report.contains("Connection: connected (pid "), "{report}");
                 assert!(report.contains("Backend: inotify (healthy)"), "{report}");
-                click(options.window(), 585.0, 98.0);
+                click(options.window(), 685.0, 52.0);
                 assert_eq!(offscreen::clipboard(), report.as_str());
             }
             18 => {

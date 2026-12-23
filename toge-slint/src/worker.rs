@@ -34,6 +34,7 @@ struct State {
 pub struct Mailbox {
     state: Mutex<State>,
     wake: Condvar,
+    status_dirty: std::sync::atomic::AtomicBool,
 }
 impl Mailbox {
     pub fn submit(&self, text: String, immediate: bool) {
@@ -53,6 +54,14 @@ impl Mailbox {
                 },
         });
         self.wake.notify_one();
+    }
+    fn mark_status_dirty(&self) {
+        self.status_dirty
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+    fn take_status_dirty(&self) -> bool {
+        self.status_dirty
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
     }
     /// Table sort used when the next session opens.
     pub fn set_sort(&self, sort: Option<(i32, bool)>) {
@@ -186,10 +195,30 @@ fn wait_until_ready(
             Err(error) => return Err(error),
         };
         if status.status == toge_core::ipc::DaemonStatus::Ready {
+            let summary = crate::format::index_status(&status);
+            let health = crate::format::index_health(Some(&status));
+            let degraded = watcher_degraded(&status);
+            let (banner_text, action_label) = crate::format::watcher_banner_copy(&status);
+            let ready_status = status.clone();
+            let _ = ui.upgrade_in_event_loop(move |ui| {
+                ui.set_index_status(summary.into());
+                ui.set_index_health(health);
+                if !ui.get_watcher_granting() {
+                    ui.set_watcher_degraded(degraded);
+                    if degraded {
+                        ui.set_watcher_banner_text(banner_text.into());
+                        ui.set_watcher_action_label(action_label.into());
+                    } else {
+                        ui.set_watcher_error("".into());
+                    }
+                }
+                crate::windows::sync_options_watcher_status(Some(&ready_status));
+            });
             return Ok(());
         }
         let message = crate::format::daemon_busy_status(&status);
         let summary = crate::format::index_status(&status);
+        let health = crate::format::index_health(Some(&status));
         let degraded = watcher_degraded(&status);
         let (banner_text, action_label) = crate::format::watcher_banner_copy(&status);
         let m = mailbox.clone();
@@ -198,6 +227,8 @@ fn wait_until_ready(
             if m.current(id) {
                 ui.set_status(message.into());
                 ui.set_index_status(summary.into());
+                ui.set_index_health(health);
+                m.mark_status_dirty();
                 if !ui.get_watcher_granting() {
                     ui.set_watcher_degraded(degraded);
                     if degraded {
@@ -629,7 +660,7 @@ pub fn watcher_degraded(status: &toge_core::ipc::StatusResponse) -> bool {
         && (status.watch_failure_count > 0 || status.status == toge_core::ipc::DaemonStatus::Ready)
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct WatcherBannerState {
     degraded: bool,
     text: String,
@@ -640,48 +671,80 @@ struct WatcherBannerState {
 /// every 3s and waking the UI only when something changed.
 /// Only reads daemon status; searches are what start the daemon. Stops when
 /// the window closes.
+type MainPollSnapshot = (String, crate::IndexHealth, Option<WatcherBannerState>);
+
+fn build_poll_snapshots(
+    raw_status: Option<&toge_core::ipc::StatusResponse>,
+) -> (MainPollSnapshot, Option<crate::format::LiveUpdatesView>) {
+    let health = crate::format::index_health(raw_status);
+    let main = match raw_status {
+        Some(status) => {
+            let degraded = watcher_degraded(status);
+            let (text, action_label) = crate::format::watcher_banner_copy(status);
+            (
+                crate::format::index_status(status),
+                health,
+                Some(WatcherBannerState {
+                    degraded,
+                    text,
+                    action_label,
+                }),
+            )
+        }
+        None => ("Index unavailable".to_string(), health, None),
+    };
+    let options =
+        raw_status.map(|status| crate::format::live_updates_view(status, watcher_degraded(status)));
+    (main, options)
+}
+
+fn poll_main_should_publish(
+    mailbox: &Mailbox,
+    shown_main: Option<&MainPollSnapshot>,
+    next_main: &MainPollSnapshot,
+) -> bool {
+    mailbox.take_status_dirty() || shown_main != Some(next_main)
+}
+
 fn poll_index_status(
     ui: &slint::Weak<crate::AppWindow>,
     socket: &std::path::Path,
     mailbox: &Mailbox,
 ) {
-    let mut shown: Option<(String, Option<WatcherBannerState>)> = None;
+    let mut shown_main: Option<MainPollSnapshot> = None;
+    let mut shown_options: Option<Option<crate::format::LiveUpdatesView>> = None;
     while !mailbox.closed() {
         let raw_status = crate::client::status(socket).ok();
-        let next = match &raw_status {
-            Some(status) => {
-                let degraded = watcher_degraded(status);
-                let (text, action_label) = crate::format::watcher_banner_copy(status);
-                (
-                    crate::format::index_status(status),
-                    Some(WatcherBannerState {
-                        degraded,
-                        text,
-                        action_label,
-                    }),
-                )
+        let (next_main, next_options) = build_poll_snapshots(raw_status.as_ref());
+        let main_changed = poll_main_should_publish(mailbox, shown_main.as_ref(), &next_main);
+        let options_changed = shown_options.as_ref() != Some(&next_options);
+        if main_changed || options_changed {
+            if main_changed {
+                shown_main = Some(next_main.clone());
             }
-            None => ("Index unavailable".to_string(), None),
-        };
-        if shown.as_ref() != Some(&next) {
-            shown = Some(next.clone());
-            let (text, watcher_state) = next;
+            if options_changed {
+                shown_options = Some(next_options);
+            }
+            let (text, health, watcher_state) = next_main;
             let raw_for_options = raw_status;
             let posted = ui.clone().upgrade_in_event_loop(move |ui| {
-                ui.set_index_status(text.into());
-                if let Some(banner) = watcher_state
-                    && !ui.get_watcher_granting()
-                {
-                    ui.set_watcher_degraded(banner.degraded);
-                    if banner.degraded {
-                        ui.set_watcher_banner_text(banner.text.into());
-                        ui.set_watcher_action_label(banner.action_label.into());
-                    } else {
-                        ui.set_watcher_error("".into());
+                if main_changed {
+                    ui.set_index_status(text.into());
+                    ui.set_index_health(health);
+                    if let Some(banner) = watcher_state
+                        && !ui.get_watcher_granting()
+                    {
+                        ui.set_watcher_degraded(banner.degraded);
+                        if banner.degraded {
+                            ui.set_watcher_banner_text(banner.text.into());
+                            ui.set_watcher_action_label(banner.action_label.into());
+                        } else {
+                            ui.set_watcher_error("".into());
+                        }
                     }
                 }
-                if let Some(ref status) = raw_for_options {
-                    crate::windows::sync_options_watcher_status(status);
+                if options_changed {
+                    crate::windows::sync_options_watcher_status(raw_for_options.as_ref());
                 }
             });
             if posted.is_err() {
@@ -1109,6 +1172,94 @@ mod tests {
         assert_eq!(m.sort(), None);
         m.set_sort(Some((2, false)));
         assert_eq!(m.sort(), Some((2, false)));
+    }
+
+    #[test]
+    fn poll_snapshots_detect_options_disconnect_and_watcher_count_changes() {
+        use toge_core::ipc::{DaemonStatus, StatusResponse, WatcherBackend};
+
+        let healthy = StatusResponse {
+            indexed_count: 100,
+            status: DaemonStatus::Ready,
+            status_message: String::new(),
+            watcher_healthy: true,
+            watched_dir_count: 40,
+            watch_failure_count: 0,
+            watch_overflow_count: 0,
+            watcher_log: Vec::new(),
+            last_updated_unix: 0,
+            build_duration_ms: 0,
+            watcher_backend: WatcherBackend::Inotify,
+            watch_limit: Some(524_288),
+        };
+        let (main1, opt1) = build_poll_snapshots(Some(&healthy));
+        assert_eq!(main1.1, crate::IndexHealth::Ready);
+        assert!(opt1.as_ref().unwrap().active);
+
+        // Watched count changes without altering main summary/banner -> Options view still changes.
+        let mut more_watches = healthy.clone();
+        more_watches.watched_dir_count = 85;
+        let (main2, opt2) = build_poll_snapshots(Some(&more_watches));
+        assert_eq!(main1, main2);
+        assert_ne!(opt1, opt2);
+
+        // Daemon disconnects -> Options view becomes None (resetting Active pill) and health is Unavailable.
+        let (main_off, opt_off) = build_poll_snapshots(None);
+        assert_eq!(main_off.1, crate::IndexHealth::Unavailable);
+        assert!(opt_off.is_none());
+
+        // Daemon recovers -> Options view returns to Active.
+        let (main_back, opt_back) = build_poll_snapshots(Some(&healthy));
+        assert_eq!(main_back.1, crate::IndexHealth::Ready);
+        assert!(opt_back.as_ref().unwrap().active);
+    }
+
+    #[test]
+    fn superseded_wait_invalidates_poll_cache_so_next_ready_poll_publishes() {
+        use toge_core::ipc::{DaemonStatus, StatusResponse, WatcherBackend};
+
+        let ready = StatusResponse {
+            indexed_count: 100,
+            status: DaemonStatus::Ready,
+            status_message: String::new(),
+            watcher_healthy: true,
+            watched_dir_count: 40,
+            watch_failure_count: 0,
+            watch_overflow_count: 0,
+            watcher_log: Vec::new(),
+            last_updated_unix: 0,
+            build_duration_ms: 0,
+            watcher_backend: WatcherBackend::Inotify,
+            watch_limit: Some(524_288),
+        };
+        let (ready_main, _) = build_poll_snapshots(Some(&ready));
+        let mailbox = Mailbox::default();
+
+        // Poller already cached Ready.
+        let shown = Some(ready_main.clone());
+        assert!(!poll_main_should_publish(
+            &mailbox,
+            shown.as_ref(),
+            &ready_main
+        ));
+
+        // Query A enters wait_until_ready during a brief restart and publishes Working,
+        // then Query B supersedes it and opens directly after recovery.
+        mailbox.mark_status_dirty();
+        mailbox.submit("new".into(), false);
+
+        // Even with the exact same Ready snapshot, the next poll must publish to restore Ready.
+        assert!(poll_main_should_publish(
+            &mailbox,
+            shown.as_ref(),
+            &ready_main
+        ));
+        // Once consumed, subsequent unchanged polls are skipped again.
+        assert!(!poll_main_should_publish(
+            &mailbox,
+            shown.as_ref(),
+            &ready_main
+        ));
     }
 
     #[test]

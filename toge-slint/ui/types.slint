@@ -46,6 +46,23 @@ export struct ContextMenuHints {
     properties: string,
 }
 
+// Shortcut text shown at the right of the status bar; empty when unassigned.
+export struct StatusHints {
+    open: string,
+    properties: string,
+    options: string,
+}
+
+// What the index service last reported about itself.
+export enum IndexHealth {
+    // It did not answer, or was not asked yet.
+    unavailable,
+    // Starting, loading or indexing.
+    working,
+    ready,
+    failed,
+}
+
 // One line of the batch rename preview.
 export struct BatchRenameEntry {
     before: string,

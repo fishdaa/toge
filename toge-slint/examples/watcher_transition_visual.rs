@@ -320,6 +320,7 @@ fn apply_options_status(opt: &OptionsWindow, status: &StatusResponse) {
     let view = format::live_updates_view(status, worker::watcher_degraded(status));
     opt.set_live_updates_status(view.status_text.into());
     opt.set_live_updates_headroom_note(view.headroom_note.into());
+    opt.set_live_updates_active(view.active);
     opt.set_live_updates_degraded(view.degraded);
     opt.set_live_updates_can_upgrade(view.can_upgrade);
     opt.set_live_updates_action_label(view.action_label.into());
@@ -369,7 +370,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let app_ui = windows::open()?;
     // Window 1: OptionsWindow (shown first for inotify -> headroom -> fanotify transition)
     let opt_ui = windows::create_options_window()?;
-    offscreen::set_active(1, 660, 550);
+    offscreen::set_active(1, 760, 580);
     opt_ui.show()?;
 
     // Deterministic Polkit upgrade handler for headless verification
@@ -433,6 +434,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         opt.get_live_updates_status(),
                         "Active: inotify (4,120 / 207,486 directories)"
                     );
+                    assert!(opt.get_live_updates_active());
                     assert!(opt.get_live_updates_can_upgrade());
                     assert_eq!(opt.get_live_updates_action_label(), "Upgrade to fanotify…");
                     assert_eq!(opt.get_live_updates_headroom_note(), "");
@@ -488,8 +490,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     app.set_watcher_banner_text(banner_text.into());
                     app.set_watcher_action_label(action_label.into());
                     app.set_index_status(format::index_status(&enospc).into());
+                    app.set_index_health(format::index_health(Some(&enospc)));
                     offscreen::set_active(0, WIDTH, HEIGHT);
-                    assert!(app.get_watcher_degraded());
+                    assert!(app.get_watcher_degraded() && !app.get_index_healthy());
                     assert!(app.get_watcher_banner_text().contains("watch limit"));
                     assert_eq!(app.get_watcher_action_label(), "Upgrade to fanotify…");
                 }

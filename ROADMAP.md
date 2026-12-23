@@ -58,6 +58,28 @@ right file:
   packaging validation
 - an [agent and contributor workflow guide](docs/agent-workflow.md)
 
+## v0.4.0 and v0.4.1: interface redesign
+
+The desktop client gets one consistent, native-looking interface that is readable
+in both Light and Dark.
+
+Shipped in `v0.4.0`:
+
+- a modular Slint UI, semantic `Theme` color tokens, and a set of vector SVG icons
+- a slim activity rail beside a full-width search bar with inline search options
+- removable pills for the filters in the query
+- a custom virtualized results table with file type icons and match highlighting
+- a resizable preview pane with quick actions
+
+In `v0.4.1`:
+
+- an Options window with a sidebar, settings grouped into cards, and a live
+  updates card that shows its state at a glance
+- a status bar with an index health dot and shortcut hints that follow the
+  configured keys
+- dialogs that share the same surfaces, borders, and spacing, with text at a
+  contrast of at least 4.5:1 in both themes
+
 ## Toward 1.0
 
 - stabilize the CLI, query syntax, configuration, and IPC protocol

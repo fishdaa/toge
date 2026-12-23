@@ -1,7 +1,7 @@
-import { VerticalBox, LineEdit, Button, AboutSlint, ScrollView, ListView } from "std-widgets.slint";
+import { LineEdit, Button, AboutSlint, ScrollView, ListView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { DiagnosticRow, BatchRenameEntry } from "types.slint";
-import { DiagnosticLine, ModalDialog } from "components.slint";
+import { Card, DiagnosticLine, HintText, ModalDialog } from "components.slint";
 
 export component PropertiesDialog inherits ModalDialog {
     in property <string> name;
@@ -15,7 +15,7 @@ export component PropertiesDialog inherits ModalDialog {
     callback hash-stopped();
     changed hash => { root.copied = false; }
     title: "Properties";
-    content-height: heading.preferred-height + row-list.preferred-height + footer.preferred-height + 72px;
+    content-height: heading.preferred-height + row-list.preferred-height + footer.preferred-height + 74px;
     function hash-pressed() {
         if (root.hashing) {
             root.hash-stopped();
@@ -43,19 +43,27 @@ export component PropertiesDialog inherits ModalDialog {
             font-size: 16px; font-weight: 700;
             overflow: elide; color: Theme.text;
         }
-        ScrollView {
+        Rectangle {
             vertical-stretch: 1;
             min-height: 60px;
-            viewport-width: self.visible-width;
-            viewport-height: row-list.preferred-height;
-            row-list := VerticalLayout {
-                spacing: 7px; padding-right: 14px;
-                for row in root.rows: DiagnosticLine { entry: row; }
+            background: Theme.canvas;
+            border-width: 1px; border-color: Theme.border;
+            border-radius: Theme.radius-md;
+            // Inside the border.
+            ScrollView {
+                x: 1px; y: 1px;
+                width: parent.width - 2px; height: parent.height - 2px;
+                viewport-width: self.visible-width;
+                viewport-height: row-list.preferred-height;
+                row-list := VerticalLayout {
+                    padding: 12px; padding-right: 16px;
+                    spacing: 7px;
+                    for row in root.rows: DiagnosticLine { entry: row; }
+                }
             }
         }
         footer := VerticalLayout {
             spacing: 12px;
-            if root.can-hash: Rectangle { height: 1px; background: Theme.divider; }
             HorizontalLayout {
                 visible: root.can-hash;
                 height: root.can-hash ? 34px : 0px;
@@ -154,11 +162,13 @@ export component BatchRenameDialog inherits ModalDialog {
         Rectangle {
             vertical-stretch: 1;
             min-height: 60px;
-            background: Theme.elevated;
-            border-radius: Theme.radius-sm;
-            clip: true;
+            background: Theme.canvas;
+            border-width: 1px; border-color: Theme.border;
+            border-radius: Theme.radius-md;
+            // Inside the border, with the first and last rows off the corners.
             ListView {
-                width: parent.width; height: parent.height;
+                x: 1px; y: 4px;
+                width: parent.width - 2px; height: parent.height - 8px;
                 for entry in root.entries: Rectangle {
                     height: entry.problem == "" ? 26px : 42px;
                     HorizontalLayout {
@@ -220,32 +230,40 @@ export component BatchRenameDialog inherits ModalDialog {
 
 export component AccessWindow inherits Window {
     title: "Toge — Live updates";
-    preferred-width: 460px; preferred-height: 320px;
-    min-width: 420px; min-height: 300px;
+    preferred-width: 480px; preferred-height: 340px;
+    min-width: 420px; min-height: 320px;
     background: Theme.canvas;
     in property <bool> granting: false;
     in property <string> message: "";
     callback approve();
     callback cancel();
     VerticalLayout {
-        padding: 24px; spacing: 16px;
-        Text { text: "Enable live file updates?"; font-size: 21px; font-weight: 700; color: Theme.text; }
-        Text {
-            text: "Toge needs administrator approval to monitor filesystem changes and keep search results up to date.";
-            wrap: word-wrap; color: Theme.text;
-        }
-        Text {
-            text: "This grants elevated filesystem access to the Toge background service. Approval applies to this build; rebuilding may require approval again.";
-            wrap: word-wrap; color: Theme.text;
+        padding: 20px; spacing: 16px;
+        Text { text: "Enable live file updates?"; font-size: 20px; font-weight: 700; color: Theme.text; wrap: word-wrap; }
+        Card {
+            border-radius: Theme.radius-lg;
+            Text {
+                text: "Toge needs administrator approval to monitor filesystem changes and keep search results up to date.";
+                wrap: word-wrap; color: Theme.text;
+            }
+            HintText {
+                text: "This grants elevated filesystem access to the Toge background service. Approval applies to this build; rebuilding may require approval again.";
+            }
         }
         Text {
             text: root.granting ? "Waiting for system approval…" : root.message;
+            vertical-stretch: 1;
             wrap: word-wrap; color: Theme.text;
         }
         HorizontalLayout {
-            spacing: 12px;
+            spacing: 8px;
+            alignment: end;
             Button { text: "Cancel"; enabled: !root.granting; clicked => { root.cancel(); } }
-            Button { text: root.granting ? "Waiting…" : "Enable live updates"; enabled: !root.granting; clicked => { root.approve(); } }
+            Button {
+                text: root.granting ? "Waiting…" : "Enable live updates"; primary: true;
+                enabled: !root.granting;
+                clicked => { root.approve(); }
+            }
         }
     }
 }
@@ -255,16 +273,25 @@ export component AboutWindow inherits Window {
     width: 360px; height: 295px;
     background: Theme.canvas;
     in property <string> version: "";
-    VerticalBox {
-        padding: 24px; spacing: 12px;
-        Text { text: "Toge"; font-size: 22px; font-weight: 700; color: Theme.text; horizontal-alignment: center; }
-        if root.version != "": Text {
-            text: root.version;
-            font-size: 13px;
-            color: Theme.text-secondary;
-            horizontal-alignment: center;
+    VerticalLayout {
+        padding: 16px;
+        Rectangle {
+            background: Theme.surface;
+            border-width: 1px; border-color: Theme.border;
+            border-radius: Theme.radius-lg;
+            VerticalLayout {
+                padding: 16px; spacing: 8px;
+                Text { text: "Toge"; font-size: 22px; font-weight: 700; color: Theme.text; horizontal-alignment: center; }
+                if root.version != "": Text {
+                    text: root.version;
+                    font-size: 13px;
+                    color: Theme.text-secondary;
+                    horizontal-alignment: center;
+                }
+                Text { text: "Fast local file search"; color: Theme.text; horizontal-alignment: center; }
+                Rectangle { height: 1px; background: Theme.divider; }
+                AboutSlint { vertical-stretch: 1; }
+            }
         }
-        Text { text: "Fast local file search"; color: Theme.text; horizontal-alignment: center; }
-        AboutSlint { }
     }
 }
