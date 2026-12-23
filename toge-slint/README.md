@@ -5,8 +5,8 @@ the software renderer. Release archives include `toge-slint` alongside the CLI
 and daemon.
 
 Download the archive for your Linux architecture from GitHub Releases, extract
-it, and run `./toge-slint` from the extracted directory. Keep the bundled `toged`
-next to it so the client uses a daemon with the matching session protocol.
+it, and run `./install.sh` for desktop integration (or `./toge-slint` directly).
+Keep the bundled `toged` next to it so the client uses a daemon with the matching session protocol.
 This guide describes the current checkout; see
 [Unreleased](../CHANGELOG.md#unreleased) for features added after the latest
 stable tag.
@@ -93,7 +93,7 @@ No Node, WebKit or Qt is needed for the Slint build. Runtime file actions use
 `xdg-open` and `gio trash`; the clipboard supports Wayland and X11 directly.
 
 Type the existing query syntax (`ext:pdf`, `folder:`, `path:src`, etc.). Search is
-initially debounced by 100 ms; Enter in the search field submits immediately.
+initially debounced by 30 ms; Enter in the search field submits immediately.
 The filter selector offers Everything, Files, Folders, Audio, Documents,
 Pictures, Video, and Archives. Choosing a preset replaces existing file-type
 filters while preserving the other query terms. Custom extension filters are

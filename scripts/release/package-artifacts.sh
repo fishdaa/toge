@@ -25,6 +25,8 @@ cp target/release/toged "$release_dir"/
 cp target/release/toge-slint "$release_dir"/
 cp toge-slint/README.md "$release_dir"/README-slint.md
 cp README.md CHANGELOG.md LICENSE "$release_dir"/
+cp scripts/install.sh scripts/uninstall.sh "$release_dir"/
+cp packaging/toge.desktop packaging/toge.svg "$release_dir"/
 tar -C release -czf "dist/${release_name}.tar.gz" "$(basename "$release_dir")"
 sha256sum "dist/${release_name}.tar.gz" >"dist/${release_name}.sha256"
 
