@@ -11,7 +11,7 @@
 //!
 //! ```sh
 //! cargo build -p toged
-//! cargo run -p toge-slint --example desktop_actions_visual -- <frames directory>
+//! cargo run -p toge-ui --example desktop_actions_visual -- <frames directory>
 //! ```
 #![allow(
     dead_code,

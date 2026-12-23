@@ -66,7 +66,7 @@ jobs:
       - name: Lint workspace
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      # Not `--all-targets`: each toge-slint example includes the client's modules,
+      # Not `--all-targets`: each toge-ui example includes the client's modules,
       # so it would build and run the whole client test suite once per example.
       # Clippy above still type-checks and lints every example.
       - name: Test workspace
@@ -83,7 +83,7 @@ jobs:
         env:
           FRAMES: ${{ runner.temp }}/visual-frames
         run: |
-          cargo build -p toge-slint --example theme_visual --example shortcuts_visual
+          cargo build -p toge-ui --example theme_visual --example shortcuts_visual
           for example in theme_visual shortcuts_visual; do
             echo "::group::$example"
             timeout 120 "target/debug/examples/$example" "$FRAMES/$example"

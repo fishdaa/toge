@@ -321,8 +321,8 @@ fn fixture() -> Index {
     let files = [
         ("Documents/Quarterly-Report.pdf", 2_450_000),
         ("Projects/toge/README.md", 18_900),
-        ("Projects/toge/toge-slint/ui/options.slint", 24_310),
-        ("Projects/toge/toge-slint/ui/theme.slint", 3_420),
+        ("Projects/toge/toge-ui/ui/options.slint", 24_310),
+        ("Projects/toge/toge-ui/ui/theme.slint", 3_420),
         ("Projects/toge/toge-core/src/matcher.rs", 96_200),
         ("Pictures/Holiday/beach-panorama.jpg", 6_300_000),
         ("Videos/options-walkthrough.webm", 12_800_000),

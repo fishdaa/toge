@@ -32,7 +32,7 @@ Toge is split into four crates:
 - `toge-core`: indexing, matching, sorting, config, and IPC primitives
 - `toged`: background daemon that builds and serves the index
 - `toge`: command-line client for querying the daemon
-- `toge-slint`: Slint desktop client for the daemon
+- `toge-ui`: Slint desktop client for the daemon (`toge-slint` through v0.4.1)
 
 Repository layout:
 
@@ -41,7 +41,7 @@ Repository layout:
 ├── toge-core/     # shared library
 ├── toged/         # daemon binary sources
 ├── toge/          # CLI binary sources
-├── toge-slint/    # desktop GUI sources
+├── toge-ui/       # desktop GUI sources
 ├── integrations/ # Noctalia launcher plugin
 ├── packaging/    # distribution packages, shell completions, and man page
 ├── scripts/      # installer, dev launcher, benchmarks, and release helpers
@@ -56,10 +56,10 @@ The runtime model is:
 1. `toged` scans and watches configured filesystem roots
 2. `toge-core` maintains the in-memory index and query engine
 3. `toge` sends search requests over a Unix domain socket and prints results
-4. `toge-slint` keeps results in daemon sessions and fetches visible pages
+4. `toge-ui` keeps results in daemon sessions and fetches visible pages
 5. The Noctalia plugin invokes `toge` for JSON results and daemon status
 
-Each crate's README documents its part of this flow: [toge-core](toge-core/README.md), [toged](toged/README.md), [toge](toge/README.md), and [toge-slint](toge-slint/README.md).
+Each crate's README documents its part of this flow: [toge-core](toge-core/README.md), [toged](toged/README.md), [toge](toge/README.md), and [toge-ui](toge-ui/README.md).
 See the [Noctalia integration guide](integrations/noctalia/toge/README.md) for
 launcher setup and CLI compatibility requirements.
 
@@ -87,7 +87,7 @@ Install the latest Linux release with:
 curl -fsSL https://raw.githubusercontent.com/fishdaa/toge/main/scripts/install.sh | sh
 ```
 
-Or download the archive for your architecture from [GitHub Releases](https://github.com/fishdaa/toge/releases), extract it, and run `./install.sh`. The installer places the CLI, daemon, desktop client, app icon, and desktop entry in your user directories, and writes `~/.config/toge/config.toml` (preserving an existing config unless you confirm overwrite or pass `--roots`/`--index-size`). When run in a terminal without `--yes`, it prompts for directories to index, watcher mode (`inotify` or `fanotify`), login autostart (`toge-slint --background`), and size indexing. Non-interactive flags include `--roots <comma-paths>`, `--watcher <inotify|fanotify>`, `--index-size`, `--no-autostart`, `--no-caps`, `--no-completions`, `--no-man`, and `--yes`. Run `./uninstall.sh` to remove the application files.
+Or download the archive for your architecture from [GitHub Releases](https://github.com/fishdaa/toge/releases), extract it, and run `./install.sh`. The installer places the CLI, daemon, desktop client, app icon, and desktop entry in your user directories, and writes `~/.config/toge/config.toml` (preserving an existing config unless you confirm overwrite or pass `--roots`/`--index-size`). When run in a terminal without `--yes`, it prompts for directories to index, watcher mode (`inotify` or `fanotify`), login autostart (`toge-ui --background`), and size indexing. Non-interactive flags include `--roots <comma-paths>`, `--watcher <inotify|fanotify>`, `--index-size`, `--no-autostart`, `--no-caps`, `--no-completions`, `--no-man`, and `--yes`. Run `./uninstall.sh` to remove the application files.
 
 From `v0.3.0`, the installer also adds bash, zsh, and fish completions and the
 `toge(1)` man page. bash (with the bash-completion package) and fish find them on
@@ -121,10 +121,11 @@ cargo build --workspace
 
 ### Desktop GUI
 
-Linux binary archives include `toge-slint`, `toge`, and `toged` for x86_64 and
-ARM64. Extract the archive and run `./toge-slint`; keep the bundled daemon beside
-it. The client uses Slint's software renderer and does not require Node or
-WebKit. See [the Slint guide](toge-slint/README.md) for system dependencies,
+Linux binary archives include `toge-ui`, `toge`, and `toged` for x86_64 and
+ARM64. Extract the archive and run `./toge-ui`; keep the bundled daemon beside
+it. The client was named `toge-slint` through v0.4.1, and that name stays as a
+compatibility symlink so existing keybinds keep working. The client uses Slint's software renderer and does not require Node or
+WebKit. See [the Slint guide](toge-ui/README.md) for system dependencies,
 keyboard controls, live-update setup, and current limitations. Release assets
 also include SHA-256 checksum files.
 
@@ -147,7 +148,7 @@ sudo setcap cap_sys_admin,cap_dac_read_search+ep ./toged
 
 ### Query Syntax
 
-Both `toge` and `toge-slint` share the same Everything-inspired query syntax:
+Both `toge` and `toge-ui` share the same Everything-inspired query syntax:
 
 | Syntax | Meaning | Example |
 | --- | --- | --- |
@@ -177,7 +178,7 @@ and its index under `~/.local/state/toge-dev/slint/toge`; only the temporary
 socket directory is removed when the development session ends.
 
 Use `make gui-release` for performance testing. It uses the same isolated
-development profile, but builds both `toge-slint` and `toged` with Rust
+development profile, but builds both `toge-ui` and `toged` with Rust
 release optimizations.
 
 Use a named profile when you need another independent set of development
@@ -273,7 +274,7 @@ Contributions, bug reports, and design feedback are welcome.
 If you want to help:
 
 - read [CONTRIBUTING.md](CONTRIBUTING.md) for the development workflow
-- review the crate READMEs and [Slint validation notes](toge-slint/validation.md) for project direction
+- review the crate READMEs and [Slint validation notes](toge-ui/validation.md) for project direction
 - open an issue or pull request for focused, well-scoped changes
 
 ## Security

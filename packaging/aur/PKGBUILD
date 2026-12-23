@@ -11,7 +11,7 @@ pkgdesc='Fast local file search with a daemon, CLI, and desktop client'
 arch=('x86_64' 'aarch64')
 url='https://github.com/fishdaa/toge'
 license=('Apache-2.0')
-# wayland and libxkbcommon are loaded at run time by toge-slint.
+# wayland and libxkbcommon are loaded at run time by toge-ui.
 depends=('fontconfig' 'gcc-libs' 'glibc' 'hicolor-icon-theme' 'libxkbcommon' 'wayland' 'xdg-utils')
 makedepends=('cargo')
 optdepends=(
@@ -36,11 +36,12 @@ prepare() {
 build() {
   cd "$pkgname-$pkgver"
   export RUSTUP_TOOLCHAIN=stable
-  cargo build --release --frozen --target-dir target -p toge -p toged -p toge-slint
+  cargo build --release --frozen --target-dir target -p toge -p toged -p toge-ui
 }
 
 package() {
   cd "$pkgname-$pkgver"
+  # Also links the former name toge-slint to toge-ui.
   sh packaging/install-files.sh "$pkgdir" target/release /usr
   install -Dm644 README.md CHANGELOG.md -t "$pkgdir/usr/share/doc/$pkgname"
 }

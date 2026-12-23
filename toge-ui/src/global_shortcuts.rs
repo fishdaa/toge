@@ -112,7 +112,7 @@ pub fn start() {
             PORTAL_AVAILABLE.store(false, Ordering::Release);
             CAN_CONFIGURE.store(false, Ordering::Release);
             publish(format!(
-                "Systemwide shortcuts unavailable: {error}. Use compositor bindings for toge-slint --toggle, --hide, or --new-window."
+                "Systemwide shortcuts unavailable: {error}. Use compositor bindings for toge-ui --toggle, --hide, or --new-window."
             ));
         }
     });
@@ -133,7 +133,7 @@ pub fn configure() {
         .is_some_and(|sender| sender.send(Command::Configure).is_ok());
     if !sent {
         publish(
-            "Systemwide shortcuts are unavailable on this desktop. Use compositor bindings for toge-slint --toggle, --hide, or --new-window.",
+            "Systemwide shortcuts are unavailable on this desktop. Use compositor bindings for toge-ui --toggle, --hide, or --new-window.",
         );
     }
 }

@@ -6,7 +6,7 @@
 //!
 //! ```sh
 //! cargo build --release -p toged
-//! cargo test --release -p toge-slint -- --ignored --nocapture ui_daemon_latency
+//! cargo test --release -p toge-ui -- --ignored --nocapture ui_daemon_latency
 //! ```
 //!
 //! `TOGE_BENCH_DIR` keeps the generated tree between runs (default: a directory
@@ -185,7 +185,7 @@ impl Drop for DaemonProcess {
 }
 
 fn spawn_daemon(dir: &Path, socket: &Path) -> DaemonProcess {
-    // target/release/deps/toge_slint-* -> target/release/toged
+    // target/release/deps/toge_ui-* -> target/release/toged
     let binary = std::env::current_exe()
         .unwrap()
         .ancestors()

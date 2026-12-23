@@ -621,7 +621,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 10 => {
                     click(options, COPY_TOGGLE_COMMAND);
-                    assert_eq!(offscreen::clipboard(), "toge-slint --toggle");
+                    assert_eq!(offscreen::clipboard(), "toge-ui --toggle");
                 }
                 11 => {
                     windows::apply_theme_to_all(preferences::Theme::Dark);

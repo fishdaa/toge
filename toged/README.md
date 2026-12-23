@@ -91,7 +91,7 @@ not the helper; from an extracted archive, use
 
 - `toge-core` provides indexing, query, IPC, and watcher primitives
 - `toge` acts as the user-facing command-line client
-- `toge-slint` uses result sessions for the desktop search interface
+- `toge-ui` uses result sessions for the desktop search interface
 
 For the overall architecture, see the repository root [README.md](../README.md).
 

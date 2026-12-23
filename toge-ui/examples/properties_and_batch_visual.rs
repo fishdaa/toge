@@ -9,7 +9,7 @@
 //!
 //! ```sh
 //! cargo build -p toged
-//! cargo run -p toge-slint --example properties_and_batch_visual -- [recording.webm]
+//! cargo run -p toge-ui --example properties_and_batch_visual -- [recording.webm]
 //! ```
 #![allow(
     dead_code,

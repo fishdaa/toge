@@ -26,7 +26,7 @@ def main() -> int:
         if not proc.name.isdecimal():
             continue
         try:
-            if proc.joinpath("comm").read_text().strip() != "toge-slint":
+            if proc.joinpath("comm").read_text().strip() != "toge-ui":
                 continue
             entries = proc.joinpath("environ").read_bytes().split(b"\0")
             environment = dict(entry.split(b"=", 1) for entry in entries if b"=" in entry)

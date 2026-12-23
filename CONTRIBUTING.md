@@ -48,7 +48,7 @@ claiming new visual coverage from a documentation update.
 
 For UI changes, follow [AGENTS.md](AGENTS.md): run automated tests first, then
 record and inspect the affected visual flow. Slint verification must exercise
-`toge-slint/ui/main.slint`, using a native window where possible or the offscreen
+`toge-ui/ui/main.slint`, using a native window where possible or the offscreen
 Slint software renderer. Keep artifacts outside version control and share the
 recording as AGENTS.md describes.
 

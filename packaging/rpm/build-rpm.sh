@@ -16,7 +16,7 @@ fi
 for tool in rpmbuild desktop-file-validate; do
   command -v "$tool" >/dev/null || { printf '%s is required\n' "$tool" >&2; exit 1; }
 done
-for bin in toge toged toge-slint; do
+for bin in toge toged toge-ui; do
   [[ -f "$bin_dir/$bin" ]] || { printf 'Missing binary: %s\n' "$bin_dir/$bin" >&2; exit 1; }
 done
 bin_dir="$(cd "$bin_dir" && pwd)"

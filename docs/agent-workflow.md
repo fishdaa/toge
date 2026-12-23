@@ -12,7 +12,7 @@ explains how to work within them.
 | `toge-core/` | Index, query parsing, matching, sorting, config, IPC types, watchers | Print, own a process lifecycle, or depend on another workspace crate |
 | `toged/` | Daemon lifecycle, index persistence, watching, serving requests | Contain query semantics or presentation |
 | `toge/` | CLI output, exit codes, starting the daemon | Read the index directly or reimplement matching |
-| `toge-slint/` | Desktop UI, previews, file actions, tray, global shortcuts | Block the UI thread on IPC, file, or D-Bus work |
+| `toge-ui/` | Desktop UI, previews, file actions, tray, global shortcuts | Block the UI thread on IPC, file, or D-Bus work |
 | `integrations/` | Launcher plugins that call the `toge` CLI | Use the IPC protocol directly |
 | `packaging/`, `scripts/` | Distribution metadata, installer, release helpers | – |
 
@@ -42,12 +42,12 @@ configuration, index, or daemon: point `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, and
 
 ## Offscreen Slint visual tests
 
-The examples named `toge-slint/examples/*_visual.rs` drive the real
-`toge-slint/ui/main.slint` UI. Those with a headless platform render through
+The examples named `toge-ui/examples/*_visual.rs` drive the real
+`toge-ui/ui/main.slint` UI. Those with a headless platform render through
 Slint's software renderer, without a GPU or display:
 
 ```bash
-cargo run -p toge-slint --example theme_visual -- visual-test-artifacts/theme
+cargo run -p toge-ui --example theme_visual -- visual-test-artifacts/theme
 ffmpeg -framerate 2 -i visual-test-artifacts/theme/frame-%04d.ppm visual-test-artifacts/theme.webm
 ```
 
@@ -74,7 +74,7 @@ check fails.
 
 ## Mock D-Bus portal
 
-`toge-slint/examples/shortcuts_visual.rs` is the reference for testing the
+`toge-ui/examples/shortcuts_visual.rs` is the reference for testing the
 `org.freedesktop.portal.GlobalShortcuts` client:
 
 1. Start a private `dbus-daemon --session --nofork --print-address`.
@@ -100,18 +100,18 @@ portal and tray support changes between desktop versions.
 | --- | --- | --- |
 | KDE Plasma | Portal; the granted key can be changed in System Settings | Built in |
 | GNOME | Portal in recent versions (48 and later) | Needs the AppIndicator extension |
-| Sway | No portal support; bind `toge-slint --toggle` in the config | Bar with a tray, such as Waybar or swaybar |
+| Sway | No portal support; bind `toge-ui --toggle` in the config | Bar with a tray, such as Waybar or swaybar |
 | Hyprland | Portal through `xdg-desktop-portal-hyprland`; the key is bound in the Hyprland config | Bar with a tray, such as Waybar |
-| niri | No portal support; bind `toge-slint --toggle` with `spawn` | Bar with a tray, such as Waybar or Noctalia |
+| niri | No portal support; bind `toge-ui --toggle` with `spawn` | Bar with a tray, such as Waybar or Noctalia |
 
 On each desktop:
 
-- [ ] `toge-slint --toggle` shows, focuses, and hides the window, and typing goes
+- [ ] `toge-ui --toggle` shows, focuses, and hides the window, and typing goes
       to the search field at once
 - [ ] The global shortcut works, or Options → Shortcuts shows the fallback command
 - [ ] The tray menu works; without a tray, closing the window does not strand a
       hidden process
-- [ ] `toge-slint --background` starts without opening a window
+- [ ] `toge-ui --background` starts without opening a window
 - [ ] Copying a path or file pastes into the desktop's file manager
 - [ ] Open and Open containing folder launch the default applications
 - [ ] System theme follows the desktop, and Light and Dark override it

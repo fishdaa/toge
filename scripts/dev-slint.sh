@@ -14,10 +14,10 @@ case "$DEV_PROFILE" in
 esac
 # Cargo may use CARGO_TARGET_DIR, a configured target directory, or a target
 # triple. Run the executables produced by this build, never a guessed old path.
-BUILD_OUTPUT="$(mktemp /tmp/toge-slint-build.XXXXXX)"
+BUILD_OUTPUT="$(mktemp /tmp/toge-ui-build.XXXXXX)"
 trap 'rm -f "$BUILD_OUTPUT"' EXIT
 BUILD_STATUS=0
-cargo build "${CARGO_ARGS[@]}" -p toge-slint -p toged --message-format=json-render-diagnostics >"$BUILD_OUTPUT" || BUILD_STATUS=$?
+cargo build "${CARGO_ARGS[@]}" -p toge-ui -p toged --message-format=json-render-diagnostics >"$BUILD_OUTPUT" || BUILD_STATUS=$?
 BUILT_EXECUTABLES="$(python3 - "$BUILD_OUTPUT" "$BUILD_STATUS" <<'PYTHON'
 import json
 import os
@@ -38,11 +38,11 @@ with open(sys.argv[1]) as messages:
                 executables[target["name"]] = executable
 if int(sys.argv[2]):
     sys.exit(int(sys.argv[2]))
-for name in ("toge-slint", "toged"):
+for name in ("toge-ui", "toged"):
     executable = executables.get(name)
     if not executable or not os.path.isfile(executable) or not os.access(executable, os.X_OK):
         sys.exit(f"Cargo did not report a runnable {name} executable; refusing to launch an old build.")
-for name in ("toge-slint", "toged"):
+for name in ("toge-ui", "toged"):
     print(executables[name])
 PYTHON
 )"
@@ -56,7 +56,7 @@ echo "Daemon executable: $DAEMON_BIN"
 # Ask through the native Slint UI if this build lost its file capabilities.
 "$SLINT_BIN" --request-watcher-access "$DAEMON_BIN"
 bash "$REPO_ROOT/scripts/check-toged-capabilities.sh" "$DAEMON_BIN"
-DEV_RUNTIME_DIR="$(mktemp -d /tmp/toge-slint-dev.XXXXXX)"
+DEV_RUNTIME_DIR="$(mktemp -d /tmp/toge-ui-dev.XXXXXX)"
 PID_DAEMON=""
 cleanup() {
   if [ -n "$PID_DAEMON" ]; then

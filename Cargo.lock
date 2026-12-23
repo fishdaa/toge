@@ -4798,7 +4798,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "toge-slint"
+name = "toge-ui"
 version = "0.4.1"
 dependencies = [
  "clipboard-rs",

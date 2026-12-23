@@ -61,7 +61,7 @@ cp "%{toge_root}/LICENSE" "%{toge_root}/README.md" "%{toge_root}/CHANGELOG.md" .
 
 %build
 %if %{without prebuilt}
-cargo build --release --locked --target-dir target -p toge -p toged -p toge-slint
+cargo build --release --locked --target-dir target -p toge -p toged -p toge-ui
 %endif
 
 %install
@@ -70,12 +70,16 @@ sh packaging/install-files.sh %{buildroot} "%{?toge_bin_dir}%{!?toge_bin_dir:tar
 %check
 desktop-file-validate %{buildroot}%{_datadir}/applications/toge.desktop
 %{buildroot}%{_bindir}/toge --version
+%{buildroot}%{_bindir}/toge-ui --version
+%{buildroot}%{_bindir}/toge-slint --version
 
 %files
 %license LICENSE
 %doc README.md CHANGELOG.md
 %{_bindir}/toge
 %{_bindir}/toged
+%{_bindir}/toge-ui
+# Compatibility symlink to toge-ui.
 %{_bindir}/toge-slint
 %{_datadir}/applications/toge.desktop
 %{_datadir}/icons/hicolor/scalable/apps/toge.svg

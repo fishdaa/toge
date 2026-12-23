@@ -39,7 +39,7 @@ key = "gui_command"
 type = "string"
 label_key = "settings.gui_command.label"
 description_key = "settings.gui_command.description"
-default = "toge-slint"
+default = "toge-ui"
 advanced = true
 
 [[launcher_provider]]

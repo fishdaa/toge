@@ -1,12 +1,13 @@
 #!/bin/sh
 # Start the desktop client, or the bundled CLI/daemon when the AppImage is run
-# through a symlink named `toge` or `toged`.
+# through a symlink named `toge` or `toged`. Any other name, including the former
+# `toge-slint`, starts the desktop client.
 set -eu
 
 here=$(dirname -- "$(readlink -f -- "$0")")
 case ${ARGV0:-} in
   toge | */toge) bin=toge ;;
   toged | */toged) bin=toged ;;
-  *) bin=toge-slint ;;
+  *) bin=toge-ui ;;
 esac
 exec "$here/usr/bin/$bin" "$@"
