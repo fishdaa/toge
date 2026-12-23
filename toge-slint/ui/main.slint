@@ -198,9 +198,12 @@ export component AppWindow inherits Window {
     private property <int> range-start: min(root.selection-anchor, root.selected);
     private property <int> range-end: min(root.rows.length - 1, max(root.selection-anchor, root.selected));
     private property <bool> selected-details-visible: root.selected >= 0 && root.selected < root.rows.length
-        && root.rows[root.selected][1].text != "";
+        && root.rows[root.selected][0].text != "";
     private property <string> selected-preview-path: root.selected-details-visible
-        ? root.rows[root.selected][1].text + "/" + root.rows[root.selected][0].text : "";
+        ? (root.rows[root.selected][1].text == "" || root.rows[root.selected][1].text == "/"
+            ? "/" + root.rows[root.selected][0].text
+            : root.rows[root.selected][1].text + "/" + root.rows[root.selected][0].text)
+        : "";
     changed selected-preview-path => {
         match-scroll.stop();
         entry-list.viewport-y = 0px;
@@ -337,6 +340,7 @@ export component AppWindow inherits Window {
         root.close-overlays();
         root.bookmarks-requested();
         root.bookmarks-open = true;
+        window-keys.focus();
     }
     public function close-bookmarks() {
         root.bookmarks-open = false;
@@ -523,7 +527,7 @@ export component AppWindow inherits Window {
         }
     }
 
-    FocusScope {
+    window-keys := FocusScope {
         width: 100%; height: 100%;
         // Up/Down step through results from anywhere in the
         // window, including the search field, without moving keyboard focus.
@@ -546,7 +550,7 @@ export component AppWindow inherits Window {
                 return accept;
             }
             // Also from the search field, where Enter would submit the search.
-            if (action == "properties" && root.selected >= 0 && !root.preview-text-has-focus) {
+            if (!root.popover-open && !root.context-menu-open && action == "properties" && root.selected >= 0 && !root.preview-text-has-focus) {
                 root.action("properties");
                 return accept;
             }
@@ -620,7 +624,7 @@ export component AppWindow inherits Window {
                         let open = !root.filter-open;
                         root.close-overlays();
                         root.filter-open = open;
-                        if (!open) { search.focus(); }
+                        if (open) { window-keys.focus(); } else { search.focus(); }
                     }
                 }
                 Rectangle { vertical-stretch: 1; }
@@ -634,13 +638,14 @@ export component AppWindow inherits Window {
                 export-button := RailButton {
                     tooltip: !root.popover-open;
                     active: root.export-open;
-                    enabled: root.rows.length > 0 && !root.busy && !root.rename-working;
+                    enabled: root.rows.length > 0 && !root.busy && !root.rename-working && root.rename-row < 0;
                     accessible-name: "Export results";
                     icon: @image-url("icons/export.svg");
                     clicked => {
                         let open = !root.export-open;
                         root.close-overlays();
                         root.export-open = open;
+                        if (open) { window-keys.focus(); } else { search.focus(); }
                     }
                 }
                 help-button := RailButton {
@@ -652,6 +657,7 @@ export component AppWindow inherits Window {
                         let open = !root.help-open;
                         root.close-overlays();
                         root.help-open = open;
+                        if (open) { window-keys.focus(); } else { search.focus(); }
                     }
                 }
                 RailButton {
@@ -751,8 +757,8 @@ export component AppWindow inherits Window {
                 width: parent.width - (root.preview-visible ? root.preview-width + 5px : 0px);
                 forward-focus: table;
                 key-pressed(event) => {
-                    // Let the inline field handle text shortcuts and Enter itself.
-                    if (root.rename-path != "") { return reject; }
+                    // Let the inline field or active overlay handle keys instead of the table.
+                    if (root.rename-path != "" || root.popover-open || root.modal-open) { return reject; }
                     let action = root.shortcut-action(event.text, event.modifiers.control, event.modifiers.alt, event.modifiers.shift, event.modifiers.meta);
                     if (action == "open" || action == "copy" || action == "copy-path" || action == "cut" || action == "rename" || action == "delete" || action == "delete-permanently") {
                         root.action(action); return accept;
@@ -775,6 +781,7 @@ export component AppWindow inherits Window {
                 // Rows that fit in the viewport, less one so a page step keeps context.
                 property <int> page-rows: max(1, floor(table.visible-height / max(1px, table.viewport-height / max(1, root.rows.length))) - 1);
                 table := ResultsTable {
+                    keyboard-enabled: !root.popover-open && !root.modal-open && root.rename-row < 0;
                     width: 100%; height: 100%;
                     rows: root.rows;
                     query: root.query-text;
@@ -890,7 +897,7 @@ export component AppWindow inherits Window {
                             alignment: center;
                             padding-top: 6px;
                             Button {
-                                text: "Clear filters";
+                                text: "Clear search";
                                 clicked => { root.clear-search(); }
                             }
                         }
@@ -1048,6 +1055,7 @@ export component AppWindow inherits Window {
                                     width: 26px; height: 26px; y: (parent.height - self.height) / 2;
                                     flat: true;
                                     icon-size: 15px;
+                                    enabled: !root.rename-working && root.rename-row < 0;
                                     accessible-name: "Open";
                                     icon: @image-url("icons/external-link.svg");
                                     clicked => { root.resolved-action("open", [root.selected-preview-path]); }
@@ -1056,6 +1064,7 @@ export component AppWindow inherits Window {
                                     width: 26px; height: 26px; y: (parent.height - self.height) / 2;
                                     flat: true;
                                     icon-size: 15px;
+                                    enabled: !root.rename-working && root.rename-row < 0;
                                     accessible-name: "Reveal in folder";
                                     icon: @image-url("icons/folder.svg");
                                     clicked => { root.resolved-action("parent", [root.selected-preview-path]); }
@@ -1064,6 +1073,7 @@ export component AppWindow inherits Window {
                                     width: 26px; height: 26px; y: (parent.height - self.height) / 2;
                                     flat: true;
                                     icon-size: 15px;
+                                    enabled: !root.rename-working && root.rename-row < 0;
                                     accessible-name: "Copy path";
                                     icon: @image-url("icons/copy.svg");
                                     clicked => { root.resolved-action("copy-path", [root.selected-preview-path]); }
@@ -1072,6 +1082,7 @@ export component AppWindow inherits Window {
                                     width: 26px; height: 26px; y: (parent.height - self.height) / 2;
                                     flat: true;
                                     icon-size: 15px;
+                                    enabled: !root.rename-working && root.rename-row < 0;
                                     accessible-name: "Properties";
                                     icon: @image-url("icons/info.svg");
                                     clicked => { root.action("properties"); }
@@ -1285,7 +1296,8 @@ export component AppWindow inherits Window {
                                                 text: token.text;
                                                 visible: !root.preview-wrap;
                                                 font-family: root.preview-font-family; font-size: 13px;
-                                                color: token.color;
+                                                color: line.number > 0 && line.number == root.preview-match-line
+                                                    ? Theme.text : token.color;
                                             }
                                         }
                                     }

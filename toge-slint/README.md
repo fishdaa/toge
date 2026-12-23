@@ -130,7 +130,7 @@ whole words (`ww:`), `.*` regular expression (`regex:`), and `/` match the path
 
 Filters in the query, such as `ext:`, `dm:`, `size:`, `path:"my dir"` or a chosen file
 type, are listed below the search field. The `×` of a filter removes it from the query.
-When nothing matches, **Clear filters** empties the search.
+When nothing matches, **Clear search** empties the search.
 
 Drag the divider beside the preview pane to resize it, or double-click it for the
 default width. The width is remembered in `toge/slint-ui.toml`. The pane's header has

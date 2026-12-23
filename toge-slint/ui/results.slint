@@ -84,6 +84,7 @@ export component ResultsTable {
     in property <[[StandardListViewItem]]> rows;
     in property <string> query;
     in-out property <int> current-row: -1;
+    in property <bool> keyboard-enabled: true;
     // Rows highlighted along with the current one; none while the start is negative.
     in property <int> range-start: -1;
     in property <int> range-end: -1;
@@ -247,6 +248,7 @@ export component ResultsTable {
         x: 0px;
         width: 0px; // Do not react on clicks.
         key-pressed(event) => {
+            if (!root.keyboard-enabled) { return reject; }
             if (event.text == Key.UpArrow) { root.set-current-row(root.current-row - 1); return accept; }
             if (event.text == Key.DownArrow) { root.set-current-row(root.current-row + 1); return accept; }
             return reject;
