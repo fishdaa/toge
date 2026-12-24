@@ -60,6 +60,10 @@ Print at most
 .I n
 results.
 .TP
+.BR \-filter " \fIname\fR"
+Search within the custom filter with this name or macro.
+May be repeated.
+.TP
 .BR \-sort " \fIkey\fR"
 Sort by
 .BR name ", " path ", " size ", " modified ", " ext ,
@@ -184,6 +188,13 @@ Matches that share their name or their size with another match.
 .TP
 .BR audio: ", " doc: ", " pic: ", " video: ", " zip:
 File type presets.
+.TP
+.BR rust: ", " rust:parser
+A custom filter with the macro
+.BR rust ,
+alone or together with a term.
+See
+.BR FILES .
 .PP
 Quote search text that contains shell metacharacters such as
 .BR | ", " * ", " ! ", " > ", or " ; .
@@ -220,6 +231,16 @@ Path of the daemon socket.
 Daemon configuration (default
 .IR ~/.config/toge/config.toml ).
 .TP
+.I $XDG_CONFIG_HOME/toge/filters.toml
+Custom filters, as
+.B [[filter]]
+tables with a
+.BR name ,
+an optional
+.BR macro_name ,
+and a
+.BR query .
+.TP
 .I $XDG_STATE_HOME/toge/
 Index, run history, and daemon socket (default
 .IR ~/.local/state/toge/ ).
@@ -227,6 +248,7 @@ Index, run history, and daemon socket (default
 .nf
 toge report 2026
 toge \-n 20 \-sort modified\-desc \(aqext:pdf;docx\(aq
+toge \-filter \(aqRust code\(aq parser
 toge \-\-json \-\-no\-wait \-\- \-draft
 .fi
 .SH SEE ALSO

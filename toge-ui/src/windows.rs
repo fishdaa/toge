@@ -1,8 +1,11 @@
 //! Search windows. Each window has its own query, daemon session and worker;
 //! table settings and the About window are shared.
 use crate::diagnostics::{self, Snapshot};
+use crate::home::{self, Plan};
 use crate::instance::Request;
-use crate::{AboutWindow, AppWindow, OptionsWindow, preferences, settings, shortcuts, worker};
+use crate::{
+    AboutWindow, AppWindow, OptionsWindow, options_search, preferences, settings, shortcuts, worker,
+};
 use slint::ComponentHandle;
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -93,7 +96,7 @@ fn reveal(ui: &AppWindow) -> Result<(), slint::PlatformError> {
     Ok(())
 }
 
-/// Open and show a new search window listing the whole index.
+/// Open and show a new search window with the home search.
 pub fn open() -> Result<AppWindow, slint::PlatformError> {
     let ui = AppWindow::new()?;
     ui.set_rows(slint::ModelRc::from(Rc::new(
@@ -114,6 +117,8 @@ pub fn open() -> Result<AppWindow, slint::PlatformError> {
     });
     ui.on_about(show_about);
     ui.on_open_options(show_options);
+    ui.on_manage_filters(|| show_filters(None));
+    ui.on_save_as_filter(|query| show_filters(Some(&query)));
     ui.on_new_window(|| handle(Request::NewWindow));
     ui.on_enable_live_updates(enable_live_updates);
     if GRANTING_LIVE_UPDATES.load(Ordering::Relaxed) {
@@ -145,15 +150,11 @@ pub fn open() -> Result<AppWindow, slint::PlatformError> {
         let weak = ui.as_weak();
         let assist = assist.clone();
         let callback = move |text: slint::SharedString| {
-            m.submit(text.to_string(), immediate);
             if let Some(ui) = weak.upgrade() {
+                search(&ui, &m, &text, immediate);
                 crate::search_controls::sync(&ui, &text);
                 assist.query_changed(&ui, &text, immediate);
-                ui.set_busy(true);
-                ui.set_has_error(false);
-                ui.set_has_query_error(false);
                 ui.set_notice("".into());
-                ui.set_status("Searching…".into());
             }
         };
         if immediate {
@@ -182,8 +183,10 @@ pub fn open() -> Result<AppWindow, slint::PlatformError> {
     });
     crate::actions::connect(&ui);
     ui.show()?;
-    worker::start(mailbox.clone(), ui.as_weak());
-    mailbox.submit(String::new(), true);
+    let wake_daemon = preference_state().borrow().home.plan("") == Plan::Nothing;
+    worker::start(mailbox.clone(), ui.as_weak(), wake_daemon);
+    search(&ui, &mailbox, "", true);
+    crate::search_controls::sync(&ui, "");
     APP.with_borrow_mut(|app| {
         app.windows.insert(
             0,
@@ -195,6 +198,36 @@ pub fn open() -> Result<AppWindow, slint::PlatformError> {
         );
     });
     Ok(ui)
+}
+
+/// Search for `text`, or do what is set for an empty search. Whatever the window
+/// searched for before no longer changes it.
+fn search(ui: &AppWindow, mailbox: &worker::Mailbox, text: &str, immediate: bool) {
+    crate::filters::refresh();
+    let plan = preference_state().borrow().home.plan(text);
+    let table = mailbox.sort().unwrap_or((-1, true));
+    let (column, ascending) = match &plan {
+        Plan::Search { sort, .. } if sort.key().is_some() => sort.column(),
+        _ => table,
+    };
+    ui.set_sort_column(column);
+    ui.set_sort_ascending(ascending);
+    ui.set_home_hidden(plan == Plan::Nothing);
+    match plan {
+        Plan::Nothing => {
+            mailbox.cancel();
+            ui.set_home_query("".into());
+            worker::show_nothing(ui);
+        }
+        Plan::Search { text, home, sort } => {
+            ui.set_home_query(if home { text.as_str() } else { "" }.into());
+            mailbox.submit(text, sort.key(), immediate);
+            ui.set_busy(true);
+            ui.set_has_error(false);
+            ui.set_has_query_error(false);
+            ui.set_status("Searching…".into());
+        }
+    }
 }
 
 /// Close one window for good; the GUI exits once no window remains, unless
@@ -345,6 +378,7 @@ fn refresh_options_state(ui: &OptionsWindow) {
     ui.set_hide_on_open(hide_on_open());
     ui.set_run_history_enabled(run_history_enabled());
     ui.set_run_history_message("".into());
+    options_search::show(ui, &preference_state().borrow().home);
     ui.set_autostart_enabled(settings::autostart_enabled(&settings::xdg_config_home()));
     match settings::load_config(&settings::config_path()) {
         Ok(config) => apply_config_to_options(ui, &config),
@@ -499,13 +533,45 @@ fn trigger_reindex(ui: &OptionsWindow, config_changed: bool, folder_tab: bool) {
 
 /// Run every open window's search again.
 fn resubmit_searches() {
+    for (ui, mailbox) in search_windows() {
+        search(&ui, &mailbox, &ui.get_query_text(), true);
+    }
+}
+
+/// Searching calls back into this module, so it must not happen while the
+/// list of windows is borrowed.
+fn search_windows() -> Vec<(AppWindow, Arc<worker::Mailbox>)> {
     APP.with_borrow(|app| {
-        for entry in &app.windows {
-            entry
-                .mailbox
-                .submit(entry.ui.get_query_text().to_string(), true);
+        app.windows
+            .iter()
+            .map(|entry| (entry.ui.clone_strong(), entry.mailbox.clone()))
+            .collect()
+    })
+}
+
+/// Apply a changed home search to the windows that show it.
+pub fn home_changed() {
+    for (ui, mailbox) in search_windows() {
+        let text = ui.get_query_text();
+        if home::is_empty(&text) {
+            search(&ui, &mailbox, &text, true);
         }
-    });
+    }
+}
+
+/// Apply changed custom filters to every window.
+pub fn filters_changed() {
+    crate::filters::refresh();
+    for (ui, mailbox) in search_windows() {
+        let text = ui.get_query_text();
+        crate::search_controls::sync(&ui, &text);
+        let plan = preference_state().borrow().home.plan(&text);
+        if let Plan::Search { text: planned, .. } = plan
+            && toge_core::filters::may_use_macros(&planned)
+        {
+            search(&ui, &mailbox, &text, true);
+        }
+    }
 }
 
 /// Exclude the selected folders, or the folders of selected files, and restart
@@ -584,6 +650,7 @@ pub fn create_options_window() -> Result<OptionsWindow, slint::PlatformError> {
     show_shortcuts(&ui, &state.borrow());
     show_global_shortcut_state(&ui, &state.borrow(), &crate::global_shortcuts::status());
     refresh_options_state(&ui);
+    options_search::connect(&ui, &preference_state());
 
     let weak = ui.as_weak();
     let pref_state = preference_state();
@@ -835,6 +902,20 @@ pub fn create_options_window() -> Result<OptionsWindow, slint::PlatformError> {
 }
 
 pub fn show_options() {
+    options_window();
+}
+
+/// Open the custom filters in Options, with a new one for `query` if given.
+fn show_filters(query: Option<&str>) {
+    if let Some(ui) = options_window() {
+        ui.invoke_show_filters();
+        if let Some(query) = query {
+            ui.invoke_new_filter(query.into());
+        }
+    }
+}
+
+fn options_window() -> Option<OptionsWindow> {
     let options = match APP.with_borrow(|app| {
         app.options
             .as_ref()
@@ -851,16 +932,17 @@ pub fn show_options() {
             }
             Err(error) => {
                 eprintln!("Could not open Options: {error}");
-                return;
+                return None;
             }
         },
     };
     options.window().set_minimized(false);
     if let Err(error) = options.show() {
         eprintln!("Could not show Options: {error}");
-    } else {
-        options.invoke_focus_recorder();
+        return None;
     }
+    options.invoke_focus_recorder();
+    Some(options)
 }
 
 /// Show the latest desktop portal status and granted triggers in Options.
@@ -926,6 +1008,7 @@ fn enable_live_updates() {
         })();
         let _ = slint::invoke_from_event_loop(move || {
             GRANTING_LIVE_UPDATES.store(false, Ordering::Release);
+            let restarted = outcome.is_ok();
             APP.with_borrow(|app| match outcome {
                 Ok(status) => {
                     let (index_status, degraded, banner_copy, error, general_note) = match status {
@@ -976,11 +1059,6 @@ fn enable_live_updates() {
                                 .ui
                                 .set_index_health(crate::format::index_health(status.as_ref()));
                         }
-                        entry.ui.set_has_error(false);
-                        entry.ui.set_has_query_error(false);
-                        entry
-                            .mailbox
-                            .submit(entry.ui.get_query_text().to_string(), true);
                     }
                     if let Some(options) = &app.options {
                         options.set_live_updates_granting(false);
@@ -1013,6 +1091,9 @@ fn enable_live_updates() {
                     }
                 }
             });
+            if restarted {
+                resubmit_searches();
+            }
         });
     });
 }

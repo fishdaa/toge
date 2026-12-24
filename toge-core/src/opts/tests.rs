@@ -225,3 +225,12 @@ fn activity_sorts_default_to_the_most_active_first() {
         assert_eq!(Query::parse(&opts.search).unwrap().sort, expected);
     }
 }
+
+#[test]
+fn custom_filters_are_collected_by_name() {
+    let args = ["toge", "--filter", "Rust code", "-filter", "work", "main"];
+    let opts = NdlOptions::parse(args.map(String::from)).unwrap();
+    assert_eq!(opts.filters, ["Rust code", "work"]);
+    assert_eq!(opts.search, "main");
+    assert!(NdlOptions::parse(["toge", "--filter"].map(String::from)).is_err());
+}

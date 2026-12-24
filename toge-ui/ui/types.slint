@@ -51,6 +51,7 @@ export struct StatusHints {
     open: string,
     properties: string,
     options: string,
+    history: string,
 }
 
 // What the index service last reported about itself.
@@ -93,6 +94,16 @@ export struct FilterPreset {
     label: string,
     kind: string,
     index: int,
+}
+
+// One of the user's own filters.
+export struct CustomFilterEntry {
+    name: string,
+    // Used as `macro-name:` in searches; empty when it has none.
+    macro-name: string,
+    query: string,
+    // Whether the search in the window uses it.
+    active: bool,
 }
 
 // A filter in the query, such as "size" and ">10mb".

@@ -1,3 +1,4 @@
+use crate::home::{HomeMode, HomeSearch, HomeSort};
 use std::cell::RefCell;
 use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -103,7 +104,7 @@ where
     ui.global::<crate::Theme>().invoke_set_mode(theme.index());
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct UiState {
     pub sort: Option<SortState>,
     pub column_widths: Option<ColumnWidths>,
@@ -115,6 +116,8 @@ pub struct UiState {
     pub hide_on_open: bool,
     /// Count opened files and folders, for `runcount:`.
     pub run_history_enabled: bool,
+    /// What an empty search lists.
+    pub home: HomeSearch,
 }
 
 impl Default for UiState {
@@ -127,6 +130,7 @@ impl Default for UiState {
             theme: Theme::System,
             hide_on_open: false,
             run_history_enabled: true,
+            home: HomeSearch::default(),
         }
     }
 }
@@ -155,14 +159,16 @@ impl UiState {
             mut theme,
             mut hide_on_open,
             mut run_history_enabled,
+            mut home,
             ..
         } = Self::default();
         for line in text.lines() {
-            let Some((key, value)) = line.split('#').next().unwrap_or_default().split_once('=')
-            else {
+            let Some((key, value)) = line.split_once('=') else {
                 continue;
             };
-            let value = value.trim();
+            let string = toge_core::filters::parse_toml_string(value);
+            // Of the strings, only the home query may hold a #.
+            let value = value.split('#').next().unwrap_or_default().trim();
             match key.trim() {
                 "sort_column" => column = value.parse::<i32>().ok(),
                 "sort_ascending" => ascending = value.parse::<bool>().ok(),
@@ -198,6 +204,17 @@ impl UiState {
                         run_history_enabled = enabled;
                     }
                 }
+                "home_mode" => {
+                    if let Some(mode) = string.as_deref().and_then(HomeMode::parse) {
+                        home.mode = mode;
+                    }
+                }
+                "home_query" => home.query = string.unwrap_or_default(),
+                "home_sort" => {
+                    if let Some(sort) = string.as_deref().and_then(HomeSort::parse) {
+                        home.sort = sort;
+                    }
+                }
                 _ => {}
             }
         }
@@ -213,6 +230,7 @@ impl UiState {
             theme,
             hide_on_open,
             run_history_enabled,
+            home,
         })
     }
 
@@ -245,6 +263,13 @@ impl UiState {
         let _ = writeln!(text, "theme = \"{}\"", self.theme.as_str());
         let _ = writeln!(text, "hide_on_open = {}", self.hide_on_open);
         let _ = writeln!(text, "run_history_enabled = {}", self.run_history_enabled);
+        let _ = writeln!(
+            text,
+            "home_mode = \"{}\"\nhome_query = {}\nhome_sort = \"{}\"",
+            self.home.mode.as_str(),
+            toge_core::filters::format_toml_string(&self.home.query),
+            self.home.sort.as_str()
+        );
         let parent = path
             .parent()
             .ok_or_else(|| io::Error::other("Missing settings directory"))?;
@@ -287,7 +312,7 @@ pub fn connect(
     state: Rc<RefCell<UiState>>,
     mailbox: Arc<crate::worker::Mailbox>,
 ) {
-    let current = *state.borrow();
+    let current = state.borrow().clone();
     if let Some(sort) = current.sort {
         mailbox.set_sort(Some((sort.column, sort.ascending)));
         ui.invoke_apply_sort(sort.column, sort.ascending);
@@ -450,6 +475,7 @@ mod tests {
             theme: Theme::System,
             hide_on_open: false,
             run_history_enabled: true,
+            home: HomeSearch::default(),
         };
         hidden.save(&path).unwrap();
         assert_eq!(UiState::load(&path).unwrap(), hidden);
@@ -522,6 +548,7 @@ mod tests {
                 theme,
                 hide_on_open: false,
                 run_history_enabled: true,
+                home: HomeSearch::default(),
             };
             state.save(&path).unwrap();
             assert_eq!(UiState::load(&path).unwrap(), state);
@@ -691,5 +718,42 @@ mod tests {
             std::fs::write(&path, text).unwrap();
             assert!(UiState::load(&path).unwrap().run_history_enabled, "{text}");
         }
+    }
+
+    #[test]
+    fn home_search_round_trips_and_defaults_to_the_whole_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("slint-ui.toml");
+        // Settings from before this preference.
+        std::fs::write(&path, "theme = \"dark\"\nhide_on_open = true # yes\n").unwrap();
+        let old = UiState::load(&path).unwrap();
+        assert_eq!(old.home, HomeSearch::default());
+        assert!(old.hide_on_open && old.theme == Theme::Dark);
+        assert_eq!(old.home.mode, HomeMode::ShowAll);
+
+        let state = UiState {
+            home: HomeSearch {
+                mode: HomeMode::CustomQuery,
+                query: r#"path:"C# = \x" rust: # not a comment"#.into(),
+                sort: HomeSort::RunCountDesc,
+            },
+            ..old
+        };
+        state.save(&path).unwrap();
+        assert_eq!(UiState::load(&path).unwrap(), state);
+
+        // Damaged entries fall back one by one.
+        std::fs::write(
+            &path,
+            "home_mode = \"nonsense\"\nhome_query = unquoted\nhome_sort = \"size-desc\" # big\n",
+        )
+        .unwrap();
+        assert_eq!(
+            UiState::load(&path).unwrap().home,
+            HomeSearch {
+                sort: HomeSort::SizeDesc,
+                ..HomeSearch::default()
+            }
+        );
     }
 }

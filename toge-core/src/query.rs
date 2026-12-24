@@ -266,6 +266,11 @@ fn classify_token(s: &str) -> Token {
     Token::Text(s.to_string())
 }
 
+/// Whether `name:` already means something to the parser, in lower case.
+pub fn is_builtin(name: &str) -> bool {
+    is_modifier(name) || is_function(name) || is_file_type_macro(name)
+}
+
 fn is_modifier(name: &str) -> bool {
     matches!(
         name,

@@ -61,7 +61,9 @@ const LIMIT_NOTE: &str = "\n... Preview limited to the first 64 KiB";
 /// Number of the first line holding any of the `content:` texts of the query
 /// `raw`, compared as the daemon compares them.
 pub(super) fn first_match(source: &str, raw: &str) -> Option<usize> {
-    let query = Query::parse(raw).ok().filter(Query::filters_content)?;
+    let query = crate::filters::parse(raw)
+        .ok()
+        .filter(Query::filters_content)?;
     let matchers: Vec<_> = query
         .content
         .iter()

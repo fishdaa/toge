@@ -37,6 +37,13 @@ _toge() {
                 mapfile -t COMPREPLY < <(compgen -W "$words" -- "$cur")
                 return
                 ;;
+            filter)
+                # Custom filters by their macros, which need no quoting.
+                local file=${XDG_CONFIG_HOME:-$HOME/.config}/toge/filters.toml
+                mapfile -t COMPREPLY < <(compgen -W "$(sed -n \
+                    's/^macro_name = "\([a-z0-9_-]*\)"$/\1/p' "$file" 2>/dev/null)" -- "$cur")
+                return
+                ;;
             r | regex | o | offset | n | max-results | highlight-color)
                 return
                 ;;
@@ -50,7 +57,7 @@ _toge() {
 
     if [[ $cur == -* ]]; then
         local flags='regex case ww whole-word match-path diacritics offset
-            max-results path size dm date-modified dc date-created ext extension
+            max-results path filter size dm date-modified dc date-created ext extension
             sort sort-ascending sort-descending csv tsv txt efu json jsonl
             export-csv export-tsv export-txt export-efu no-header highlight
             highlight-color stream no-wait status save-db reindex

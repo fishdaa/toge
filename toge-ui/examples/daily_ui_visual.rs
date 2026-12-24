@@ -25,6 +25,8 @@ mod completion;
 mod diagnostics;
 #[path = "../src/export.rs"]
 mod export;
+#[path = "../src/filters.rs"]
+mod filters;
 #[path = "../src/format.rs"]
 mod format;
 #[path = "../src/global_shortcuts.rs"]
@@ -33,10 +35,14 @@ mod global_shortcuts;
 mod highlight;
 #[path = "../src/history.rs"]
 mod history;
+#[path = "../src/home.rs"]
+mod home;
 #[path = "../src/instance.rs"]
 mod instance;
 #[path = "../src/model.rs"]
 mod model;
+#[path = "../src/options_search.rs"]
+mod options_search;
 #[path = "../src/portal.rs"]
 mod portal;
 #[path = "../src/preferences.rs"]
@@ -602,8 +608,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     // Switch to Shortcuts tab by clicking the Shortcuts tab button.
                     let opt = options_slot.borrow();
                     let opt = opt.as_ref().unwrap();
-                    click(opt.window(), 80.0, 105.0);
-                    assert_eq!(opt.get_active_tab(), 2);
+                    click(opt.window(), 80.0, 143.0);
+                    assert_eq!(opt.get_active_tab(), 3);
                 }
                 31 => {
                     // Show AboutWindow to verify workspace version display.

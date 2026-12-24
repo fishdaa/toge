@@ -116,6 +116,13 @@ tells): read the matching files and test them with `matcher::ContentMatcher`, as
 daemon does. See the [toged README](../toged/README.md#content-search) for which files
 it reads.
 
+Custom filters are not part of `Query::parse`: `filters::parse` replaces the macros of
+the user's `filters::FilterFile` first, and `filters::expand` returns the replaced text
+for the daemon, which knows built-in filters only. A filter's query is read as if it
+stood alone, so its `regex:` does not affect the words around it, but `case:` and `ww:`
+apply to the whole search as always. `filters::save_filter` and `remove_filter` refuse
+to rewrite a file with parts they do not understand.
+
 `child:`, `empty:`, `diacritics:`, and readonly/system attribute filters return
 explicit unsupported-filter errors. The current index does not store the
 information needed to evaluate them reliably. Empty extension filters and

@@ -9,6 +9,8 @@
 pub struct NdlOptions {
     pub search: String,
     pub regex: Option<String>,
+    /// Custom filters to apply, by name or macro. See [`crate::filters::apply`].
+    pub filters: Vec<String>,
     pub case: bool,
     pub whole_word: bool,
     pub match_path: bool,
@@ -56,6 +58,7 @@ impl Default for NdlOptions {
         Self {
             search: String::new(),
             regex: None,
+            filters: Vec::new(),
             case: false,
             whole_word: false,
             match_path: false,
@@ -125,6 +128,7 @@ impl NdlOptions {
                     opts.regex = Some(value.clone());
                     positional.push(format!("regex:{value}"));
                 }
+                "filter" => opts.filters.push(iter.next().ok_or("missing filter name")?),
                 "i" | "case" => opts.case = true,
                 "w" | "ww" | "whole-word" => opts.whole_word = true,
                 "p" | "match-path" => opts.match_path = true,

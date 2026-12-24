@@ -87,7 +87,7 @@ pub fn add(path: &Path, name: &str, query: &str) -> Result<Vec<Bookmark>, String
     if query.is_empty() {
         return Err("Type a search before saving a bookmark".into());
     }
-    toge_core::query::Query::parse(query)
+    crate::filters::parse(query)
         .map_err(|error| format!("This search cannot be saved: {error}"))?;
     let mut bookmarks = load(path)?;
     let explicit = !name.trim().is_empty();

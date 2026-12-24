@@ -126,9 +126,11 @@ The activity rail on the left edge holds, from the top:
 - **Search**: focuses the search field
 - **Bookmarks**: saves the current search under a name, applies a saved search, or
   deletes one (stored in `toge/bookmarks.toml`; saving an existing name updates it)
-- **File type**: `Everything`, `Audio`, `Compressed`, `Document`, `Executable`, `File`,
+- **Filters**: `Everything`, `Audio`, `Compressed`, `Document`, `Executable`, `File`,
   `Folder`, `Picture`, `Video`, or `Code`. A choice replaces the type filters in the
-  query and leaves other terms and quoted literals alone. Up, Down and Enter work too
+  query and leaves other terms and quoted literals alone. Your own filters follow; choosing
+  one puts it in the query or takes it out. Up, Down and Enter work too. **Save search…**
+  makes a filter of the current search, and **Manage…** opens them in Options
 
 and, from the bottom: **Options** (Ctrl+,), **Query syntax help** (which also opens
 About), **Export results**, and **Preview** (Alt+P, remembered in
@@ -139,7 +141,7 @@ whole words (`ww:`), `.*` regular expression (`regex:`), and `/` match the path
 (`path:`). They edit the query, and follow it when you type a modifier yourself.
 
 Filters in the query, such as `ext:`, `dm:`, `size:`, `path:"my dir"` or a chosen file
-type, are listed below the search field. The `×` of a filter removes it from the query.
+type, are listed below the search field. A custom filter is one entry with its name. The `×` of a filter removes it from the query.
 When nothing matches, **Clear search** empties the search.
 
 Drag the divider beside the preview pane to resize it, or double-click it for the
@@ -156,7 +158,7 @@ to what was being typed. Searches are remembered on Enter or after a short pause
 in `${XDG_STATE_HOME:-$HOME/.local/state}/toge/history.txt`; delete the file to
 clear them. Both keys can be changed in Options → Shortcuts.
 
-Typing a filter such as `so` or `dm:` lists matching filters or common values below
+Typing a filter such as `so` or `dm:` lists matching filters, your own macros first, or common values below
 the search field. Tab moves through the list (or inserts its only entry), Enter
 inserts the chosen entry, and Escape closes the list. Until Tab chooses an entry,
 Enter still searches and Up/Down still move through the results.
@@ -167,7 +169,10 @@ If the watcher is degraded (for example if `inotify` exceeds
 `max_user_watches`), an in-app warning banner offers **Enable live updates**
 (via Polkit `pkexec`) or **Dismiss**.
 
-The initial empty query lists indexed entries. Use Up/Down in the table, Enter
+An empty search lists all indexed entries, unless **Home search** in Options → General
+says otherwise: it can list nothing until you type, or run a search of your own such as
+`rc:today`, and sort either list in its own order. Clicking a column heading sorts the
+list as usual. The switches in the search field alone still count as an empty search. Use Up/Down in the table, Enter
 or double-click to open, and Ctrl+L to return to the search field. Right-click a
 row for Open, Open with…, Open folder, Open in terminal, Copy path, Copy filename,
 Cut, Copy, Rename, Batch rename (with two or more items highlighted), Delete, Delete
@@ -351,16 +356,23 @@ two-second timeout and retry while the daemon is busy, within the readiness
 deadline.
 
 **Options** (from the rail, tray menu, or Ctrl+,) opens a separate tabbed
-`OptionsWindow` with four tabs:
+`OptionsWindow` with five tabs:
 
 - **General**: choose the UI **Theme** (`System`, `Light`, or `Dark`, saved to
   `toge/slint-ui.toml` and applied live to all windows and syntax-highlighted
   code previews), hide the search window after opening a result (off by default;
-  without a tray icon the window closes instead), toggle login autostart (`toge-ui --background` in
+  without a tray icon the window closes instead), choose the **Home search**, toggle login autostart (`toge-ui --background` in
   `$XDG_CONFIG_HOME/autostart/toge.desktop`), and configure daemon indexing
   options (such as size metadata indexing) saved to `toge/config.toml`.
 - **Folders**: add or remove watched indexing roots and exclusion rules in
   `toge/config.toml` and trigger a reindex.
+- **Filters**: name searches to use them again. A filter has a name, an optional macro
+  (`rust` for `rust:` and `rust:parser`) and a search, which may use other macros.
+  Mistakes are pointed out while typing. Filters are saved to `toge/filters.toml`, only
+  readable by you, and apply to open windows at once. If you edited the file by hand and
+  part of it is not understood, the other filters keep working and the tab does not
+  write the file until you correct it. A filter that another filter or the home search
+  uses cannot be deleted. See the [query syntax](../README.md#custom-filters).
 - **Shortcuts**: manage **In-app** and **Systemwide** shortcuts. Click Record and
   press a key combination to change one; bindings are saved to
   `toge/shortcuts.conf` under the active XDG configuration directory. Press Escape

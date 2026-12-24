@@ -1,6 +1,6 @@
 import { LineEdit, Button, CheckBox, ComboBox, ScrollView, Spinner } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { ShortcutEntry, DiagnosticSection } from "types.slint";
+import { ShortcutEntry, DiagnosticSection, CustomFilterEntry } from "types.slint";
 import { OptionsTab, PageHeading, HintText, Card, StatusPill, ShortcutRow, CommandRow, DiagnosticLine } from "components.slint";
 
 // A configured folder that can be removed.
@@ -29,6 +29,104 @@ component FolderRow {
             width: 76px;
             accessible-label: "Remove " + root.folder;
             clicked => { root.removed(); }
+        }
+    }
+}
+
+// One of the user's own filters.
+component FilterRow {
+    in property <CustomFilterEntry> filter;
+    callback edited();
+    callback removed();
+    HorizontalLayout {
+        spacing: 8px;
+        VerticalLayout {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            alignment: center;
+            spacing: 2px;
+            HorizontalLayout {
+                spacing: 8px; alignment: start;
+                Text {
+                    text: root.filter.name;
+                    font-size: 13px; font-weight: 600;
+                    color: Theme.text;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                if root.filter.macro-name != "": Rectangle {
+                    width: macro-text.preferred-width + 12px; height: 18px;
+                    border-radius: Theme.radius-sm;
+                    background: Theme.elevated;
+                    macro-text := Text {
+                        x: 6px; height: 100%;
+                        text: root.filter.macro-name + ":";
+                        font-size: 11px; font-family: "DejaVu Sans Mono";
+                        vertical-alignment: center;
+                        color: Theme.text-secondary;
+                    }
+                }
+            }
+            Text {
+                text: root.filter.query;
+                font-size: 12px;
+                color: Theme.text-secondary;
+                overflow: elide;
+            }
+        }
+        Button {
+            y: (parent.height - self.height) / 2;
+            text: "Edit";
+            width: 60px;
+            accessible-label: "Edit filter " + root.filter.name;
+            clicked => { root.edited(); }
+        }
+        Button {
+            y: (parent.height - self.height) / 2;
+            text: "Delete";
+            width: 68px;
+            accessible-label: "Delete filter " + root.filter.name;
+            clicked => { root.removed(); }
+        }
+    }
+}
+
+// A labelled text field, with what is wrong with it underneath.
+component FormField {
+    in property <string> label;
+    in property <string> placeholder;
+    in property <string> hint;
+    in property <string> error;
+    in-out property <string> text <=> input.text;
+    callback edited();
+    callback accepted();
+    forward-focus: input;
+    HorizontalLayout {
+        spacing: 12px;
+        Text {
+            width: 60px; height: 32px;
+            text: root.label;
+            font-size: 13px;
+            color: Theme.text;
+            vertical-alignment: center;
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            spacing: 4px;
+            input := LineEdit {
+                height: 32px;
+                placeholder-text: root.placeholder;
+                accessible-label: root.label;
+                edited(_) => { root.edited(); }
+                accepted(_) => { root.accepted(); }
+            }
+            if root.error != "": Text {
+                text: root.error;
+                font-size: 12px;
+                color: Theme.status-err;
+                wrap: word-wrap;
+            }
+            if root.error == "" && root.hint != "": HintText { text: root.hint; }
         }
     }
 }
@@ -62,6 +160,27 @@ export component OptionsWindow inherits Window {
     in-out property <string> new-indexed-folder: "";
     in-out property <string> new-excluded-folder: "";
     in-out property <string> folders-message: "";
+    // Filters
+    in property <[CustomFilterEntry]> custom-filters;
+    // What is wrong with the file; it is not written until that is corrected.
+    in property <string> filter-file-problem: "";
+    in-out property <string> filters-message: "";
+    in-out property <bool> editing-filter: false;
+    // The name of the filter being edited; empty for a new one.
+    in-out property <string> filter-replaces: "";
+    in-out property <string> filter-name: "";
+    in-out property <string> filter-macro: "";
+    in-out property <string> filter-query: "";
+    in-out property <string> filter-name-error: "";
+    in-out property <string> filter-macro-error: "";
+    in-out property <string> filter-query-error: "";
+    // Home search
+    in-out property <int> home-mode: 0;
+    in-out property <string> home-query: "";
+    in property <string> home-query-error: "";
+    in-out property <int> home-sort: 0;
+    // The custom filters, below a line that says what choosing one does.
+    in property <[string]> home-filter-names;
     // Shortcuts
     in property <[ShortcutEntry]> shortcuts;
     in property <[ShortcutEntry]> global-shortcuts;
@@ -88,6 +207,13 @@ export component OptionsWindow inherits Window {
     callback remove-indexed-folder(string);
     callback add-excluded-folder(string);
     callback remove-excluded-folder(string);
+    callback filter-draft-changed();
+    callback save-filter();
+    callback delete-filter(string);
+    callback home-mode-changed(int);
+    callback home-query-applied(string);
+    callback home-filter-picked(int);
+    callback home-sort-changed(int);
     callback save-shortcut(string, string);
     callback reset-shortcuts();
     callback configure-global-shortcuts();
@@ -102,6 +228,26 @@ export component OptionsWindow inherits Window {
         root.error-message = "";
         recorder.focus();
     }
+    function open-tab(tab: int) {
+        root.recording-id = "";
+        root.error-message = "";
+        root.active-tab = tab;
+    }
+    public function show-filters() { root.open-tab(2); }
+    // Start a filter, or edit the one called `replaces`.
+    function edit-filter(replaces: string, name: string, macro: string, query: string) {
+        root.filter-replaces = replaces;
+        root.filter-name = name;
+        root.filter-macro = macro;
+        root.filter-query = query;
+        root.filter-name-error = "";
+        root.filter-macro-error = "";
+        root.filter-query-error = "";
+        root.filters-message = "";
+        root.error-message = "";
+        root.editing-filter = true;
+    }
+    public function new-filter(query: string) { root.edit-filter("", "", "", query); }
     recorder := FocusScope {
         width: 100%; height: 100%;
         capture-key-pressed(event) => {
@@ -136,19 +282,25 @@ export component OptionsWindow inherits Window {
                         clicked => { root.recording-id = ""; root.error-message = ""; root.active-tab = 1; }
                     }
                     OptionsTab {
+                        label: "Filters";
+                        icon: @image-url("icons/filter.svg");
+                        active: root.active-tab == 2;
+                        clicked => { root.open-tab(2); }
+                    }
+                    OptionsTab {
                         label: "Shortcuts";
                         icon: @image-url("icons/keyboard.svg");
-                        active: root.active-tab == 2;
-                        clicked => { root.error-message = ""; root.active-tab = 2; }
+                        active: root.active-tab == 3;
+                        clicked => { root.error-message = ""; root.active-tab = 3; }
                     }
                     OptionsTab {
                         label: "Diagnostics";
                         icon: @image-url("icons/activity.svg");
-                        active: root.active-tab == 3;
+                        active: root.active-tab == 4;
                         clicked => {
                             root.recording-id = "";
                             root.error-message = "";
-                            root.active-tab = 3;
+                            root.active-tab = 4;
                             root.refresh-diagnostics(false);
                         }
                     }
@@ -207,6 +359,77 @@ export component OptionsWindow inherits Window {
                                     toggled => { root.toggle-hide-on-open(self.checked); }
                                 }
                                 HintText { text: "Use Toge as a quick launcher: open it with a shortcut, pick a result, and it gets out of the way. Without a tray icon the window closes instead."; }
+                            }
+                            Card {
+                                title: "Home search";
+                                HintText { text: "What the window shows while the search is empty."; }
+                                HorizontalLayout {
+                                    spacing: 12px;
+                                    Text {
+                                        width: 60px;
+                                        text: "Show";
+                                        color: Theme.text;
+                                        vertical-alignment: center;
+                                    }
+                                    ComboBox {
+                                        width: 220px;
+                                        accessible-label: "Show while the search is empty";
+                                        model: ["All files and folders", "Nothing until I type", "A search of my own"];
+                                        current-index <=> root.home-mode;
+                                        selected(_) => { root.home-mode-changed(self.current-index); }
+                                    }
+                                    Rectangle { horizontal-stretch: 1; }
+                                }
+                                if root.home-mode == 2: HorizontalLayout {
+                                    spacing: 8px;
+                                    FormField {
+                                        horizontal-stretch: 1;
+                                        label: "Search";
+                                        placeholder: "For example rc:today or runcount:>0";
+                                        text <=> root.home-query;
+                                        error: root.home-query-error;
+                                        accepted => { root.home-query-applied(self.text); }
+                                    }
+                                    VerticalLayout {
+                                        alignment: start;
+                                        Button {
+                                            text: "Apply"; height: 32px;
+                                            accessible-label: "Apply the home search";
+                                            clicked => { root.home-query-applied(root.home-query); }
+                                        }
+                                    }
+                                }
+                                if root.home-mode == 2 && root.home-filter-names.length > 1: HorizontalLayout {
+                                    spacing: 12px;
+                                    Rectangle { width: 60px; }
+                                    ComboBox {
+                                        width: 220px;
+                                        accessible-label: "Use a custom filter as the home search";
+                                        model: root.home-filter-names;
+                                        selected(_) => {
+                                            root.home-filter-picked(self.current-index - 1);
+                                            self.current-index = 0;
+                                        }
+                                    }
+                                    Rectangle { horizontal-stretch: 1; }
+                                }
+                                if root.home-mode != 1: HorizontalLayout {
+                                    spacing: 12px;
+                                    Text {
+                                        width: 60px;
+                                        text: "Sort by";
+                                        color: Theme.text;
+                                        vertical-alignment: center;
+                                    }
+                                    ComboBox {
+                                        width: 220px;
+                                        accessible-label: "Sort the home search by";
+                                        model: ["Same as other searches", "Name", "Last modified", "Recently changed", "Most opened", "Largest first"];
+                                        current-index <=> root.home-sort;
+                                        selected(_) => { root.home-sort-changed(self.current-index); }
+                                    }
+                                    Rectangle { horizontal-stretch: 1; }
+                                }
                             }
                             Card {
                                 title: "Run history";
@@ -404,6 +627,94 @@ export component OptionsWindow inherits Window {
                     HorizontalLayout {
                         spacing: 12px;
                         padding-right: 12px;
+                        PageHeading { title: "Filters"; description: "Name a search to use it again: from the Filters button, or by typing its macro, such as rust:parser."; }
+                        VerticalLayout {
+                            alignment: center;
+                            Button {
+                                text: "New filter";
+                                enabled: !root.editing-filter && root.filter-file-problem == "";
+                                clicked => { root.new-filter(""); }
+                            }
+                        }
+                    }
+                    ScrollView {
+                        vertical-stretch: 1;
+                        viewport-width: self.visible-width;
+                        VerticalLayout {
+                            spacing: 12px;
+                            padding-right: 12px; padding-bottom: 20px;
+                            alignment: start;
+                            if root.filter-file-problem != "": Rectangle {
+                                height: file-problem.preferred-height;
+                                background: Theme.status-warn-bg;
+                                border-radius: Theme.radius-sm;
+                                file-problem := VerticalLayout {
+                                    width: parent.width;
+                                    padding: 10px; padding-top: 8px; padding-bottom: 8px;
+                                    Text {
+                                        text: "Part of the file was not understood, so it is not changed from here. Correct it in a text editor. " + root.filter-file-problem;
+                                        font-size: 12px;
+                                        color: Theme.text;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+                            if root.editing-filter: Card {
+                                title: root.filter-replaces == "" ? "New filter" : "Edit “" + root.filter-replaces + "”";
+                                FormField {
+                                    label: "Name";
+                                    placeholder: "Rust code";
+                                    text <=> root.filter-name;
+                                    error: root.filter-name-error;
+                                    edited => { root.filter-draft-changed(); }
+                                    accepted => { root.save-filter(); }
+                                    init => { self.focus(); }
+                                }
+                                FormField {
+                                    label: "Macro";
+                                    placeholder: "rust (optional)";
+                                    hint: "Type it with a colon in any search. Use a-z, 0-9, _ and -.";
+                                    text <=> root.filter-macro;
+                                    error: root.filter-macro-error;
+                                    edited => { root.filter-draft-changed(); }
+                                    accepted => { root.save-filter(); }
+                                }
+                                FormField {
+                                    label: "Search";
+                                    placeholder: "ext:rs;toml path:src";
+                                    hint: "Anything the search field takes, also other macros.";
+                                    text <=> root.filter-query;
+                                    error: root.filter-query-error;
+                                    edited => { root.filter-draft-changed(); }
+                                    accepted => { root.save-filter(); }
+                                }
+                                HorizontalLayout {
+                                    alignment: end; spacing: 8px;
+                                    Button { text: "Cancel"; clicked => { root.editing-filter = false; root.error-message = ""; } }
+                                    Button { text: "Save filter"; primary: true; clicked => { root.save-filter(); } }
+                                }
+                            }
+                            Card {
+                                title: "Your filters";
+                                if root.custom-filters.length == 0: HintText { text: "None yet. Create one here, or type a search and choose Save search in the Filters menu."; }
+                                for filter in root.custom-filters: FilterRow {
+                                    filter: filter;
+                                    edited => { root.edit-filter(filter.name, filter.name, filter.macro-name, filter.query); }
+                                    removed => { root.delete-filter(filter.name); }
+                                }
+                            }
+                            if root.filters-message != "": HintText { text: root.filters-message; }
+                            HintText { text: "Saved to filters.toml, which toge also reads: toge rust:parser, or toge -filter \"Rust code\" parser."; }
+                        }
+                    }
+                }
+
+                if root.active-tab == 3: VerticalLayout {
+                    vertical-stretch: 1;
+                    spacing: 14px;
+                    HorizontalLayout {
+                        spacing: 12px;
+                        padding-right: 12px;
                         PageHeading {
                             title: "Shortcuts";
                             description: root.recording-id == "" ? "Click Record, then press a key combination. Escape cancels; Clear disables it."
@@ -473,7 +784,7 @@ export component OptionsWindow inherits Window {
                     }
                 }
 
-                if root.active-tab == 3: VerticalLayout {
+                if root.active-tab == 4: VerticalLayout {
                     vertical-stretch: 1;
                     spacing: 14px;
                     HorizontalLayout {

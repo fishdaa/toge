@@ -22,7 +22,7 @@ pub struct Assist {
 }
 
 fn record(query: &str, replaces: Option<&str>) -> bool {
-    if toge_core::query::Query::parse(query).is_err() {
+    if crate::filters::parse(query).is_err() {
         return false;
     }
     history::record(&history::path(), query, replaces).unwrap_or_else(|error| {
@@ -70,7 +70,10 @@ impl Assist {
             return;
         }
         let cursor = completion::edit_position(&previous, text);
-        self.suggest(ui, completion::suggest(text, cursor));
+        self.suggest(
+            ui,
+            completion::suggest(text, cursor, &crate::filters::current().filters),
+        );
         if text.trim().is_empty() {
             self.settle.stop();
             self.paused.take();
@@ -102,7 +105,7 @@ impl Assist {
             .iter()
             .map(|completion| crate::CompletionEntry {
                 label: completion.label.as_str().into(),
-                description: completion.description.into(),
+                description: completion.description.as_str().into(),
             })
             .collect();
         ui.set_completion_index(-1);

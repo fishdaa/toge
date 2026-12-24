@@ -171,6 +171,27 @@ Both `toge` and `toge-ui` share the same Everything-inspired query syntax:
 | `regex:` | Regular expression search | `regex:^main\.rs$` |
 | `sort:` | Sort order (`name`, `path`, `size`, `modified`, `ext`, `recent-change`, `run-count`, `-asc`/`-desc`) | `sort:modified-desc` |
 | Type macros | Built-in extension presets | `audio:`, `doc:`, `pic:`, `video:`, `zip:` |
+| Your own macros | Custom filters from `toge/filters.toml`, alone or with a term | `rust:`, `rust:parser` |
+
+#### Custom Filters
+
+A custom filter is a named search. Create one in Options → Filters of `toge-ui`, or
+in `~/.config/toge/filters.toml`, which both clients read:
+
+```toml
+[[filter]]
+name = "Rust code"
+macro_name = "rust"
+query = "ext:rs;toml"
+```
+
+`rust:` in a search stands for the filter's query, and `rust:parser` also searches for
+`parser`: it is the same as `ext:rs;toml parser`. The macro name is optional, consists of
+`a-z`, `0-9`, `_` and `-`, and cannot be that of a built-in filter. A query may use the
+macros of other filters, up to eight deep. Quoted text such as `"rust:"` and the
+values of other filters, such as `content:rust:`, are searched for as they are. As
+everywhere in a search, the last of several `ext:` filters counts.
+`toge -filter "Rust code" parser` uses a filter by its name or macro.
 
 ### GUI Development Profiles
 

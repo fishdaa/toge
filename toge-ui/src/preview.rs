@@ -363,7 +363,7 @@ fn publish(
 /// matches, and scroll to it if asked.
 fn show_content_match(ui: &crate::AppWindow, jump: bool) {
     let line = if ui.get_preview_text_ready() {
-        text::first_match(&ui.get_preview_copy_text(), &ui.get_query_text())
+        text::first_match(&ui.get_preview_copy_text(), &ui.get_searched_text())
     } else {
         None
     };
