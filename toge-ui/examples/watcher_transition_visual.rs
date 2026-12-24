@@ -14,6 +14,8 @@
 mod access;
 #[path = "../src/actions.rs"]
 mod actions;
+#[path = "../src/advanced_search.rs"]
+mod advanced_search;
 #[path = "../src/bookmarks.rs"]
 mod bookmarks;
 #[path = "../src/client.rs"]

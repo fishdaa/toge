@@ -1,5 +1,6 @@
 mod access;
 mod actions;
+mod advanced_search;
 mod bookmarks;
 mod client;
 mod completion;

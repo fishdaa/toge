@@ -1,0 +1,558 @@
+import { LineEdit, Button, CheckBox, ComboBox, ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { AdvancedSearchForm, AdvancedSearchErrors } from "types.slint";
+import { PageHeading, HintText, Card } from "components.slint";
+
+// The row that has the focus, so that the window can scroll to it.
+global FocusedRow {
+    in-out property <length> top;
+    in-out property <length> height;
+    // Changes whenever another control gets the focus.
+    in-out property <int> moves;
+    public function show(top: length, height: length) {
+        self.top = top;
+        self.height = height;
+        self.moves += 1;
+    }
+}
+
+// A label with controls beside it, and what is wrong with them underneath.
+component FormRow {
+    in property <string> label;
+    in property <length> label-width: 132px;
+    in property <string> hint;
+    in property <string> error;
+    public function show() { FocusedRow.show(root.absolute-position.y, root.height); }
+    horizontal-stretch: 1;
+    HorizontalLayout {
+        spacing: 12px;
+        VerticalLayout {
+            width: root.label-width;
+            alignment: start;
+            Text {
+                height: 32px;
+                text: root.label;
+                font-size: 13px;
+                color: Theme.text;
+                vertical-alignment: center;
+                overflow: elide;
+                accessible-role: none;
+            }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: start;
+            spacing: 4px;
+            @children
+            if root.error != "": Text {
+                text: root.error;
+                font-size: 12px;
+                color: Theme.status-err;
+                wrap: word-wrap;
+            }
+            if root.error == "" && root.hint != "": HintText { text: root.hint; }
+        }
+    }
+}
+
+component TextRow inherits FormRow {
+    in-out property <string> text <=> input.text;
+    in property <string> placeholder;
+    callback accepted();
+    forward-focus: input;
+    // A message that appears below must not stay out of sight.
+    changed height => { if (input.has-focus) { root.show(); } }
+    input := LineEdit {
+        height: 32px;
+        min-width: 100px;
+        placeholder-text: root.placeholder;
+        accessible-label: root.label;
+        accessible-description: root.error;
+        changed has-focus => { if (self.has-focus) { root.show(); } }
+        accepted => { root.accepted(); }
+    }
+}
+
+component ChoiceRow inherits FormRow {
+    in property <[string]> choices;
+    in-out property <int> index <=> list.current-index;
+    out property <bool> has-focus: list.has-focus;
+    list := ComboBox {
+        height: 32px;
+        min-width: 100px;
+        accessible-label: root.label;
+        accessible-description: root.error;
+        model: root.choices;
+        changed has-focus => { if (self.has-focus) { root.show(); } }
+    }
+}
+
+component Toggle inherits CheckBox {
+    horizontal-stretch: 1;
+    changed has-focus => { if (self.has-focus) { FocusedRow.show(self.absolute-position.y, self.height); } }
+}
+
+// The title of a card that opens and closes it.
+component SectionHeader {
+    in property <string> title;
+    in property <string> summary;
+    in property <bool> open;
+    callback clicked();
+    out property <bool> has-focus: scope.has-focus;
+    height: 32px;
+    accessible-role: button;
+    accessible-label: root.title;
+    accessible-description: root.summary;
+    accessible-expandable: true;
+    accessible-expanded: root.open;
+    accessible-action-default => { root.clicked(); }
+    accessible-action-expand => { root.clicked(); }
+    scope := FocusScope {
+        changed has-focus => { if (self.has-focus) { FocusedRow.show(root.absolute-position.y, root.height); } }
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == " ") { root.clicked(); return accept; }
+            return reject;
+        }
+    }
+    Rectangle {
+        x: -6px; width: parent.width + 12px;
+        border-radius: Theme.radius-sm;
+        border-width: scope.has-focus ? 1.5px : 0px;
+        border-color: Theme.accent;
+        background: touch.has-hover ? Theme.hover : transparent;
+    }
+    HorizontalLayout {
+        spacing: 12px;
+        Text {
+            text: root.title;
+            font-size: 14px; font-weight: 700;
+            color: Theme.text;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+        Text {
+            horizontal-stretch: 1;
+            text: root.summary;
+            font-size: 12px;
+            color: Theme.text-secondary;
+            vertical-alignment: center;
+            horizontal-alignment: right;
+            overflow: elide;
+            accessible-role: none;
+        }
+        Image {
+            y: (parent.height - self.height) / 2;
+            width: 16px; height: 16px;
+            source: root.open ? @image-url("icons/chevron-up.svg") : @image-url("icons/chevron-down.svg");
+            colorize: Theme.text-secondary;
+            accessible-role: none;
+        }
+    }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); scope.focus(); }
+    }
+}
+
+export component AdvancedSearchWindow inherits Window {
+    title: "Toge — Advanced search";
+    preferred-width: 720px; preferred-height: 680px;
+    min-width: 600px; min-height: 420px;
+    background: Theme.canvas;
+
+    in-out property <AdvancedSearchForm> form;
+    in property <AdvancedSearchErrors> errors;
+    // The first of the errors, with the name of its field.
+    in property <string> problem;
+    in property <string> query-preview;
+    in property <string> preview-font: "DejaVu Sans Mono";
+    in property <bool> can-search: false;
+    in property <[string]> file-types;
+    in property <[string]> periods;
+    in property <[string]> orientations;
+    in property <[string]> size-modes;
+    in property <[string]> size-units;
+    // Number of fields for media files that are filled in.
+    in property <int> media-count: 0;
+    in-out property <bool> media-open: false;
+    out property <float> scroll-y: scroll.viewport-y / 1px;
+
+    callback form-edited();
+    callback search();
+    callback reset();
+    callback cancel();
+    changed form => { root.form-edited(); }
+
+    // On these Enter would open or toggle the control instead of searching.
+    private property <bool> list-focused: file-type.has-focus || size-mode.has-focus || size-unit.has-focus
+        || modified.has-focus;
+    private property <bool> media-list-focused: false;
+    // Half of the card, without the space around and between the columns.
+    private property <length> media-column: (scroll.visible-width - 12px - 24px - 20px) / 2;
+    private property <bool> toggle-focused: match-case.has-focus || whole-words.has-focus || match-path.has-focus
+        || regex.has-focus || subfolders.has-focus;
+
+    private property <int> focus-moves: FocusedRow.moves;
+    changed focus-moves => { root.reveal(FocusedRow.top, FocusedRow.height); }
+    // Scroll no further than needed to show what lies at `top` in the window.
+    function reveal(top: length, height: length) {
+        let start = scroll.absolute-position.y + 12px;
+        let end = scroll.absolute-position.y + scroll.visible-height - 12px;
+        if (top < start) {
+            scroll.viewport-y = min(0px, scroll.viewport-y + start - top);
+        } else if (top + height > end) {
+            scroll.viewport-y = max(min(0px, scroll.visible-height - scroll.viewport-height),
+                scroll.viewport-y + end - top - height);
+        }
+    }
+
+    forward-focus: all-words;
+    public function focus-first() {
+        scroll.viewport-y = 0px;
+        all-words.focus();
+    }
+
+    keys := FocusScope {
+        width: 100%; height: 100%;
+        capture-key-pressed(event) => {
+            if (event.text == Key.Return && root.toggle-focused) { root.search(); return accept; }
+            return reject;
+        }
+        key-pressed(event) => {
+            if (event.text == Key.Escape) { root.cancel(); return accept; }
+            if (event.text == Key.Return && !root.list-focused && !root.media-list-focused) {
+                root.search();
+                return accept;
+            }
+            return reject;
+        }
+        VerticalLayout {
+            VerticalLayout {
+                vertical-stretch: 1;
+                // The scrolled cards keep another 12px for the scroll bar.
+                padding: 20px; padding-right: 8px; padding-bottom: 0px; spacing: 14px;
+                HorizontalLayout {
+                    padding-right: 12px;
+                    PageHeading {
+                        title: "Advanced search";
+                        description: "Fill in what you know. Search puts it in the search field, in place of what is there.";
+                    }
+                }
+                scroll := ScrollView {
+                    vertical-stretch: 1;
+                    viewport-width: self.visible-width;
+                    viewport-height: cards.preferred-height;
+                    cards := VerticalLayout {
+                        spacing: 12px;
+                        padding-right: 12px; padding-bottom: 16px;
+                        alignment: start;
+                        Card {
+                            title: "Text & matching";
+                            all-words := TextRow {
+                                label: root.form.regex ? "This expression" : "All of these words";
+                                placeholder: root.form.regex ? "For example ^IMG_\\d+" : "For example report 2026";
+                                text <=> root.form.all-words;
+                                error: root.errors.all-words;
+                                accepted => { root.search(); }
+                            }
+                            TextRow {
+                                label: "Exact phrase";
+                                placeholder: "For example annual report";
+                                text <=> root.form.exact-phrase;
+                                error: root.errors.exact-phrase;
+                                accepted => { root.search(); }
+                            }
+                            TextRow {
+                                label: root.form.regex ? "Any expression" : "Any of these words";
+                                placeholder: root.form.regex ? "For example ^draft final$" : "For example invoice receipt";
+                                text <=> root.form.any-words;
+                                error: root.errors.any-words;
+                                accepted => { root.search(); }
+                            }
+                            TextRow {
+                                label: root.form.regex ? "No expression" : "None of these words";
+                                placeholder: root.form.regex ? "For example \\.bak$ ^~" : "For example draft backup";
+                                text <=> root.form.none-words;
+                                error: root.errors.none-words;
+                                accepted => { root.search(); }
+                            }
+                            HorizontalLayout {
+                                spacing: 12px; padding-top: 4px;
+                                match-case := Toggle { text: "Match case"; checked <=> root.form.match-case; }
+                                whole-words := Toggle { text: "Whole words"; checked <=> root.form.whole-words; }
+                                match-path := Toggle { text: "Match full path"; checked <=> root.form.match-path; }
+                                regex := Toggle { text: "Regular expression"; checked <=> root.form.regex; }
+                            }
+                            HintText {
+                                text: root.form.regex
+                                    ? "The first field is one expression; in the other two, spaces separate them. The exact phrase stays plain text."
+                                    : "Put quotes around words that belong together. * and ? stand for any characters.";
+                            }
+                        }
+                        Card {
+                            title: "Location & type";
+                            TextRow {
+                                label: "Located in";
+                                placeholder: "For example ~/Documents, or just a folder’s name";
+                                hint: root.form.subfolders
+                                    ? "With subfolders on, matches anywhere this folder path appears in a file’s path; uncheck for that exact folder only."
+                                    : "Matches only files directly inside this exact folder.";
+                                text <=> root.form.folder;
+                                error: root.errors.folder;
+                                accepted => { root.search(); }
+                            }
+                            HorizontalLayout {
+                                padding-left: 144px; padding-bottom: 4px;
+                                subfolders := Toggle { text: "Include subfolders"; checked <=> root.form.subfolders; }
+                            }
+                            file-type := ChoiceRow {
+                                label: "File type";
+                                choices: root.file-types;
+                                index <=> root.form.file-type;
+                                error: root.errors.file-type;
+                            }
+                            TextRow {
+                                label: "Extensions";
+                                placeholder: "For example pdf; docx";
+                                text <=> root.form.extensions;
+                                error: root.errors.extensions;
+                                accepted => { root.search(); }
+                            }
+                        }
+                        Card {
+                            title: "Size, date & content";
+                            size-row := FormRow {
+                                label: "Size";
+                                error: root.errors.size;
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    size-mode := ComboBox {
+                                        height: 32px; width: 124px;
+                                        accessible-label: "Size";
+                                        model: root.size-modes;
+                                        current-index <=> root.form.size-mode;
+                                        changed has-focus => { if (self.has-focus) { size-row.show(); } }
+                                    }
+                                    LineEdit {
+                                        height: 32px; min-width: 60px;
+                                        enabled: root.form.size-mode != 0;
+                                        accessible-label: root.form.size-mode == 3 ? "Smallest size" : "Size limit";
+                                        accessible-description: root.errors.size;
+                                        text <=> root.form.size-value;
+                                        changed has-focus => { if (self.has-focus) { size-row.show(); } }
+                                        accepted => { root.search(); }
+                                    }
+                                    if root.form.size-mode == 3: Text {
+                                        text: "and";
+                                        font-size: 13px;
+                                        color: Theme.text;
+                                        vertical-alignment: center;
+                                    }
+                                    if root.form.size-mode == 3: LineEdit {
+                                        height: 32px; min-width: 60px;
+                                        accessible-label: "Largest size";
+                                        accessible-description: root.errors.size;
+                                        text <=> root.form.size-upper;
+                                        changed has-focus => { if (self.has-focus) { size-row.show(); } }
+                                        accepted => { root.search(); }
+                                    }
+                                    size-unit := ComboBox {
+                                        height: 32px; width: 80px;
+                                        enabled: root.form.size-mode != 0;
+                                        accessible-label: "Unit of size";
+                                        model: root.size-units;
+                                        current-index <=> root.form.size-unit;
+                                        changed has-focus => { if (self.has-focus) { size-row.show(); } }
+                                    }
+                                }
+                            }
+                            modified-row := FormRow {
+                                label: "Date modified";
+                                error: root.errors.modified;
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    modified := ComboBox {
+                                        height: 32px; min-width: 124px;
+                                        accessible-label: "Date modified";
+                                        model: root.periods;
+                                        current-index <=> root.form.modified;
+                                        changed has-focus => { if (self.has-focus) { modified-row.show(); } }
+                                    }
+                                    if root.form.modified == root.periods.length - 1: LineEdit {
+                                        height: 32px; min-width: 124px;
+                                        placeholder-text: "For example 2026-12-24";
+                                        accessible-label: "Date";
+                                        accessible-description: root.errors.modified;
+                                        text <=> root.form.modified-date;
+                                        changed has-focus => { if (self.has-focus) { modified-row.show(); } }
+                                        accepted => { root.search(); }
+                                    }
+                                }
+                            }
+                            TextRow {
+                                label: "Content contains";
+                                placeholder: "For example quarterly results";
+                                hint: "Reads the files that match the rest, so a folder or type makes it faster.";
+                                text <=> root.form.content;
+                                error: root.errors.content;
+                                accepted => { root.search(); }
+                            }
+                        }
+                        Card {
+                            accessible-label: "Media metadata";
+                            SectionHeader {
+                                title: "Media metadata";
+                                summary: root.media-count == 0 ? "Images, audio and video"
+                                    : root.media-count == 1 ? "1 field filled in" : root.media-count + " fields filled in";
+                                open: root.media-open;
+                                clicked => { root.media-open = !root.media-open; }
+                            }
+                            if root.media-open: VerticalLayout {
+                                spacing: 8px;
+                                HorizontalLayout {
+                                    spacing: 20px;
+                                    TextRow {
+                                        label: "Width"; label-width: 76px; width: root.media-column;
+                                        placeholder: "For example >=1920";
+                                        text <=> root.form.width;
+                                        error: root.errors.width;
+                                        accepted => { root.search(); }
+                                    }
+                                    TextRow {
+                                        label: "Height"; label-width: 76px; width: root.media-column;
+                                        placeholder: "For example 1000..2000";
+                                        text <=> root.form.height;
+                                        error: root.errors.height;
+                                        accepted => { root.search(); }
+                                    }
+                                }
+                                HorizontalLayout {
+                                    spacing: 20px;
+                                    ChoiceRow {
+                                        label: "Orientation"; label-width: 76px; width: root.media-column;
+                                        choices: root.orientations;
+                                        index <=> root.form.orientation;
+                                        changed has-focus => { root.media-list-focused = self.has-focus; }
+                                    }
+                                    TextRow {
+                                        label: "Aspect"; label-width: 76px; width: root.media-column;
+                                        placeholder: "For example 16:9 or >1.5";
+                                        text <=> root.form.aspect;
+                                        error: root.errors.aspect;
+                                        accepted => { root.search(); }
+                                    }
+                                }
+                                HorizontalLayout {
+                                    spacing: 20px;
+                                    TextRow {
+                                        label: "Duration"; label-width: 76px; width: root.media-column;
+                                        placeholder: "For example 3:30 or >5m";
+                                        text <=> root.form.duration;
+                                        error: root.errors.duration;
+                                        accepted => { root.search(); }
+                                    }
+                                    TextRow {
+                                        label: "Artist"; label-width: 76px; width: root.media-column;
+                                        placeholder: "For example Miles Davis";
+                                        text <=> root.form.artist;
+                                        error: root.errors.artist;
+                                        accepted => { root.search(); }
+                                    }
+                                }
+                                HorizontalLayout {
+                                    spacing: 20px;
+                                    TextRow {
+                                        label: "Album"; label-width: 76px; width: root.media-column;
+                                        placeholder: "For example Kind of Blue";
+                                        text <=> root.form.album;
+                                        error: root.errors.album;
+                                        accepted => { root.search(); }
+                                    }
+                                    TextRow {
+                                        label: "Title"; label-width: 76px; width: root.media-column;
+                                        placeholder: "For example So What";
+                                        text <=> root.form.title;
+                                        error: root.errors.title;
+                                        accepted => { root.search(); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Rectangle { height: 1px; background: Theme.border; }
+            Rectangle {
+                height: footer.preferred-height;
+                background: Theme.surface;
+                footer := VerticalLayout {
+                    padding-left: 20px; padding-right: 20px;
+                    padding-top: 12px; padding-bottom: 14px;
+                    spacing: 10px;
+                    HorizontalLayout {
+                        spacing: 12px;
+                        Text {
+                            text: "Search query";
+                            font-size: 12px; font-weight: 600;
+                            color: Theme.text-secondary;
+                        }
+                        Text {
+                            horizontal-stretch: 1;
+                            text: root.problem;
+                            font-size: 12px;
+                            color: Theme.status-err;
+                            horizontal-alignment: right;
+                            overflow: elide;
+                        }
+                    }
+                    Rectangle {
+                        height: 54px;
+                        background: Theme.input-bg;
+                        border-width: 1px;
+                        border-color: preview.has-focus ? Theme.accent : Theme.border;
+                        border-radius: Theme.radius-md;
+                        ScrollView {
+                            x: 1px; y: 1px;
+                            width: parent.width - 2px; height: parent.height - 2px;
+                            viewport-width: self.visible-width;
+                            viewport-height: max(self.visible-height, preview.preferred-height + 16px);
+                            // Selectable, so that it can be copied.
+                            preview := TextInput {
+                                x: 10px; y: 8px;
+                                width: parent.width - 20px;
+                                height: self.preferred-height;
+                                text: root.query-preview;
+                                read-only: true;
+                                single-line: false;
+                                wrap: word-wrap;
+                                font-family: root.preview-font; font-size: 12px;
+                                accessible-label: "Search query";
+                                color: Theme.text;
+                                selection-background-color: Theme.accent;
+                                selection-foreground-color: Theme.accent-fg;
+                            }
+                        }
+                        if root.query-preview == "": Text {
+                            x: 11px; y: 9px;
+                            text: "Nothing to search for yet";
+                            font-size: 12px;
+                            color: Theme.text-muted;
+                            accessible-role: none;
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Button { text: "Reset"; clicked => { root.reset(); } }
+                        Rectangle { horizontal-stretch: 1; }
+                        Button { text: "Cancel"; clicked => { root.cancel(); } }
+                        Button {
+                            text: "Search"; primary: true;
+                            enabled: root.can-search;
+                            clicked => { root.search(); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

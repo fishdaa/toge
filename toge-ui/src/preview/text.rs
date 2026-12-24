@@ -87,7 +87,8 @@ pub(super) fn first_match(source: &str, raw: &str) -> Option<usize> {
         .map(|index| index + 1)
 }
 
-fn font_family() -> &'static str {
+/// The desktop's monospace font. The first call asks Fontconfig.
+pub fn font_family() -> &'static str {
     static FAMILY: OnceLock<String> = OnceLock::new();
     FAMILY.get_or_init(|| {
         let find = || {

@@ -22,6 +22,12 @@ pub const DEFINITIONS: &[Definition] = &[
         global: false,
     },
     Definition {
+        id: "advanced-search",
+        label: "Advanced search",
+        default: "Ctrl+Shift+F",
+        global: false,
+    },
+    Definition {
         id: "new-window",
         label: "New window",
         default: "Ctrl+N",
@@ -164,6 +170,7 @@ pub const DEFINITIONS: &[Definition] = &[
 /// Actions that work from anywhere in the window, including the search field.
 const WINDOW_WIDE: &[&str] = &[
     "focus-search",
+    "advanced-search",
     "new-window",
     "open-options",
     "toggle-preview",
@@ -717,6 +724,7 @@ mod tests {
         for (binding, id) in [
             ("Ctrl+,", "open-options"),
             ("Alt+P", "toggle-preview"),
+            ("Ctrl+Shift+F", "advanced-search"),
             ("Alt+Return", "properties"),
         ] {
             assert_eq!(shortcuts.action(&Chord::parse(binding).unwrap()), Some(id));

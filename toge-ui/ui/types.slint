@@ -111,3 +111,57 @@ export struct FilterPill {
     name: string,
     value: string,
 }
+
+// What is filled in in the advanced search dialog. The numbers are places in the
+// lists that Rust provides.
+export struct AdvancedSearchForm {
+    all-words: string,
+    exact-phrase: string,
+    any-words: string,
+    none-words: string,
+    match-case: bool,
+    whole-words: bool,
+    match-path: bool,
+    regex: bool,
+    folder: string,
+    subfolders: bool,
+    file-type: int,
+    extensions: string,
+    size-mode: int,
+    size-value: string,
+    // The larger size of a range.
+    size-upper: string,
+    size-unit: int,
+    modified: int,
+    modified-date: string,
+    content: string,
+    width: string,
+    height: string,
+    orientation: int,
+    aspect: string,
+    duration: string,
+    artist: string,
+    album: string,
+    title: string,
+}
+
+// What is wrong with each field of the form; empty where nothing is.
+export struct AdvancedSearchErrors {
+    all-words: string,
+    exact-phrase: string,
+    any-words: string,
+    none-words: string,
+    folder: string,
+    file-type: string,
+    extensions: string,
+    size: string,
+    modified: string,
+    content: string,
+    width: string,
+    height: string,
+    aspect: string,
+    duration: string,
+    artist: string,
+    album: string,
+    title: string,
+}

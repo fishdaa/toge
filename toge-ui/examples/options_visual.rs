@@ -20,6 +20,8 @@
 mod access;
 #[path = "../src/actions.rs"]
 mod actions;
+#[path = "../src/advanced_search.rs"]
+mod advanced_search;
 #[path = "../src/bookmarks.rs"]
 mod bookmarks;
 #[path = "../src/client.rs"]
@@ -99,11 +101,14 @@ const FRAME: Duration = Duration::from_millis(100);
 const MAIN_SIZE: (u32, u32) = (900, 580);
 const NARROW_SIZE: (u32, u32) = (560, 580);
 const OPTIONS_SIZE: (u32, u32) = (760, 580);
+const ADVANCED_SIZE: (u32, u32) = (720, 680);
 /// The windows, in the order they are created.
 const MAIN: usize = 0;
 const OPTIONS: usize = 1;
 const ABOUT: usize = 2;
 const ACCESS: usize = 3;
+/// Opened by the shortcut, after the others.
+const ADVANCED: usize = 4;
 /// Centres of the sidebar's pages.
 const PAGE_X: f32 = 80.0;
 const PAGES: [f32; 5] = [29.0, 67.0, 105.0, 143.0, 181.0];
@@ -1074,6 +1079,156 @@ fn media_search(theme: &'static str) -> Vec<Step> {
     ]
 }
 
+/// The advanced search: opened with its shortcut, filled in with the keyboard,
+/// corrected, and turned into a search.
+fn advanced_search_dialog(theme: &'static str) -> Vec<Step> {
+    let dialog = || windows::advanced_search_window().unwrap();
+    let fill = move |change: fn(&mut AdvancedSearchForm)| {
+        let ui = dialog();
+        let mut form = ui.get_form();
+        change(&mut form);
+        ui.set_form(form);
+    };
+    let open = |stage: &Stage| {
+        let window = stage.app.window();
+        for text in [Key::Control, Key::Shift] {
+            window.dispatch_event(WindowEvent::KeyPressed { text: text.into() });
+        }
+        type_text(window, "F");
+        for text in [Key::Control, Key::Shift] {
+            window.dispatch_event(WindowEvent::KeyReleased { text: text.into() });
+        }
+        let ui = windows::advanced_search_window().expect("the shortcut opens the dialog");
+        assert!(ui.window().is_visible());
+        offscreen::activate(ADVANCED, ADVANCED_SIZE);
+    };
+    let mut steps = vec![
+        step(200, |stage| {
+            offscreen::activate(MAIN, MAIN_SIZE);
+            offscreen::record(true);
+            stage.app.invoke_clear_search();
+        }),
+        step(300, open),
+        step(300, move |stage| {
+            assert_eq!(stage.app.get_query_text(), "", "the F must not be typed");
+            assert_eq!(dialog().global::<Theme>().get_is_dark(), theme == "dark");
+            assert!(!dialog().get_can_search());
+            stage.save(&format!("advanced-search-{theme}"));
+            type_text(dialog().window(), "beach");
+        }),
+        step(200, move |_| {
+            assert_eq!(dialog().get_query_preview(), "beach");
+            fill(|form| {
+                form.none_words = "copy \"old version\"".into();
+                form.folder = "/home/user/Pictures".into();
+                form.file_type = 3;
+                form.size_mode = 3;
+                form.size_value = "1.5".into();
+                form.size_upper = "50".into();
+                form.modified = 7;
+                form.modified_date = "2025-12-07".into();
+            });
+        }),
+        step(300, move |stage| {
+            assert!(dialog().get_can_search());
+            stage.save(&format!("advanced-search-filled-{theme}"));
+        }),
+    ];
+    // From the first field to the header of the last card.
+    steps.extend((0..19).map(|_| step(40, move |_| key(dialog().window(), Key::Tab))));
+    steps.extend([
+        step(200, move |_| {
+            assert!(
+                dialog().get_scroll_y() < 0.0,
+                "Tab must scroll to the focus"
+            );
+            assert!(!dialog().get_media_open());
+            key(dialog().window(), Key::Return);
+            assert!(dialog().get_media_open(), "the header must have the focus");
+        }),
+        step(200, move |_| {
+            key(dialog().window(), Key::Tab);
+            type_text(dialog().window(), "wide");
+        }),
+        step(300, move |stage| {
+            let ui = dialog();
+            assert_eq!(ui.get_form().width, "wide");
+            assert!(!ui.get_can_search() && ui.get_problem().starts_with("Width: "));
+            key(ui.window(), Key::Return);
+            assert!(
+                ui.window().is_visible(),
+                "a mistake must not be searched for"
+            );
+            stage.save(&format!("advanced-search-error-{theme}"));
+            for _ in 0..4 {
+                key(ui.window(), Key::Backspace);
+            }
+            type_text(ui.window(), ">=1920");
+            fill(|form| (form.orientation, form.aspect) = (1, ">1.5".into()));
+        }),
+        step(200, move |_| {
+            // On to the last field, which is below the visible part.
+            for _ in 0..7 {
+                key(dialog().window(), Key::Tab);
+            }
+        }),
+        step(300, move |stage| {
+            assert!(dialog().get_can_search(), "{}", dialog().get_problem());
+            stage.save(&format!("advanced-search-media-{theme}"));
+            offscreen::record(false);
+            offscreen::activate(ADVANCED, (600, 420));
+            dialog().invoke_focus_first();
+        }),
+        step(200, move |stage| {
+            stage.save(&format!("advanced-search-small-{theme}"));
+            offscreen::activate(ADVANCED, ADVANCED_SIZE);
+            offscreen::record(true);
+        }),
+        step(200, move |_| {
+            fill(|form| form.regex = true);
+        }),
+        step(300, move |stage| {
+            stage.save(&format!("advanced-search-regex-{theme}"));
+            fill(|form| form.regex = false);
+        }),
+        step(300, move |stage| {
+            key(dialog().window(), Key::Return);
+            assert!(!dialog().window().is_visible());
+            assert_eq!(
+                stage.app.get_query_text(),
+                "beach !copy !\"old version\" path:/home/user/Pictures/ nopath: pic: \
+                 size:1500kb..50mb dm:2025-12-07 width:>=1920 aspect:>1.5 orientation:landscape"
+            );
+            offscreen::activate(MAIN, MAIN_SIZE);
+        }),
+        step(500, move |stage| {
+            assert_eq!(worker::results(&stage.app).total(), 1);
+            assert_eq!(stage.app.get_filter_pills().row_count(), 7);
+            assert!(!stage.app.get_match_path());
+            stage.save(&format!("advanced-search-result-{theme}"));
+            open(stage);
+        }),
+        step(300, move |stage| {
+            let before = stage.app.get_query_text();
+            assert_eq!(
+                dialog().get_form().all_words,
+                "beach",
+                "it comes back as it was"
+            );
+            dialog().invoke_reset();
+            type_text(dialog().window(), "other");
+            key(dialog().window(), Key::Escape);
+            assert!(!dialog().window().is_visible());
+            assert_eq!(stage.app.get_query_text(), before);
+            dialog().invoke_reset();
+            dialog().set_media_open(false);
+            stage.app.invoke_clear_search();
+            offscreen::activate(OPTIONS, OPTIONS_SIZE);
+        }),
+    ]);
+    steps
+}
+
 fn steps() -> Vec<Step> {
     use preferences::Theme::{Dark, Light};
     let mut steps = status_bar();
@@ -1084,6 +1239,7 @@ fn steps() -> Vec<Step> {
     steps.extend(many_filters());
     steps.extend(activity_search("dark"));
     steps.extend(media_search("dark"));
+    steps.extend(advanced_search_dialog("dark"));
     steps.extend(pages("dark"));
     steps.extend([
         step(900, |stage| {
@@ -1104,6 +1260,7 @@ fn steps() -> Vec<Step> {
     steps.extend(pages("light"));
     steps.extend(activity_search("light"));
     steps.extend(media_search("light"));
+    steps.extend(advanced_search_dialog("light"));
     steps.push(step(700, |stage| {
         stage.other_windows("light");
         offscreen::record(false);
@@ -1200,7 +1357,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     stage.theme(preferences::Theme::Dark);
     offscreen::activate(MAIN, MAIN_SIZE);
 
-    let steps = steps();
+    let steps = if std::env::args().nth(2).as_deref() == Some("advanced-search") {
+        let mut steps = advanced_search_dialog("dark");
+        steps.push(step(100, |stage| {
+            let light = preferences::Theme::Light;
+            stage.options.invoke_theme_changed(light.index());
+            stage.theme(light);
+        }));
+        steps.extend(advanced_search_dialog("light"));
+        steps
+    } else {
+        steps()
+    };
     let total = steps.len();
     let done = Rc::new(Cell::new(0));
     let progress = done.clone();

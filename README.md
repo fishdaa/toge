@@ -177,6 +177,8 @@ Both `toge` and `toge-ui` share the same Everything-inspired query syntax:
 | Type macros | Built-in extension presets | `audio:`, `doc:`, `pic:`, `video:`, `zip:` |
 | Your own macros | Custom filters from `toge/filters.toml`, alone or with a term | `rust:`, `rust:parser` |
 
+In `toge-ui`, **Advanced search** (Ctrl+Shift+F) builds such a query from a form.
+
 Media filters (`width:` to `title:`) read the headers of PNG, JPEG, GIF, WebP, BMP, TIFF,
 SVG, MP3, FLAC, Ogg Vorbis, Opus, WAV, MP4/M4A/MOV, Matroska and WebM files while
 searching; nothing is added to the index. A `!` before one keeps everything it would
