@@ -1,9 +1,10 @@
 //! Shared Slint preview fixture: PDFs, code/text, sheets, audio, SVG and desktop thumbnails.
 //! Pass a fixture directory; optionally pass a frame-output directory for offscreen verification.
 slint::include_modules!();
-#[allow(dead_code)]
+#[allow(dead_code, unused_imports)]
 #[path = "../src/filters.rs"]
 mod filters;
+#[allow(dead_code, unused_imports)]
 #[path = "../src/preview.rs"]
 mod preview;
 

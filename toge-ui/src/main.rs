@@ -27,6 +27,7 @@ mod search_controls;
 mod settings;
 mod shortcuts;
 mod terminal;
+mod thumbnails;
 mod tray;
 mod windows;
 mod worker;

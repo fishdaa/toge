@@ -21,7 +21,7 @@ component CellHighlights inherits Rectangle {
     }
 }
 
-component HeaderCell inherits Rectangle {
+export component HeaderCell inherits Rectangle {
     in property <string> title;
     in property <length> inset: 12px;
     in property <bool> align-right: false;

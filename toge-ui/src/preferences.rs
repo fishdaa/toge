@@ -96,6 +96,58 @@ impl Theme {
     }
 }
 
+/// How the main window shows its results.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ViewMode {
+    #[default]
+    List,
+    GridSmall,
+    GridMedium,
+    GridLarge,
+}
+
+impl ViewMode {
+    /// In the order of `AppWindow.view-mode`.
+    pub const ALL: [Self; 4] = [
+        Self::List,
+        Self::GridSmall,
+        Self::GridMedium,
+        Self::GridLarge,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::List => "list",
+            Self::GridSmall => "grid-small",
+            Self::GridMedium => "grid-medium",
+            Self::GridLarge => "grid-large",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        let value = value.trim().trim_matches('"');
+        Self::ALL
+            .into_iter()
+            .find(|mode| mode.as_str().eq_ignore_ascii_case(value))
+    }
+
+    pub const fn index(self) -> i32 {
+        match self {
+            Self::List => 0,
+            Self::GridSmall => 1,
+            Self::GridMedium => 2,
+            Self::GridLarge => 3,
+        }
+    }
+
+    pub fn from_index(index: i32) -> Self {
+        Self::ALL
+            .into_iter()
+            .find(|mode| mode.index() == index)
+            .unwrap_or_default()
+    }
+}
+
 pub fn apply_theme<C>(ui: &C, theme: Theme)
 where
     C: slint::ComponentHandle,
@@ -111,6 +163,7 @@ pub struct UiState {
     pub preview_visible: bool,
     /// Unset until the divider is dragged.
     pub preview_width: Option<f32>,
+    pub view_mode: ViewMode,
     pub theme: Theme,
     /// Dismiss the search window after opening a result, like a launcher.
     pub hide_on_open: bool,
@@ -127,6 +180,7 @@ impl Default for UiState {
             column_widths: None,
             preview_visible: true,
             preview_width: None,
+            view_mode: ViewMode::List,
             theme: Theme::System,
             hide_on_open: false,
             run_history_enabled: true,
@@ -156,6 +210,7 @@ impl UiState {
         let Self {
             mut preview_visible,
             mut preview_width,
+            mut view_mode,
             mut theme,
             mut hide_on_open,
             mut run_history_enabled,
@@ -188,6 +243,11 @@ impl UiState {
                 }
                 "preview_width" => {
                     preview_width = value.parse().ok().and_then(valid_preview_width);
+                }
+                "view_mode" => {
+                    if let Some(mode) = ViewMode::parse(value) {
+                        view_mode = mode;
+                    }
                 }
                 "theme" => {
                     if let Some(parsed) = Theme::parse(value) {
@@ -227,6 +287,7 @@ impl UiState {
             column_widths: widths,
             preview_visible,
             preview_width,
+            view_mode,
             theme,
             hide_on_open,
             run_history_enabled,
@@ -260,6 +321,7 @@ impl UiState {
         if let Some(width) = self.preview_width.and_then(valid_preview_width) {
             let _ = writeln!(text, "preview_width = {width}");
         }
+        let _ = writeln!(text, "view_mode = \"{}\"", self.view_mode.as_str());
         let _ = writeln!(text, "theme = \"{}\"", self.theme.as_str());
         let _ = writeln!(text, "hide_on_open = {}", self.hide_on_open);
         let _ = writeln!(text, "run_history_enabled = {}", self.run_history_enabled);
@@ -324,6 +386,7 @@ pub fn connect(
     if let Some(width) = current.preview_width {
         ui.set_preferred_preview_width(width);
     }
+    ui.set_view_mode(current.view_mode.index());
     apply_theme(ui, current.theme);
     let weak = slint::ComponentHandle::as_weak(ui);
     let (sort_state, sort_path) = (state.clone(), path.clone());
@@ -359,6 +422,21 @@ pub fn connect(
             && let Some(ui) = weak.upgrade()
         {
             ui.set_status(format!("Could not save preview setting: {error}").into());
+        }
+    });
+    let weak = slint::ComponentHandle::as_weak(ui);
+    let (view_state, view_path) = (state.clone(), path.clone());
+    ui.on_view_mode_changed(move |index| {
+        let mode = ViewMode::from_index(index);
+        let mut state = view_state.borrow_mut();
+        if state.view_mode == mode {
+            return;
+        }
+        state.view_mode = mode;
+        if let Err(error) = state.save(&view_path)
+            && let Some(ui) = weak.upgrade()
+        {
+            ui.set_status(format!("Could not save the view: {error}").into());
         }
     });
     let weak = slint::ComponentHandle::as_weak(ui);
@@ -472,6 +550,7 @@ mod tests {
             column_widths: Some([210.0, 320.0, 85.0]),
             preview_visible: false,
             preview_width: Some(412.0),
+            view_mode: ViewMode::GridLarge,
             theme: Theme::System,
             hide_on_open: false,
             run_history_enabled: true,
@@ -531,6 +610,35 @@ mod tests {
     }
 
     #[test]
+    fn view_mode_round_trips_and_older_settings_keep_the_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("slint-ui.toml");
+        assert_eq!(UiState::load(&path).unwrap().view_mode, ViewMode::List);
+        for (index, mode) in (0..).zip(ViewMode::ALL) {
+            assert_eq!((mode.index(), ViewMode::from_index(index)), (index, mode));
+            let state = UiState {
+                view_mode: mode,
+                theme: Theme::Dark,
+                ..UiState::default()
+            };
+            state.save(&path).unwrap();
+            assert_eq!(UiState::load(&path).unwrap(), state);
+        }
+        assert_eq!(ViewMode::from_index(9), ViewMode::List);
+        for (line, expected) in [
+            ("", ViewMode::List),
+            ("view_mode = \"grid-huge\"\n", ViewMode::List),
+            ("view_mode = 2\n", ViewMode::List),
+            ("view_mode = Grid-Small # tiny\n", ViewMode::GridSmall),
+        ] {
+            std::fs::write(&path, format!("{line}theme = \"dark\"\n")).unwrap();
+            let loaded = UiState::load(&path).unwrap();
+            assert_eq!(loaded.view_mode, expected, "{line}");
+            assert_eq!(loaded.theme, Theme::Dark, "{line}");
+        }
+    }
+
+    #[test]
     fn theme_preference_round_trips_and_defaults_to_system() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("slint-ui.toml");
@@ -545,6 +653,7 @@ mod tests {
                 column_widths: Some([200.0, 310.0, 90.0]),
                 preview_visible: false,
                 preview_width: None,
+                view_mode: ViewMode::List,
                 theme,
                 hide_on_open: false,
                 run_history_enabled: true,

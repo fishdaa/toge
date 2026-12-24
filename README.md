@@ -12,7 +12,8 @@ work well interactively and in shell scripts and automation.
 - Fast local search without depending on a GUI
 - Daemon-backed queries for low-latency repeated lookups
 - A CLI workflow designed for piping, scripting, and terminal use
-- A desktop client with paged results, file actions, and selected-file previews
+- A desktop client with paged results as a list or a thumbnail grid, file actions, and
+  selected-file previews
 - A modular Rust codebase with a shared core library
 
 ## Status

@@ -1,9 +1,10 @@
 import { LineEdit, Button, ScrollView, ListView, Spinner } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { PreviewLine, PreviewEntry, DiagnosticRow, ContextMenuHints, BatchRenameEntry, MatchSpan, BookmarkEntry, CompletionEntry, FilterPreset, FilterPill, StatusHints, IndexHealth, CustomFilterEntry } from "types.slint";
+import { PreviewLine, PreviewEntry, DiagnosticRow, ContextMenuHints, BatchRenameEntry, MatchSpan, BookmarkEntry, CompletionEntry, FilterPreset, FilterPill, StatusHints, IndexHealth, CustomFilterEntry, Thumbnail } from "types.slint";
 import { IconButton, TextButton, FileIcon, RailButton, RailPopover, BookmarkRow, SyntaxHelpRow, ContextMenuItem, KeyHint } from "components.slint";
 import { SearchField, FilterPills } from "search.slint";
 import { ResultsTable } from "results.slint";
+import { ResultsGrid } from "grid.slint";
 import { PropertiesDialog, BatchRenameDialog } from "dialogs.slint";
 
 // build.rs compiles this file alone, so everything Rust uses is exported here.
@@ -16,7 +17,7 @@ export { AdvancedSearchWindow } from "advanced_search.slint";
 export component AppWindow inherits Window {
     title: "Toge";
     preferred-width: 900px; preferred-height: 580px;
-    min-width: 560px; min-height: 300px;
+    min-width: 560px; min-height: 322px;
     in-out property <string> query-text <=> search.text;
     in-out property <bool> match-case: false;
     in-out property <bool> match-whole-word: false;
@@ -45,6 +46,44 @@ export component AppWindow inherits Window {
     out property <string> searched-text: root.home-query == "" ? root.query-text : root.home-query;
     background: Theme.canvas;
     in property <[[StandardListViewItem]]> rows;
+    // 0 = list; 1, 2 and 3 = small, medium and large thumbnails.
+    in-out property <int> view-mode: 0;
+    callback view-mode-changed(int);
+    out property <bool> grid-active: root.view-mode > 0;
+    // The size to return to from the list.
+    private property <int> grid-size: 2;
+    // One for each of the rows.
+    in property <[Thumbnail]> thumbnails;
+    // The first tile in view, the one after the last, the number of columns, and
+    // the size of a picture in physical pixels.
+    callback thumbnail-view-changed(int, int, int, int);
+    out property <int> grid-columns: grid.columns;
+    out property <int> grid-first-visible: grid.first-visible;
+    out property <int> grid-end-visible: grid.end-visible;
+    out property <float> grid-scroll-y: grid.viewport-y / 1px;
+    out property <float> grid-tile-width: grid.tile-width / 1px;
+    out property <float> grid-tile-height: grid.tile-height / 1px;
+    out property <float> grid-top: (grid.absolute-position.y + grid.header-height) / 1px;
+    out property <float> grid-visible-height: grid.visible-height / 1px;
+    private property <[[StandardListViewItem]]> no-rows;
+    public function set-view(mode: int) {
+        if (root.grid-active) { root.grid-size = root.view-mode; }
+        if (mode == root.view-mode) { return; }
+        // Another size keeps its own place.
+        let switches = mode == 0 || !root.grid-active;
+        root.cancel-rename(false);
+        root.context-menu-open = false;
+        root.view-mode = mode;
+        root.focus-results();
+        if (switches) { selection-scroll.start(); }
+        root.view-mode-changed(mode);
+    }
+    public function toggle-view() {
+        root.set-view(root.grid-active ? 0 : root.grid-size);
+    }
+    function focus-results() {
+        if (root.grid-active) { grid.focus(); } else { table.focus(); }
+    }
     in property <string> status: "Connecting to index…";
     in property <string> result-summary;
     // A message that takes the whole status bar for a while, for text too long
@@ -276,7 +315,7 @@ export component AppWindow inherits Window {
     public function close-properties() {
         root.properties-hash-stopped();
         root.properties-path = "";
-        table.focus();
+        root.focus-results();
     }
     properties-focus := Timer {
         interval: 1ms;
@@ -308,7 +347,7 @@ export component AppWindow inherits Window {
     public function close-batch-rename() {
         if (root.batch-working) { return; }
         root.batch-open = false;
-        table.focus();
+        root.focus-results();
     }
     batch-focus := Timer {
         interval: 1ms;
@@ -354,7 +393,7 @@ export component AppWindow inherits Window {
     }
     function start-export(format: string) {
         root.export-open = false;
-        table.focus();
+        root.focus-results();
         root.export-results(format);
     }
     public function focus-search() { search.focus(); }
@@ -405,7 +444,7 @@ export component AppWindow inherits Window {
     public function toggle-preview() {
         root.preview-visible = !root.preview-visible;
         if (!root.preview-visible && root.preview-text-has-focus) {
-            table.focus();
+            root.focus-results();
         }
         root.preview-visible-changed(root.preview-visible);
     }
@@ -441,6 +480,41 @@ export component AppWindow inherits Window {
     function move-to(index: int, extend: bool) {
         if (extend) { root.extend-selection(index); } else { root.select-row(index); }
     }
+    function move-in-grid(move: string, extend: bool) {
+        let index = grid.target(move, root.selected);
+        if (index >= 0) { root.move-to(index, extend); }
+    }
+    // A mouse button was pressed on a result.
+    function press-row(index: int, event: PointerEvent, position: Point) {
+        if (event.kind != PointerEventKind.down) { return; }
+        root.cancel-rename(false);
+        if (event.button == PointerEventButton.right) {
+            // The range ends at the current row, so moving that row
+            // to the pointer would shrink the range.
+            if (!root.has-range || index < root.range-start || index > root.range-end) {
+                root.selection-anchor = -1;
+                root.selected = index;
+            }
+            root.focus-results();
+            root.context-menu-x = position.x;
+            root.context-menu-y = position.y;
+            root.context-menu-open = true;
+        }
+        if (event.button == PointerEventButton.left) {
+            root.context-menu-open = false;
+            // Move keyboard focus off the search field so arrow keys,
+            // Enter and shortcuts act on the clicked row.
+            root.focus-results();
+            if (event.modifiers.shift) {
+                if (root.selection-anchor < 0) { root.selection-anchor = max(0, root.selected); }
+                root.selected = index;
+            } else {
+                root.selection-anchor = -1;
+                root.selected = index;
+                root.row-clicked(index);
+            }
+        }
+    }
     changed rows => { root.selection-anchor = -1; }
     public function apply-sort(column: int, ascending: bool) {
         root.cancel-rename(false);
@@ -455,6 +529,7 @@ export component AppWindow inherits Window {
         root.context-menu-open = false;
         table.viewport-x = 0px;
         table.set-current-row(index);
+        grid.reveal(index);
         rename-focus.start();
     }
     public function focus-rename() { inline-name.focus(); }
@@ -474,7 +549,7 @@ export component AppWindow inherits Window {
     public function close-delete-confirm() {
         root.delete-path = "";
         root.delete-name = "";
-        table.focus();
+        root.focus-results();
     }
     delete-focus := Timer {
         interval: 1ms;
@@ -508,7 +583,7 @@ export component AppWindow inherits Window {
         root.rename-row = -1;
         root.rename-path = "";
         root.rename-name = "";
-        if (return-focus) { table.focus(); }
+        if (return-focus) { root.focus-results(); }
     }
     rename-focus := Timer {
         interval: 1ms;
@@ -527,7 +602,10 @@ export component AppWindow inherits Window {
         running: false;
         triggered => {
             self.stop();
-            if (root.selected <= 0) { table.viewport-y = 0px; }
+            if (root.grid-active) {
+                if (root.selected <= 0) { grid.viewport-y = 0px; } else { grid.reveal(root.selected); }
+            }
+            else if (root.selected <= 0) { table.viewport-y = 0px; }
             // set-current-row leaves the final row partly below the viewport.
             else if (root.selected == root.rows.length - 1) {
                 table.set-current-row(root.selected);
@@ -545,7 +623,7 @@ export component AppWindow inherits Window {
         running: false;
         triggered => {
             self.stop();
-            if (root.rows.length > 0 && root.selected == root.rows.length - 1) {
+            if (!root.grid-active && root.rows.length > 0 && root.selected == root.rows.length - 1) {
                 table.viewport-y = min(0px, table.visible-height - table.viewport-height);
             }
         }
@@ -565,6 +643,10 @@ export component AppWindow inherits Window {
                 return accept;
             }
             let can-step = !root.context-menu-open && !root.popover-open && root.rows.length > 0 && !root.preview-text-has-focus;
+            if (can-step && root.grid-active && (action == "down" || action == "up")) {
+                root.move-in-grid(action, event.modifiers.shift);
+                return accept;
+            }
             if (can-step && action == "down") {
                 root.move-to(min(root.rows.length - 1, root.selected + 1), event.modifiers.shift);
                 return accept;
@@ -660,6 +742,14 @@ export component AppWindow inherits Window {
                     clicked => { root.close-overlays(); root.open-advanced-search(); }
                 }
                 Rectangle { vertical-stretch: 1; }
+                RailButton {
+                    tooltip: !root.popover-open;
+                    active: root.grid-active;
+                    enabled: !root.rename-working;
+                    accessible-name: root.grid-active ? "Show as list" : "Show as thumbnails";
+                    icon: @image-url("icons/grid.svg");
+                    clicked => { root.close-popovers(); root.toggle-view(); }
+                }
                 RailButton {
                     tooltip: !root.popover-open;
                     active: root.preview-visible;
@@ -801,6 +891,18 @@ export component AppWindow inherits Window {
                     if (root.rows.length > 0) {
                         if (action == "home") { root.move-to(0, event.modifiers.shift); return accept; }
                         if (action == "end") { root.move-to(root.rows.length - 1, event.modifiers.shift); return accept; }
+                        if (root.grid-active) {
+                            // The keys themselves work whatever the shortcuts are.
+                            let move = action == "page-up" ? "page-up" : action == "page-down" ? "page-down"
+                                : event.modifiers.control || event.modifiers.alt || event.modifiers.meta ? ""
+                                : event.text == Key.LeftArrow ? "left"
+                                : event.text == Key.RightArrow ? "right"
+                                : event.text == Key.UpArrow ? "up"
+                                : event.text == Key.DownArrow ? "down" : "";
+                            if (move == "") { return reject; }
+                            root.move-in-grid(move, event.modifiers.shift);
+                            return accept;
+                        }
                         if (action == "page-down") {
                             root.move-to(min(root.rows.length - 1, max(0, root.selected) + self.page-rows), event.modifiers.shift);
                             return accept;
@@ -815,9 +917,10 @@ export component AppWindow inherits Window {
                 // Rows that fit in the viewport, less one so a page step keeps context.
                 property <int> page-rows: max(1, floor(table.visible-height / max(1px, table.viewport-height / max(1, root.rows.length))) - 1);
                 table := ResultsTable {
+                    visible: !root.grid-active;
                     keyboard-enabled: !root.popover-open && !root.modal-open && root.rename-row < 0;
                     width: 100%; height: 100%;
-                    rows: root.rows;
+                    rows: root.grid-active ? root.no-rows : root.rows;
                     query: root.searched-text;
                     enabled: !root.rename-working;
                     current-row <=> root.selected;
@@ -827,42 +930,43 @@ export component AppWindow inherits Window {
                     sort-ascending: root.sort-ascending;
                     match-spans(query, name, folder, path-column) => { root.match-spans(query, name, folder, path-column) }
                     sort(column, ascending) => { root.sort-results(column, ascending); }
-                    row-pointer-event(index, event, position) => {
-                        if (event.kind == PointerEventKind.down) { root.cancel-rename(false); }
-                        if (event.kind == PointerEventKind.down && event.button == PointerEventButton.right) {
-                            // The range ends at the current row, so moving that row
-                            // to the pointer would shrink the range.
-                            if (!root.has-range || index < root.range-start || index > root.range-end) {
-                                root.selection-anchor = -1;
-                                root.selected = index;
-                            }
-                            table.focus();
-                            root.context-menu-x = position.x;
-                            root.context-menu-y = position.y;
-                            root.context-menu-open = true;
-                        }
-                        if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
-                            root.context-menu-open = false;
-                            // Move keyboard focus off the search field so arrow keys,
-                            // Enter and shortcuts act on the clicked row.
-                            table.focus();
-                            root.selection-anchor = -1;
-                            root.selected = index; root.row-clicked(index);
-                        }
-                    }
+                    row-pointer-event(index, event, position) => { root.press-row(index, event, position); }
                 }
-                // Use the table's own viewport geometry so the editor follows
-                // the Name cell through scrolling, column resizing, and window resizing.
+                grid := ResultsGrid {
+                    visible: root.grid-active;
+                    width: 100%; height: 100%;
+                    rows: root.rows;
+                    thumbnails: root.thumbnails;
+                    size: root.view-mode;
+                    enabled: !root.rename-working;
+                    current-row: root.selected;
+                    range-start: root.has-range ? root.range-start : -1;
+                    range-end: root.range-end;
+                    renamed-row: root.rename-row;
+                    sort-column: root.sort-column;
+                    sort-ascending: root.sort-ascending;
+                    size-selected(size) => { root.set-view(size); }
+                    sort(column, ascending) => { root.sort-results(column, ascending); }
+                    row-pointer-event(index, event, position) => { root.press-row(index, event, position); }
+                    view-changed(first, end, columns, side) => { root.thumbnail-view-changed(first, end, columns, side); }
+                }
+                // Use the table's or the grid's own viewport geometry so the editor follows
+                // the name through scrolling, column resizing, and window resizing.
                 Rectangle {
                     visible: root.rename-row >= 0;
                     x: 0px; y: table.height - table.visible-height;
                     width: table.visible-width; height: table.visible-height;
                     clip: true;
                     inline-name := LineEdit {
-                        x: table.viewport-x + table.name-inset - 6px;
-                        y: table.viewport-y + root.rename-row * (table.viewport-height / max(1, root.rows.length)) + 1px;
-                        width: table.name-width - table.name-inset + 2px;
-                        height: max(1px, table.viewport-height / max(1, root.rows.length) - 2px);
+                        // A small tile is too narrow to type in.
+                        property <length> tile-editor-width: min(table.visible-width, max(200px, grid.tile-width - 8px));
+                        x: root.grid-active
+                            ? max(0px, min(grid.visible-width - self.width, grid.tile-x(root.rename-row) + (grid.tile-width - self.width) / 2))
+                            : table.viewport-x + table.name-inset - 6px;
+                        y: root.grid-active ? grid.tile-y(root.rename-row) + grid.tile-height - 38px
+                            : table.viewport-y + root.rename-row * (table.viewport-height / max(1, root.rows.length)) + 1px;
+                        width: root.grid-active ? self.tile-editor-width : table.name-width - table.name-inset + 2px;
+                        height: root.grid-active ? 28px : max(1px, table.viewport-height / max(1, root.rows.length) - 2px);
                         text <=> root.rename-name;
                         enabled: !root.rename-working;
                         accepted(text) => { root.rename-commit(text); }
