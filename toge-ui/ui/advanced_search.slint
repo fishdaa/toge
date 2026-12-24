@@ -294,6 +294,9 @@ export component AdvancedSearchWindow inherits Window {
                             TextRow {
                                 label: "Located in";
                                 placeholder: "For example ~/Documents, or just a folder’s name";
+                                hint: root.form.subfolders
+                                    ? "With subfolders on, matches anywhere this folder path appears in a file’s path; uncheck for that exact folder only."
+                                    : "Matches only files directly inside this exact folder.";
                                 text <=> root.form.folder;
                                 error: root.errors.folder;
                                 accepted => { root.search(); }

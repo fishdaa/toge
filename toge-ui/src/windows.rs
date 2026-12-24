@@ -1326,11 +1326,21 @@ mod tests {
         ui.invoke_search();
         assert_eq!(texts(), ["before", "after"]);
 
-        // It goes away with its window, but not with another one.
+        // Handing the visible dialog from one window to another keeps it open
+        // when the first window closes, and Search populates the new owner.
         search_windows()[1].0.invoke_open_advanced_search();
-        close(2);
-        assert!(ui.window().is_visible());
+        search_windows()[0].0.invoke_open_advanced_search();
         close(1);
+        assert!(ui.window().is_visible());
+        let mut second_form = advanced_search::blank();
+        second_form.all_words = "second".into();
+        ui.set_form(second_form);
+        ui.invoke_search();
+        assert_eq!(texts(), ["second"]);
+
+        // Closing the current owner hides the dialog.
+        search_windows()[0].0.invoke_open_advanced_search();
+        close(2);
         assert!(!ui.window().is_visible());
         APP.with_borrow_mut(|app| *app = App::default());
     }

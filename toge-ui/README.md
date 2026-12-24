@@ -141,9 +141,11 @@ The **advanced search** has fields for words and matching options, folder, type 
 extensions, size, date, content, and media metadata, which is folded away at first. The
 query appears below them as you type. Words are searched for as text, so `size:` or
 `rust:` in them is no filter; quotes keep words together, and `*` and `?` are wildcards.
-With **Regular expression**, the first field is one expression, and the next two hold one
-per word. Folders may start with `~`; a bare name such as `src` finds every folder of that
-name. Mistakes are shown next to their field and hold back the search. Enter or
+With **Regular expression**, **This expression** is one expression, while **Any
+expression** and **No expression** hold one per word (**Exact phrase** stays plain text).
+Folders may start with `~`; with **Include subfolders** on, **Located in** emits `path:`
+(matching anywhere that folder path appears in a file’s path, including bare names such as
+`src`), while unchecking it emits `parent:` for that exact folder only. Mistakes are shown next to their field and hold back the search. Enter or
 **Search** replaces the search in the window the dialog was opened from, Escape or
 **Cancel** leaves it alone, and **Reset** empties the form. It keeps what you entered until
 Toge exits.

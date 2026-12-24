@@ -380,7 +380,15 @@ fn any_words(text: &str, regex: bool) -> Result<String, String> {
     let words = split_words(text)?;
     if regex {
         words.iter().try_for_each(|word| check_regex(word))?;
-        let expression = words.join("|");
+        let expression = if words.len() > 1 {
+            words
+                .iter()
+                .map(|word| format!("(?:{word})"))
+                .collect::<Vec<_>>()
+                .join("|")
+        } else {
+            words.join("|")
+        };
         if !expression.is_empty() {
             check_regex(&expression)?;
         }
@@ -912,13 +920,26 @@ mod tests {
             f.any_words = r"^x y$".into();
             f.none_words = r"\.bak$ a|b".into();
         });
-        assert_eq!(raw, r#"regex: "^IMG \d{4}:(a|b)$" ^x|y$ !\.bak$ !a|b"#);
+        assert_eq!(
+            raw,
+            r#"regex: "^IMG \d{4}:(a|b)$" "(?:^x)|(?:y$)" !\.bak$ !a|b"#
+        );
+        // Inline flags on one alternative must not leak into the next.
+        let (_, scoped) = good(|f| {
+            f.regex = true;
+            f.match_case = true;
+            f.any_words = "(?i)foo bar".into();
+        });
+        assert_eq!(
+            found(&["/d/FOO", "/d/bar", "/d/BAR"], &scoped),
+            ["/d/FOO", "/d/bar"]
+        );
         assert_eq!(query.mode, SearchMode::Regex);
         assert_eq!(
             query.terms,
             [
                 regex(r"^IMG \d{4}:(a|b)$"),
-                regex("^x|y$"),
+                regex("(?:^x)|(?:y$)"),
                 TextTerm::Not(Box::new(regex(r"\.bak$"))),
                 TextTerm::Not(Box::new(regex("a|b"))),
             ]
