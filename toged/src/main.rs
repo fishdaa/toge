@@ -1,5 +1,6 @@
 //! toged — background indexing daemon.
 
+use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::io::{self, Read, Write};
@@ -126,11 +127,19 @@ impl Daemon {
 }
 
 /// The served index with the caches tied to it.
+const PENDING_MOVE_TTL: Duration = Duration::from_secs(30);
+const MAX_PENDING_MOVES: usize = 256;
+
+type PendingMoveMap = HashMap<String, (Instant, Vec<(String, i64)>)>;
+
 struct IndexState {
     index: Index,
     /// Whole-index name/path orders shared by all queries. Its own mutex lets
     /// readers that share the index lock bring it up to date.
     orders: Mutex<OrderCache>,
+    /// Preserved child `rc:` timestamps for directories whose intermediate rename
+    /// target was already moved on before the next watcher read arrived.
+    pending_moves: PendingMoveMap,
     /// Bumped by [`replace_index`], so a background reconcile can tell that the
     /// index it was updating is gone.
     generation: u64,
@@ -179,6 +188,7 @@ impl IndexLock {
             state: RwLock::new(IndexState {
                 index,
                 orders: Mutex::new(OrderCache::default()),
+                pending_moves: HashMap::new(),
                 generation: 0,
             }),
             roots: Vec::new(),
@@ -2031,8 +2041,15 @@ fn resolve_events(
         is_dir,
         with_contents,
     };
+    let move_sources: Vec<Option<String>> = events
+        .iter()
+        .map(|event| match event {
+            WatchEvent::Move { from, .. } => Some(from.clone()),
+            _ => None,
+        })
+        .collect();
     let mut changes = Vec::new();
-    for event in events {
+    for (idx, event) in events.into_iter().enumerate() {
         match event {
             WatchEvent::Create { path, is_dir } => {
                 if scope.covers(&path, is_dir) {
@@ -2067,8 +2084,11 @@ fn resolve_events(
                 // kernel merged into an event before this one.
                 let from_is_dir = is_dir_on_disk(&from);
                 let from_reused = from_is_dir.filter(|&is_dir| scope.covers(&from, is_dir));
-                if is_dir.is_none() && from_reused.is_some() {
-                    // Moved back or replaced already: only look at it again.
+                let has_onward_move = move_sources[idx + 1..]
+                    .iter()
+                    .any(|next_from| next_from.as_deref() == Some(to.as_str()));
+                if is_dir.is_none() && from_reused.is_some() && !has_onward_move {
+                    // Moved back or replaced already with no onward move: only look at it again.
                     changes.push(IndexChange::Move {
                         to: from.clone(),
                         from,
@@ -2099,14 +2119,31 @@ struct Applied {
     log: Vec<String>,
     /// Modified files that are not indexed.
     unindexed: Vec<String>,
-    /// Where items were moved to and are no longer.
-    moved_on: Vec<String>,
+}
+
+fn stash_pending_move(pending: &mut PendingMoveMap, path: String, changes: Vec<(String, i64)>) {
+    if changes.is_empty() {
+        return;
+    }
+    let now = Instant::now();
+    pending.retain(|_, (recorded, _)| now.duration_since(*recorded) <= PENDING_MOVE_TTL);
+    if pending.len() >= MAX_PENDING_MOVES
+        && !pending.contains_key(&path)
+        && let Some(oldest) = pending
+            .iter()
+            .min_by_key(|(_, (recorded, _))| *recorded)
+            .map(|(key, _)| key.clone())
+    {
+        pending.remove(&oldest);
+    }
+    pending.insert(path, (now, changes));
 }
 
 /// Apply one resolved change to the index. Returns true when events were lost and
 /// the index must be reconciled with the disk.
 fn apply_change(
     index: &mut Index,
+    pending_moves: &mut PendingMoveMap,
     change: &IndexChange,
     config: &Config,
     roots: &[PathBuf],
@@ -2154,29 +2191,30 @@ fn apply_change(
         IndexChange::Move { from, to, is_dir } => {
             log.push(format!("move {from} -> {to}"));
             // Only the moved item itself changed; what it holds keeps its times.
-            let changes = index.changes_under(from);
-            let was_dir = (index.id_by_path(from)).is_some_and(|id| index.entry(id).is_dir);
+            let mut changes = index.changes_under(from);
+            if let Some((recorded, saved)) = pending_moves.remove(from)
+                && recorded.elapsed() <= PENDING_MOVE_TTL
+                && changes.is_empty()
+            {
+                changes = saved;
+            }
             remove_deleted_path(index, from, roots);
             if let Some(is_dir) = *is_dir {
                 index_created_path(index, to, is_dir, config);
+                restore_changes(index, to, &changes);
+                // Fanotify names a folder as it is called now, so a file modified just
+                // before this move was looked for in its new place.
+                for path in &applied.unindexed {
+                    if Path::new(path).starts_with(to) {
+                        record_change(index, path, now);
+                    }
+                }
+                record_change(index, to, now);
             } else {
-                // Moved on or deleted, as a later event tells. Until then, keep the
-                // entries whose times that event may have to move on.
-                applied.moved_on.push(to.clone());
-                index.insert(to, was_dir);
-                for (rest, _) in changes.iter().filter(|(rest, _)| !rest.is_empty()) {
-                    index.insert(&format!("{to}{rest}"), false);
-                }
+                // Moved on or deleted before we read the disk: keep child times
+                // across watcher reads until the onward move arrives.
+                stash_pending_move(pending_moves, to.clone(), changes);
             }
-            restore_changes(index, to, &changes);
-            // Fanotify names a folder as it is called now, so a file modified just
-            // before this move was looked for in its new place.
-            for path in &applied.unindexed {
-                if Path::new(path).starts_with(to) {
-                    record_change(index, path, now);
-                }
-            }
-            record_change(index, to, now);
         }
         IndexChange::Overflow => {
             eprintln!("filesystem watcher queue overflow — some events may have been lost");
@@ -2205,9 +2243,13 @@ fn apply_changes(
         let mut overflows = 0;
         {
             let mut state = daemon.index.write();
+            let IndexState {
+                index,
+                pending_moves,
+                ..
+            } = &mut *state;
             for change in chunk {
-                let index = &mut state.index;
-                if apply_change(index, change, config, roots, &mut applied) {
+                if apply_change(index, pending_moves, change, config, roots, &mut applied) {
                     overflows += 1;
                 }
             }
@@ -2220,16 +2262,6 @@ fn apply_changes(
             st.watcher.watch_overflow_count += overflows;
             st.watcher.is_healthy = false;
             overflowed = true;
-        }
-    }
-    // The event telling where an item went can be merged into an earlier one.
-    applied
-        .moved_on
-        .retain(|path| is_dir_on_disk(path).is_none());
-    if !applied.moved_on.is_empty() {
-        let mut state = daemon.index.write();
-        for path in &applied.moved_on {
-            remove_deleted_path(&mut state.index, path, roots);
         }
     }
     overflowed

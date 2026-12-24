@@ -1415,6 +1415,31 @@ fn renamed_folders_keep_the_times_of_what_they_hold() {
     folder.apply(events);
     folder.assert_times(&RENAMED);
 
+    // Renamed twice, with the two events arriving in separate watcher reads.
+    let folder = ChangedFolder::new();
+    let first = folder.rename("dir", "between");
+    let second = folder.rename("between", "moved");
+    folder.apply(vec![first]);
+    folder.apply(vec![second]);
+    folder.assert_times(&RENAMED);
+
+    // Renamed twice and the original folder name recreated before applying.
+    let folder = ChangedFolder::new();
+    let first = folder.rename("dir", "between");
+    let second = folder.rename("between", "moved");
+    fs::create_dir(folder.path("dir")).unwrap();
+    let recreated = WatchEvent::Create {
+        path: folder.path("dir"),
+        is_dir: true,
+    };
+    folder.apply(vec![first, second, recreated]);
+    folder.assert_times(&[
+        ("dir", Some(0)),
+        ("moved", Some(0)),
+        ("moved/edited", Some(77)),
+        ("moved/quiet", None),
+    ]);
+
     // Into a folder made just before, whose scan already finds it.
     let folder = ChangedFolder::new();
     fs::create_dir(folder.path("new")).unwrap();
