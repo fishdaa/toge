@@ -110,15 +110,30 @@ impl Search {
             .zip(new.iter().rev())
             .take_while(|(a, b)| a == b)
             .count();
-        let (old, new) = (old.len(), new.len());
+        let (old_len, new_len) = (old.len(), new.len());
+        let (same_start, same_end) = if new_len < old_len && same_start + same_end > new_len {
+            // A deletion whose prefix and suffix overlap is ambiguous: drop picks
+            // inside the repeated span so deleting a filter cannot adopt typed words.
+            (new_len - same_end, new_len - same_start)
+        } else {
+            (same_start, same_end)
+        };
+        let separated = |range: &std::ops::Range<usize>| {
+            (range.start == 0 || new[range.start - 1].is_ascii_whitespace())
+                && (range.end == new_len || new[range.end].is_ascii_whitespace())
+        };
         self.picks.retain_mut(|pick| {
             if pick.range.end <= same_start {
-                return true;
+                return separated(&pick.range);
             }
-            if pick.range.start < old - same_end {
+            if pick.range.start < old_len - same_end {
                 return false;
             }
-            pick.range = pick.range.start + new - old..pick.range.end + new - old;
+            let shifted = pick.range.start + new_len - old_len..pick.range.end + new_len - old_len;
+            if !separated(&shifted) {
+                return false;
+            }
+            pick.range = shifted;
             true
         });
         self.raw = raw.into();
@@ -1070,6 +1085,11 @@ mod tests {
             assert_eq!(off.raw, "annual report annual report");
             assert!(shown(&off, &custom).is_empty());
         }
+        // Deleting the appended filter in one edit must not transfer its pill
+        // onto the identical manually typed words.
+        let mut deleted = toggle(&typed("annual report"));
+        deleted.follow("annual report");
+        assert!(shown(&deleted, &custom).is_empty());
     }
 
     #[test]
