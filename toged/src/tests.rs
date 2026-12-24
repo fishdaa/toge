@@ -1440,6 +1440,25 @@ fn renamed_folders_keep_the_times_of_what_they_hold() {
         ("moved/quiet", None),
     ]);
 
+    // Same sequence split across separate watcher reads: recreated `dir` must not
+    // steal child timestamps before `between -> moved` arrives in the next read.
+    let folder = ChangedFolder::new();
+    let first = folder.rename("dir", "between");
+    let second = folder.rename("between", "moved");
+    fs::create_dir(folder.path("dir")).unwrap();
+    let recreated = WatchEvent::Create {
+        path: folder.path("dir"),
+        is_dir: true,
+    };
+    folder.apply(vec![first]);
+    folder.apply(vec![second, recreated]);
+    folder.assert_times(&[
+        ("dir", Some(0)),
+        ("moved", Some(0)),
+        ("moved/edited", Some(77)),
+        ("moved/quiet", None),
+    ]);
+
     // Into a folder made just before, whose scan already finds it.
     let folder = ChangedFolder::new();
     fs::create_dir(folder.path("new")).unwrap();

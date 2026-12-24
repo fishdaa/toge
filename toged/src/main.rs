@@ -428,6 +428,7 @@ fn replace_index(daemon: &Daemon, mut index: Index) -> u64 {
     let mut state = daemon.index.write();
     index.succeed(&state.index);
     let old = std::mem::replace(&mut state.index, index);
+    state.pending_moves.clear();
     state.generation += 1;
     let generation = state.generation;
     drop(state);
@@ -2041,10 +2042,10 @@ fn resolve_events(
         is_dir,
         with_contents,
     };
-    let move_sources: Vec<Option<String>> = events
+    let move_pairs: Vec<Option<(String, String)>> = events
         .iter()
         .map(|event| match event {
-            WatchEvent::Move { from, .. } => Some(from.clone()),
+            WatchEvent::Move { from, to } => Some((from.clone(), to.clone())),
             _ => None,
         })
         .collect();
@@ -2084,11 +2085,18 @@ fn resolve_events(
                 // kernel merged into an event before this one.
                 let from_is_dir = is_dir_on_disk(&from);
                 let from_reused = from_is_dir.filter(|&is_dir| scope.covers(&from, is_dir));
-                let has_onward_move = move_sources[idx + 1..]
+                let has_onward_move = move_pairs[idx + 1..]
                     .iter()
-                    .any(|next_from| next_from.as_deref() == Some(to.as_str()));
-                if is_dir.is_none() && from_reused.is_some() && !has_onward_move {
-                    // Moved back or replaced already with no onward move: only look at it again.
+                    .any(|pair| pair.as_ref().is_some_and(|(next_from, _)| next_from == &to));
+                let was_moved_to_earlier = move_pairs[..idx]
+                    .iter()
+                    .any(|pair| pair.as_ref().is_some_and(|(_, prev_to)| prev_to == &from));
+                if is_dir.is_none()
+                    && from_reused.is_some()
+                    && was_moved_to_earlier
+                    && !has_onward_move
+                {
+                    // Kernel-merged move back (e.g. dir -> moved -> dir -> moved): keep current contents.
                     changes.push(IndexChange::Move {
                         to: from.clone(),
                         from,
