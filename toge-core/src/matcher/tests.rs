@@ -87,6 +87,7 @@ fn substring_query(text: &str) -> Query {
         ext: None,
         path_filter: None,
         parent_filter: None,
+        under: Vec::new(),
         depth: None,
         size: None,
         date_modified: None,
@@ -283,6 +284,7 @@ fn test_all_terms_must_match_for_and_query() {
         ext: None,
         path_filter: None,
         parent_filter: None,
+        under: Vec::new(),
         depth: None,
         size: None,
         date_modified: None,
@@ -958,4 +960,61 @@ fn recent_changes_and_run_counts_filter_in_every_search_mode() {
     assert_eq!(candidates("rc:"), Some(vec![0, 1, 2]));
     assert_eq!(candidates("runcount:"), Some(vec![0, 3]));
     assert_eq!(candidates("runcount:0"), None);
+}
+
+#[test]
+fn under_keeps_descendants_of_exactly_that_folder() {
+    let mut index = Index::new();
+    for (path, is_dir) in [
+        ("/home/me/docs", true),
+        ("/home/me/docs/report.pdf", false),
+        ("/home/me/docs/sub", true),
+        ("/home/me/docs/sub/deep/report.pdf", false),
+        ("/home/me/docs/Sub/other.pdf", false),
+        ("/home/me/docs2/report.pdf", false),
+        ("/home/me/Docs/report.pdf", false),
+        ("/backup/home/me/docs/report.pdf", false),
+        ("/top.txt", false),
+        ("relative/home/me/docs/report.pdf", false),
+    ] {
+        index.insert(path, is_dir);
+    }
+    let hits = |raw: &str| -> Vec<String> {
+        let query = Query::parse(raw).unwrap();
+        let ids = match_query(&index, &query);
+        assert_eq!(ids, iter_query(&index, &query).collect::<Vec<_>>(), "{raw}");
+        ids.into_iter()
+            .filter_map(|id| index.get_path(id))
+            .collect()
+    };
+    let docs = [
+        "/home/me/docs/report.pdf",
+        "/home/me/docs/sub",
+        "/home/me/docs/sub/deep/report.pdf",
+        "/home/me/docs/Sub/other.pdf",
+    ];
+    for raw in [
+        "under:/home/me/docs",
+        "under:/home/me/docs/",
+        "nocase: under:/home/me/docs",
+        "under:/home/me/docs under:/home",
+    ] {
+        assert_eq!(hits(raw), docs, "{raw}");
+    }
+    // Terms look at names, through the trigram index as well as in a full scan.
+    assert_eq!(hits("under:/home/me/docs report"), [docs[0], docs[2]]);
+    assert_eq!(hits("under:/home/me/docs ext:pdf re*"), [docs[0], docs[2]]);
+    assert!(hits("under:/home/me/docs docs").is_empty());
+    // A later path: narrows the search within the folder instead of replacing it.
+    assert_eq!(hits("under:/home/me/docs path:sub"), docs[1..]);
+    assert!(hits("under:/home/me/docs path:/backup").is_empty());
+    assert!(hits("under:/home/me/docs under:/backup").is_empty());
+    assert_eq!(
+        hits("under:/home/me/docs parent:/home/me/docs/sub/deep"),
+        [docs[2]]
+    );
+    // Everything with a full path is below the root.
+    assert_eq!(hits("under:/").len(), index.count() - 1);
+    assert_eq!(hits("under:/ depth:0"), ["/top.txt"]);
+    assert!(hits("under:/top.txt").is_empty());
 }

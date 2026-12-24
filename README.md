@@ -176,6 +176,7 @@ Both `toge` and `toge-ui` share the same Everything-inspired query syntax:
 | `ext:` | Filter by semicolon-separated extensions | `ext:pdf;docx` |
 | `file:` / `folder:` | Restrict to files or directories only | `folder: downloads` |
 | `path:` / `parent:` | Match path substring or direct parent folder | `path:src`, `parent:/home/u` |
+| `under:` | Everything in a folder and its subfolders; takes its full path, always case-sensitive | `under:/home/u/docs` |
 | `depth:` | Filter by directory depth (`n`, `min..max`, `>=n`) | `depth:2..4` |
 | `size:` | Filter by size (`>10mb`, `1kb..5mb`, `<=512b`) | `size:>100mb` |
 | `dm:` / `dc:` / `da:` | Date modified / created / accessed | `dm:today`, `dm:2026-01..2026-12` |

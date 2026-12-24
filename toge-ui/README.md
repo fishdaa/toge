@@ -86,8 +86,8 @@ toge-ui --in-folder . --query todo --new-window
 
 `--query` replaces the search of the current window, or starts Toge with it, and takes
 the text as it is, also when it starts with a dash. `--in-folder` searches for
-`path:"/home/you/Documents/" nopath:`: names are matched in that folder only, and links in
-the path are followed first. Folders with a quotation mark (`"`) in their path are refused,
+`under:"/home/you/Documents"`, after following links in the path: only what is in that folder
+or its subfolders is found, and filters in `--query` can narrow that but not widen it. Folders with a quotation mark (`"`) in their path are refused,
 because the query syntax cannot express them. Wrong options end with status 2. On Wayland
 the compositor decides whether a window that is already open gets the focus.
 
@@ -124,9 +124,10 @@ search. The packages and `scripts/install.sh` install its files:
 | `krunner/dbusplugins/toge-krunner.desktop` | KRunner |
 
 - A search needs two characters or more and lists up to 20 results: names that start with the
-  text first. All query syntax and your custom filters work, for example `ext:pdf report`.
+  text first. Searches over 4 KiB find nothing. All query syntax and your custom filters work, for example `ext:pdf report`.
 - Opening a result starts its default app and counts for `runcount:`, unless counting is off.
-- In KRunner, a result also has **Open containing folder** and **Search in Toge**. In
+- In KRunner, a result also has **Open containing folder** and **Search in Toge**, which
+  opens the search that found it. In
   GNOME, activating the Toge icon beside the results opens the search in Toge.
 - `toged` is started if needed, but only once there is an index: open Toge first to
   choose the folders. A search gives up after 1.5 seconds, for example while the index loads.

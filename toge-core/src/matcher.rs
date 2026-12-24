@@ -19,15 +19,15 @@ struct CompiledTerms {
     parent: Option<ParentFilter>,
     /// `path:` substring, prepared once for the whole scan.
     path_filter: Option<PathFilter>,
-    /// Parent, depth and `path:` results per parent directory: entries of
+    /// Parent, `under:`, depth and `path:` results per parent directory: entries of
     /// one directory share them, so each directory is checked once.
     dir_memo: RefCell<DirMemo>,
     /// Reused buffer for building entry paths.
     scratch: RefCell<String>,
 }
 
-/// [`DirMemo`] flags: the directory was checked; its entries pass the parent
-/// and depth filters; its path already contains the `path:` text.
+/// [`DirMemo`] flags: the directory was checked; its entries pass the parent,
+/// `under:` and depth filters; its path already contains the `path:` text.
 const MEMO_KNOWN: u8 = 1;
 const MEMO_DIR_OK: u8 = 2;
 const MEMO_PATH_IN_PARENT: u8 = 4;
@@ -548,9 +548,7 @@ fn entry_matches(entry: EntryRef<'_>, query: &Query, compiled: &CompiledTerms) -
     {
         return false;
     }
-    if (compiled.parent.is_some() || query.depth.is_some())
-        && !dir_checks_pass(entry, query, compiled)
-    {
+    if checks_dirs(query, compiled) && !dir_checks_pass(entry, query, compiled) {
         return false;
     }
 
@@ -600,9 +598,21 @@ fn entry_matches(entry: EntryRef<'_>, query: &Query, compiled: &CompiledTerms) -
     }
 }
 
-/// The parent and depth filters of the original path-based check, applied
-/// to the full path `path`.
+/// Whether the query has filters that [`dir_checks_on_path`] applies.
+fn checks_dirs(query: &Query, compiled: &CompiledTerms) -> bool {
+    compiled.parent.is_some() || query.depth.is_some() || !query.under.is_empty()
+}
+
+/// The `parent:`, `under:` and `depth:` filters, applied to the full path `path`.
 fn dir_checks_on_path(path: &str, query: &Query, compiled: &CompiledTerms) -> bool {
+    if !query.under.is_empty() {
+        // Whole components from the root on: neither `/backup/docs` nor `/docs2` is
+        // below `/docs`.
+        let parent = Path::new(path).parent().unwrap_or_else(|| Path::new(""));
+        if !query.under.iter().all(|folder| parent.starts_with(folder)) {
+            return false;
+        }
+    }
     if let Some(parent) = &compiled.parent {
         let actual = Path::new(path).parent().unwrap_or_else(|| Path::new(""));
         if !parent.matches(actual, !query.match_case) {
@@ -661,7 +671,7 @@ fn dir_flags(entry: EntryRef<'_>, dir: u32, query: &Query, compiled: &CompiledTe
             flags |= MEMO_PATH_MAY_STRADDLE;
         }
     }
-    if compiled.parent.is_some() || query.depth.is_some() {
+    if checks_dirs(query, compiled) {
         // Any entry of the directory with a plain name gives the same answer,
         // so a stand-in name is used for entries that have none.
         let mut path = compiled.scratch.borrow_mut();

@@ -1079,6 +1079,53 @@ fn media_search(theme: &'static str) -> Vec<Step> {
     ]
 }
 
+/// A search below one folder: suggested, shown as a pill, not widened by what is
+/// typed after it, and explained.
+fn folder_search(theme: &'static str) -> Vec<Step> {
+    let pills = |stage: &Stage| stage.app.get_filter_pills().row_count();
+    vec![
+        step(300, |stage| {
+            offscreen::activate(MAIN, OPTIONS_SIZE);
+            offscreen::record(true);
+            stage.app.invoke_focus_search();
+            type_text(stage.app.window(), "un");
+        }),
+        step(700, move |stage| {
+            assert_eq!(stage.app.get_completions().row_count(), 1);
+            stage.save(&format!("folder-completion-{theme}"));
+            key(stage.app.window(), Key::Tab);
+            assert_eq!(stage.app.get_query_text(), "under:");
+            type_text(stage.app.window(), "/home/user/Projects");
+        }),
+        step(900, move |stage| {
+            assert_eq!(worker::results(&stage.app).total(), 4);
+            assert_eq!(pills(stage), 1);
+            stage.save(&format!("folder-pill-{theme}"));
+            type_text(stage.app.window(), " path:core");
+        }),
+        step(900, move |stage| {
+            assert_eq!(worker::results(&stage.app).total(), 1);
+            assert_eq!(pills(stage), 2);
+            stage.save(&format!("folder-narrowed-{theme}"));
+            stage.app.invoke_filter_removed(1);
+            type_text(stage.app.window(), " path:/home/user/Documents");
+        }),
+        step(900, move |stage| {
+            assert_eq!(worker::results(&stage.app).total(), 0);
+            stage.save(&format!("folder-outside-{theme}"));
+            stage.app.invoke_clear_search();
+            click(stage.app.window(), HELP.0, HELP.1);
+        }),
+        step(900, move |stage| {
+            assert!(stage.app.get_help_open());
+            stage.save(&format!("folder-help-{theme}"));
+            key(stage.app.window(), Key::Escape);
+            assert!(!stage.app.get_help_open());
+            offscreen::activate(OPTIONS, OPTIONS_SIZE);
+        }),
+    ]
+}
+
 /// The advanced search: opened with its shortcut, filled in with the keyboard,
 /// corrected, and turned into a search.
 fn advanced_search_dialog(theme: &'static str) -> Vec<Step> {
@@ -1239,6 +1286,7 @@ fn steps() -> Vec<Step> {
     steps.extend(many_filters());
     steps.extend(activity_search("dark"));
     steps.extend(media_search("dark"));
+    steps.extend(folder_search("dark"));
     steps.extend(advanced_search_dialog("dark"));
     steps.extend(pages("dark"));
     steps.extend([
@@ -1260,6 +1308,7 @@ fn steps() -> Vec<Step> {
     steps.extend(pages("light"));
     steps.extend(activity_search("light"));
     steps.extend(media_search("light"));
+    steps.extend(folder_search("light"));
     steps.extend(advanced_search_dialog("light"));
     steps.push(step(700, |stage| {
         stage.other_windows("light");
@@ -1357,17 +1406,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     stage.theme(preferences::Theme::Dark);
     offscreen::activate(MAIN, MAIN_SIZE);
 
-    let steps = if std::env::args().nth(2).as_deref() == Some("advanced-search") {
-        let mut steps = advanced_search_dialog("dark");
+    let both_themes = |scene: fn(&'static str) -> Vec<Step>| {
+        let mut steps = scene("dark");
         steps.push(step(100, |stage| {
             let light = preferences::Theme::Light;
             stage.options.invoke_theme_changed(light.index());
             stage.theme(light);
         }));
-        steps.extend(advanced_search_dialog("light"));
+        steps.extend(scene("light"));
         steps
-    } else {
-        steps()
+    };
+    let steps = match std::env::args().nth(2).as_deref() {
+        Some("advanced-search") => both_themes(advanced_search_dialog),
+        Some("folder-search") => both_themes(folder_search),
+        _ => steps(),
     };
     let total = steps.len();
     let done = Rc::new(Cell::new(0));

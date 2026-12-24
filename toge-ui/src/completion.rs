@@ -121,6 +121,7 @@ const FILTERS: &[Filter] = &[
     ),
     filter("path", "Text anywhere in the path", &[]),
     filter("parent", "Directly inside a folder", &[]),
+    filter("under", "In a folder or its subfolders", &[]),
     filter("content", "Text inside files", &[]),
     filter(
         "width",
@@ -218,8 +219,8 @@ fn supported(token: &str) -> bool {
 
 impl Filter {
     fn supported(&self) -> bool {
-        // Any value will do for filters that merely require one.
-        let sample = self.values.first().map_or("x", |(value, _)| value);
+        // Filters without common values take any text, or need a full path.
+        let sample = self.values.first().map_or("/x", |(value, _)| value);
         supported(&format!("{}:{sample}", self.name))
             || (self.complete && supported(&format!("{}:", self.name)))
     }
@@ -385,6 +386,7 @@ mod tests {
         assert!(labels("d").is_empty());
         assert_eq!(labels("DE"), ["depth:"]);
         assert_eq!(labels("pa"), ["path:", "parent:"]);
+        assert_eq!(labels("un"), ["under:"]);
         assert_eq!(labels("report fi"), ["file:"]);
         assert_eq!(labels("con"), ["content:"]);
         assert_eq!(labels("rc"), ["rc:"]);
@@ -457,6 +459,7 @@ mod tests {
             "sort",
             "path",
             "parent",
+            "under",
             "depth",
             "attrib",
             "folder",

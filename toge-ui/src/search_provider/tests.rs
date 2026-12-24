@@ -137,9 +137,11 @@ impl Fixture {
 
 #[test]
 fn only_real_searches_reach_the_daemon() {
-    for text in ["", "  ", "a", " b ", "case:", "regex: ww:"] {
+    let long = "a b ".repeat(MAX_QUERY);
+    for text in ["", "  ", "a", " b ", "case:", "regex: ww:", &long] {
         assert!(!searchable(text), "{text:?}");
     }
+    assert!(searchable(&"x".repeat(MAX_QUERY)));
     for text in ["ab", "水", "ext:pdf", "case: ab"] {
         assert!(searchable(text), "{text:?}");
     }
@@ -250,7 +252,7 @@ fn searches_look_for_names_that_start_with_the_text_first() {
             results(&["/a/a report", "/a/report.pdf"])
         }
     });
-    let hits = fixture.provider().search("report");
+    let hits = fixture.provider().search(Desktop::KRunner, "report");
     assert_eq!(names(&hits), ["report.pdf", "a report"]);
     for raw in ["wholefilename: report*", "report"] {
         let Request::Query(query) = requests.try_recv().unwrap() else {
@@ -271,7 +273,10 @@ fn searches_expand_the_users_macros() {
     .unwrap();
     let requests = daemon(&fixture.path("toged.sock"), |_| results(&["/a/parser.rs"]));
     let provider = fixture.provider();
-    assert_eq!(names(&provider.search("rust:parser")), ["parser.rs"]);
+    assert_eq!(
+        names(&provider.search(Desktop::KRunner, "rust:parser")),
+        ["parser.rs"]
+    );
     let Request::Query(query) = requests.recv().unwrap() else {
         panic!("not a query");
     };
@@ -285,14 +290,14 @@ fn nothing_is_found_without_a_ready_daemon() {
     let fixture = Fixture::new();
     // Toge was never used, so its daemon is not started either.
     let provider = fixture.provider();
-    assert!(provider.search("report").is_empty());
+    assert!(provider.search(Desktop::KRunner, "report").is_empty());
     assert!(!provider.starting_daemon.load(Ordering::Acquire));
 
     let _requests = daemon(&fixture.path("toged.sock"), |_| {
         Response::Error("daemon not ready".into())
     });
     let begun = Instant::now();
-    assert!(provider.search("report").is_empty());
+    assert!(provider.search(Desktop::KRunner, "report").is_empty());
     assert!(begun.elapsed() < SEARCH_TIMEOUT);
 }
 
@@ -302,7 +307,12 @@ fn a_slow_daemon_holds_a_search_up_for_a_limited_time() {
     // Accepts connections but never answers.
     let _listener = UnixListener::bind(fixture.path("toged.sock")).unwrap();
     let begun = Instant::now();
-    assert!(fixture.provider().search("report").is_empty());
+    assert!(
+        fixture
+            .provider()
+            .search(Desktop::KRunner, "report")
+            .is_empty()
+    );
     assert!(begun.elapsed() < SEARCH_TIMEOUT + Duration::from_secs(2));
 }
 
@@ -315,13 +325,16 @@ fn a_newer_search_ends_the_one_before() {
         let provider = provider.clone();
         move || {
             let begun = Instant::now();
-            (provider.search("content:slow"), begun.elapsed())
+            (
+                provider.search(Desktop::KRunner, "content:slow"),
+                begun.elapsed(),
+            )
         }
     });
     // The first search has connected, and waits for an answer.
     let (mut stream, _) = listener.accept().unwrap();
     stream.read_exact(&mut [0; 8]).unwrap();
-    assert!(provider.search("x").is_empty());
+    assert!(provider.search(Desktop::KRunner, "x").is_empty());
     let (hits, took) = old.join().unwrap();
     assert!(hits.is_empty());
     assert!(took < SEARCH_TIMEOUT, "{took:?}");
@@ -378,6 +391,7 @@ fn only_full_paths_are_opened() {
 #[test]
 fn actions_open_the_folder_or_the_search_in_toge() {
     let fixture = Fixture::new();
+    let _requests = daemon(&fixture.path("toged.sock"), |_| results(&["/a b/c"]));
     let provider = fixture.provider();
     provider.run_action("/a b/c", OPEN_FOLDER).unwrap();
     assert_eq!(fixture.started(), "opener\n/a b\ntoken=\n");
@@ -387,12 +401,197 @@ fn actions_open_the_folder_or_the_search_in_toge() {
     // Without a search, the name of the result has to do.
     provider.run_action("/a b/c:d", OPEN_TOGE).unwrap();
     assert_eq!(fixture.started(), "client\n--query\n\"c:d\"\ntoken=\n");
-    provider.search("--hide; $(id)");
+    provider.search(Desktop::KRunner, "--hide; $(id)");
     provider.run_action("/a b/c", OPEN_TOGE).unwrap();
     assert_eq!(
         fixture.started(),
         "client\n--query\n--hide; $(id)\ntoken=\n"
     );
+}
+
+#[test]
+fn search_in_toge_opens_the_search_that_found_the_match() {
+    let fixture = Fixture::new();
+    let _requests = daemon(&fixture.path("toged.sock"), |query| {
+        results(&[if query.raw.contains("tax") {
+            "/a/tax"
+        } else {
+            "/a/report"
+        }])
+    });
+    let provider = fixture.provider();
+    let opened = |path: &str| {
+        provider.run_action(path, OPEN_TOGE).unwrap();
+        let started = fixture.started();
+        started.lines().nth(2).unwrap().to_string()
+    };
+    provider.search(Desktop::KRunner, "report -x");
+    assert_eq!(opened("/a/report"), "report -x");
+    // Neither a search in GNOME nor one that found something else changes that.
+    provider.search(Desktop::Gnome, "report gnome");
+    provider.search(Desktop::KRunner, "tax 2026");
+    provider.search(Desktop::KRunner, "x");
+    assert_eq!(opened("/a/report"), "report -x");
+    assert_eq!(opened("/a/tax"), "tax 2026");
+    // What only GNOME found is not a match of KRunner.
+    provider.search(Desktop::Gnome, "tax gnome");
+    assert_eq!(opened("/a/tax"), "tax 2026");
+    assert_eq!(opened("/b/old"), "\"old\"");
+}
+
+#[test]
+fn remembered_results_are_bounded_and_the_oldest_go_first() {
+    let mut recent = Recent::default();
+    for number in 0..REMEMBERED {
+        recent.put(&number.to_string(), number);
+    }
+    // Seen again, so no longer the oldest.
+    recent.put("0", 7);
+    recent.put("new", 8);
+    assert_eq!(recent.0.len(), REMEMBERED);
+    assert_eq!((recent.get("0"), recent.get("new")), (Some(&7), Some(&8)));
+    assert_eq!((recent.get("1"), recent.get("2")), (None, Some(&2)));
+}
+
+#[test]
+fn searches_of_the_two_desktops_do_not_end_each_other() {
+    let fixture = Fixture::new();
+    let listener = UnixListener::bind(fixture.path("toged.sock")).unwrap();
+    let provider = fixture.provider();
+    let search = std::thread::spawn({
+        let provider = provider.clone();
+        move || provider.search(Desktop::KRunner, "ext:pdf")
+    });
+    let (mut stream, _) = listener.accept().unwrap();
+    assert!(provider.search(Desktop::Gnome, "x").is_empty());
+    let mut length = [0; 8];
+    stream.read_exact(&mut length).unwrap();
+    let length = usize::try_from(u64::from_le_bytes(length)).unwrap();
+    stream.read_exact(&mut vec![0; length]).unwrap();
+    let bytes = results(&["/a/x.pdf"]).encode();
+    let length = (bytes.len() as u64).to_le_bytes();
+    stream.write_all(&length).unwrap();
+    stream.write_all(&bytes).unwrap();
+    assert_eq!(names(&search.join().unwrap()), ["x.pdf"]);
+}
+
+/// Wait until `provider` would exit, which has to be soon.
+fn assert_goes_idle(provider: &Arc<Provider>) {
+    let (tx, rx) = channel();
+    let activity = provider.activity.clone();
+    std::thread::spawn(move || {
+        activity.wait_until_idle(Duration::ZERO);
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(WAIT).expect("still working");
+}
+
+/// A daemon that accepts no more connections, as its queue is full.
+fn stuck_daemon(socket: &Path) -> (UnixListener, UnixStream) {
+    use std::os::fd::AsRawFd;
+    let listener = UnixListener::bind(socket).unwrap();
+    // SAFETY: takes no pointers. Leaves room for a single connection.
+    assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
+    let waiting = UnixStream::connect(socket).unwrap();
+    (listener, waiting)
+}
+
+#[test]
+fn a_daemon_that_accepts_nothing_holds_nothing_up() {
+    let fixture = Fixture::new();
+    let _stuck = stuck_daemon(&fixture.path("toged.sock"));
+    let provider = fixture.provider();
+    let begun = Instant::now();
+    let hits = zbus::block_on(search(&provider, Desktop::Gnome, "report".into()));
+    assert!(hits.is_empty());
+    let took = begun.elapsed();
+    assert!(took >= SEARCH_TIMEOUT, "the queue was not full: {took:?}");
+    assert!(took < SEARCH_TIMEOUT + Duration::from_secs(2), "{took:?}");
+    // Counting what was opened connects as well.
+    provider.open("/a").unwrap();
+    fixture.started();
+    assert_goes_idle(&provider);
+}
+
+#[test]
+fn a_newer_search_ends_one_that_waits_for_a_connection() {
+    let fixture = Fixture::new();
+    let _stuck = stuck_daemon(&fixture.path("toged.sock"));
+    let provider = fixture.provider();
+    let old = std::thread::spawn({
+        let provider = provider.clone();
+        move || {
+            let begun = Instant::now();
+            (provider.search(Desktop::Gnome, "report"), begun.elapsed())
+        }
+    });
+    let deadline = Instant::now() + WAIT;
+    while lock(&provider.state).gnome.running.is_none() {
+        assert!(Instant::now() < deadline && !old.is_finished());
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(provider.search(Desktop::Gnome, "x").is_empty());
+    let (hits, took) = old.join().unwrap();
+    assert!(hits.is_empty());
+    assert!(took < SEARCH_TIMEOUT, "{took:?}");
+}
+
+#[test]
+fn an_answer_in_slow_fragments_ends_with_the_search() {
+    let fixture = Fixture::new();
+    let listener = UnixListener::bind(fixture.path("toged.sock")).unwrap();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let bytes = results(&["/a/report"]).encode();
+            let length = (bytes.len() as u64).to_le_bytes();
+            // Each fragment comes well within the time limit, the last one long after.
+            for byte in length.iter().chain(&bytes) {
+                if stream.write_all(&[*byte]).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+    });
+    let provider = fixture.provider();
+    let begun = Instant::now();
+    let hits = zbus::block_on(search(&provider, Desktop::KRunner, "report".into()));
+    assert!(hits.is_empty());
+    let took = begun.elapsed();
+    assert!(took < SEARCH_TIMEOUT + Duration::from_secs(2), "{took:?}");
+    assert_goes_idle(&provider);
+}
+
+#[test]
+fn only_so_many_programs_start_at_once() {
+    let fixture = Fixture::new();
+    // Counts itself, then waits to be let go, or for the end of the test.
+    let script = format!(
+        "#!/bin/sh\necho >>'{0}/count'\nwhile [ -e '{0}/count' ] && [ ! -e '{0}/go' ]; do sleep 0.02; done\n",
+        fixture.dir.path().display()
+    );
+    std::fs::write(fixture.path("opener"), script).unwrap();
+    let provider = fixture.provider();
+    // More than one second would let the first ones count as started.
+    let results: Vec<_> = (0..3 * MAX_LAUNCHES).map(|_| provider.open("/a")).collect();
+    let (accepted, refused) = results.split_at(MAX_LAUNCHES);
+    assert!(accepted.iter().all(Result::is_ok));
+    for result in refused {
+        assert!(matches!(result, Err(zbus::fdo::Error::LimitsExceeded(_))));
+    }
+    // A program that keeps running, such as a viewer, is no longer starting.
+    assert_goes_idle(&provider);
+    let count = std::fs::read_to_string(fixture.path("count")).unwrap();
+    assert_eq!(count.lines().count(), MAX_LAUNCHES);
+    assert_eq!(lock(&provider.programs).len(), MAX_LAUNCHES);
+    std::fs::write(fixture.path("go"), "").unwrap();
+    // The next launch clears up after those that have ended.
+    let deadline = Instant::now() + WAIT;
+    while lock(&provider.programs).len() > 1 {
+        assert!(Instant::now() < deadline, "ended programs are kept");
+        provider.open("/a").unwrap();
+        assert_goes_idle(&provider);
+    }
 }
 
 #[test]
@@ -448,6 +647,25 @@ impl Bus {
         })
     }
 
+    /// Serve searches for `fixture`. The result has a connection to ask on, and tells
+    /// when it stopped.
+    fn serve(
+        &self,
+        fixture: &Fixture,
+        idle: Duration,
+    ) -> (zbus::blocking::Connection, Receiver<zbus::Result<()>>) {
+        let (tx, stopped) = channel();
+        let (builder, environment) = (self.builder(), fixture.environment());
+        std::thread::spawn(move || tx.send(serve(builder, environment, idle)));
+        let connection = self.builder().build().unwrap();
+        let deadline = Instant::now() + WAIT;
+        while !served(&connection) {
+            assert!(Instant::now() < deadline, "the name was not taken");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        (connection, stopped)
+    }
+
     fn builder(&self) -> zbus::blocking::connection::Builder<'static> {
         zbus::blocking::connection::Builder::address(self.address.as_str()).unwrap()
     }
@@ -458,6 +676,19 @@ impl Drop for Bus {
         let _ = self.process.kill();
         let _ = self.process.wait();
     }
+}
+
+/// Whether somebody answers searches.
+fn served(connection: &zbus::blocking::Connection) -> bool {
+    zbus::blocking::fdo::DBusProxy::new(connection)
+        .unwrap()
+        .name_has_owner(BUS_NAME.try_into().unwrap())
+        .unwrap()
+}
+
+fn shell_proxy(connection: &zbus::blocking::Connection) -> zbus::blocking::Proxy<'static> {
+    let interface = "org.gnome.Shell.SearchProvider2";
+    zbus::blocking::Proxy::new(connection, BUS_NAME, GNOME_PATH, interface).unwrap()
 }
 
 fn text(value: &OwnedValue) -> String {
@@ -472,33 +703,12 @@ fn both_desktops_are_served_until_nobody_searches() {
     let _requests = daemon(&fixture.path("toged.sock"), |_| {
         results(&["/home/me/docs/report.pdf", "/srv/a report"])
     });
-    let (tx, stopped) = channel();
-    let (builder, environment) = (bus.builder(), fixture.environment());
-    std::thread::spawn(move || tx.send(serve(builder, environment, IDLE)).unwrap());
-
-    let connection = bus.builder().build().unwrap();
-    let bus_proxy = zbus::blocking::fdo::DBusProxy::new(&connection).unwrap();
-    let owned = || {
-        bus_proxy
-            .name_has_owner(BUS_NAME.try_into().unwrap())
-            .unwrap()
-    };
-    let deadline = Instant::now() + WAIT;
-    while !owned() {
-        assert!(Instant::now() < deadline, "the name was not taken");
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    let (connection, stopped) = bus.serve(&fixture, IDLE);
     // A second provider leaves the first one alone.
     let second = serve(bus.builder(), fixture.environment(), IDLE);
     assert!(matches!(second, Err(zbus::Error::NameTaken)), "{second:?}");
 
-    let shell = zbus::blocking::Proxy::new(
-        &connection,
-        BUS_NAME,
-        GNOME_PATH,
-        "org.gnome.Shell.SearchProvider2",
-    )
-    .unwrap();
+    let shell = shell_proxy(&connection);
     let found: Vec<String> = shell
         .call("GetInitialResultSet", &(vec!["report"],))
         .unwrap();
@@ -533,6 +743,11 @@ fn both_desktops_are_served_until_nobody_searches() {
         .call::<_, _, ()>("LaunchSearch", &(vec!["tax", "ext:pdf"], 7u32))
         .unwrap();
     assert_eq!(fixture.started(), "client\n--query\ntax ext:pdf\ntoken=\n");
+    let long = vec!["word"; MAX_QUERY];
+    let none: Vec<String> = shell.call("GetInitialResultSet", &(&long,)).unwrap();
+    assert!(none.is_empty());
+    let refused = shell.call::<_, _, ()>("LaunchSearch", &(&long, 7u32));
+    assert!(refused.is_err());
 
     let krunner =
         zbus::blocking::Proxy::new(&connection, BUS_NAME, KRUNNER_PATH, "org.kde.krunner1")
@@ -556,6 +771,10 @@ fn both_desktops_are_served_until_nobody_searches() {
     assert!(*relevance > matches[1].4);
     assert_eq!(text(&properties["subtext"]), "~/docs");
     assert_eq!(text(&properties["category"]), "Toge");
+    // A search in GNOME leaves the matches of KRunner alone.
+    let _: Vec<String> = shell
+        .call("GetInitialResultSet", &(vec!["elsewhere"],))
+        .unwrap();
     krunner
         .call::<_, _, ()>("SetActivationToken", &("focus-me",))
         .unwrap();
@@ -571,5 +790,55 @@ fn both_desktops_are_served_until_nobody_searches() {
 
     assert!(stopped.try_recv().is_err(), "left while in use");
     stopped.recv_timeout(WAIT).unwrap().unwrap();
-    assert!(!owned());
+    assert!(!served(&connection));
+}
+
+#[test]
+fn describing_old_results_does_not_wait_for_searches_or_files() {
+    let Some(bus) = Bus::start() else { return };
+    let fixture = Fixture::new();
+    let unknown = fixture.path("unknown.d");
+    std::fs::create_dir(&unknown).unwrap();
+    let (tx, stalled) = channel();
+    let _requests = daemon(&fixture.path("toged.sock"), move |query| {
+        if query.raw.contains("slow") {
+            tx.send(()).unwrap();
+            std::thread::sleep(WAIT);
+        }
+        let mut folder = row("/srv/old.d");
+        folder.is_dir = true;
+        Response::Results(ResultsResponse {
+            id: 1,
+            total_count: 1,
+            total_size: 0,
+            rows: vec![folder],
+        })
+    });
+    let (connection, _stopped) = bus.serve(&fixture, WAIT);
+    let shell = shell_proxy(&connection);
+    let old: Vec<String> = shell.call("GetInitialResultSet", &(vec!["old"],)).unwrap();
+    assert_eq!(old, ["/srv/old.d"]);
+    let slow = std::thread::spawn({
+        let shell = shell.clone();
+        move || shell.call::<_, _, Vec<String>>("GetInitialResultSet", &(vec!["slow"],))
+    });
+    stalled.recv_timeout(WAIT).unwrap();
+
+    let identifiers = [
+        &old[0],
+        unknown.to_str().unwrap(),
+        "/missing/a.png",
+        "",
+        "x",
+    ];
+    let begun = Instant::now();
+    let metas: Vec<HashMap<String, OwnedValue>> =
+        shell.call("GetResultMetas", &(&identifiers[..],)).unwrap();
+    assert!(begun.elapsed() < SEARCH_TIMEOUT, "{:?}", begun.elapsed());
+    assert!(!slow.is_finished(), "the search was over");
+    let icons: Vec<_> = metas.iter().map(|meta| text(&meta["gicon"])).collect();
+    // A folder that no search found looks like a file, since nobody went to see.
+    let file = "text-x-generic";
+    assert_eq!(icons, ["folder", file, "image-x-generic", file, file]);
+    assert!(slow.join().unwrap().unwrap().is_empty());
 }

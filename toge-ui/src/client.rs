@@ -2,6 +2,8 @@
 use std::env;
 use std::ffi::OsStr;
 use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -107,7 +109,7 @@ fn daemon_command(sock: &Path) -> Command {
 
 /// Ask a running daemon to exit cleanly. Succeeds if no daemon is listening.
 pub fn quit(sock: &Path) -> io::Result<()> {
-    let mut stream = match connect(sock, STATUS_TIMEOUT) {
+    let mut stream = match Connection::within(sock, STATUS_TIMEOUT) {
         Ok(stream) => stream,
         Err(error)
             if matches!(
@@ -207,14 +209,160 @@ const STATUS_TIMEOUT: Duration = Duration::from_secs(2);
 const QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 const REINDEX_TIMEOUT: Duration = Duration::from_mins(5);
 
-fn connect(sock: &Path, timeout: Duration) -> io::Result<UnixStream> {
-    let stream = UnixStream::connect(sock)?;
+/// A connection for one request. Connecting, writing and reading share one deadline,
+/// so a daemon that is stuck or slow cannot hold the caller up for longer, however it
+/// spreads its answer. Every operation fails with `TimedOut` from then on.
+struct Connection {
+    /// Never blocks.
+    stream: UnixStream,
+    deadline: Instant,
+}
+
+/// How often to try again while the daemon's queue of new connections is full.
+const CONNECT_RETRY: Duration = Duration::from_millis(5);
+
+impl Connection {
+    /// Connect to `sock`. `register` sees the socket before every attempt, and ends
+    /// them with an error.
+    fn open(
+        sock: &Path,
+        deadline: Instant,
+        mut register: impl FnMut(&UnixStream) -> io::Result<()>,
+    ) -> io::Result<Self> {
+        let (address, length) = socket_address(sock)?;
+        let kind = libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC;
+        // SAFETY: takes no pointers.
+        let fd = unsafe { libc::socket(libc::AF_UNIX, kind, 0) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: the descriptor was just opened, and nothing else owns it.
+        let stream = UnixStream::from(unsafe { OwnedFd::from_raw_fd(fd) });
+        let connection = Self { stream, deadline };
+        loop {
+            connection.time_left()?;
+            register(&connection.stream)?;
+            // SAFETY: `address` is a valid address of `length` bytes that outlives the call.
+            let connected = unsafe { libc::connect(fd, (&raw const address).cast(), length) };
+            if connected == 0 {
+                return Ok(connection);
+            }
+            let error = io::Error::last_os_error();
+            match error.kind() {
+                io::ErrorKind::Interrupted => {}
+                // The queue is full. Unlike for other sockets, no connection is under
+                // way then, so there is nothing that `poll` could wait for.
+                io::ErrorKind::WouldBlock => {
+                    thread::sleep(CONNECT_RETRY.min(connection.time_left()?));
+                }
+                _ => return Err(error),
+            }
+        }
+    }
+
+    fn within(sock: &Path, timeout: Duration) -> io::Result<Self> {
+        Self::open(sock, Instant::now() + timeout, |_| Ok(()))
+    }
+
+    fn time_left(&self) -> io::Result<Duration> {
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        Ok(left)
+    }
+
+    /// Wait until the socket is ready for `events`, or has failed.
+    fn wait(&self, events: libc::c_short) -> io::Result<()> {
+        loop {
+            // Rounded up, as waiting for 0 ms would spin.
+            let left = self.time_left()?.as_millis() + 1;
+            let mut socket = libc::pollfd {
+                fd: self.stream.as_raw_fd(),
+                events,
+                revents: 0,
+            };
+            let timeout = libc::c_int::try_from(left).unwrap_or(libc::c_int::MAX);
+            // SAFETY: `socket` is one valid entry that outlives the call.
+            match unsafe { libc::poll(&raw mut socket, 1, timeout) } {
+                0 => {}
+                1.. => return Ok(()),
+                _ => {
+                    let error = io::Error::last_os_error();
+                    if error.kind() != io::ErrorKind::Interrupted {
+                        return Err(error);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Repeat `work` until it no longer has to wait for `events`.
+    fn when_ready<T>(
+        &self,
+        events: libc::c_short,
+        mut work: impl FnMut(&UnixStream) -> io::Result<T>,
+    ) -> io::Result<T> {
+        loop {
+            // Also when there is always something to do.
+            self.time_left()?;
+            match work(&self.stream) {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => self.wait(events)?,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                result => return result,
+            }
+        }
+    }
+}
+
+impl Read for Connection {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.when_ready(libc::POLLIN, |mut stream| stream.read(buf))
+    }
+}
+
+impl Write for Connection {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.when_ready(libc::POLLOUT, |mut stream| stream.write(buf))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// `sock` as the kernel takes it, and the size of that.
+fn socket_address(sock: &Path) -> io::Result<(libc::sockaddr_un, libc::socklen_t)> {
+    let path = sock.as_os_str().as_bytes();
+    let mut address = libc::sockaddr_un {
+        sun_family: libc::sa_family_t::try_from(libc::AF_UNIX).expect("a small constant"),
+        sun_path: [0; 108],
+    };
+    // The path ends with a zero byte.
+    if path.len() >= address.sun_path.len() || path.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "The path of the daemon's socket is too long",
+        ));
+    }
+    for (target, byte) in address.sun_path.iter_mut().zip(path) {
+        *target = libc::c_char::from_ne_bytes([*byte]);
+    }
+    let length = libc::socklen_t::try_from(size_of::<libc::sockaddr_un>());
+    Ok((address, length.expect("a small constant")))
+}
+
+/// A connection for a result session, which stays open. The daemon has `timeout` to
+/// accept it, and then for every answer.
+fn connect_session(sock: &Path, timeout: Duration) -> io::Result<UnixStream> {
+    let stream = Connection::within(sock, timeout)?.stream;
+    stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
     Ok(stream)
 }
 
-fn send_request(stream: &mut UnixStream, req: &Request) -> io::Result<()> {
+fn send_request(stream: &mut impl Write, req: &Request) -> io::Result<()> {
     let bytes = req.encode();
     stream.write_all(&(bytes.len() as u64).to_le_bytes())?;
     stream.write_all(&bytes)?;
@@ -222,7 +370,7 @@ fn send_request(stream: &mut UnixStream, req: &Request) -> io::Result<()> {
     Ok(())
 }
 
-fn read_response(stream: &mut UnixStream) -> io::Result<Response> {
+fn read_response(stream: &mut impl Read) -> io::Result<Response> {
     read_response_frame(stream).map_err(response_error)
 }
 
@@ -240,7 +388,7 @@ fn response_error(error: io::Error) -> io::Error {
     }
 }
 
-fn read_response_frame(stream: &mut UnixStream) -> io::Result<Response> {
+fn read_response_frame(stream: &mut impl Read) -> io::Result<Response> {
     let mut len_buf = [0u8; 8];
     stream.read_exact(&mut len_buf)?;
     let len = usize::try_from(u64::from_le_bytes(len_buf)).unwrap_or(usize::MAX);
@@ -261,8 +409,8 @@ pub fn status(sock: &Path) -> io::Result<StatusResponse> {
 
 /// The daemon's status and, if the kernel tells, its process ID.
 pub fn status_with_pid(sock: &Path) -> io::Result<(StatusResponse, Option<u32>)> {
-    let mut stream = connect(sock, STATUS_TIMEOUT)?;
-    let pid = toge_core::sys::peer_pid(&stream);
+    let mut stream = Connection::within(sock, STATUS_TIMEOUT)?;
+    let pid = toge_core::sys::peer_pid(&stream.stream);
     send_request(&mut stream, &Request::Status)?;
     match read_response(&mut stream)? {
         Response::Status(s) => Ok((s, pid)),
@@ -368,7 +516,7 @@ fn unknown_request(error: &io::Error) -> bool {
 }
 
 fn request_ok(sock: &Path, timeout: Duration, request: &Request) -> io::Result<()> {
-    let mut stream = connect(sock, timeout)?;
+    let mut stream = Connection::within(sock, timeout)?;
     send_request(&mut stream, request)?;
     match read_response(&mut stream)? {
         Response::Ok => Ok(()),
@@ -380,16 +528,16 @@ fn request_ok(sock: &Path, timeout: Duration, request: &Request) -> io::Result<(
     }
 }
 
-/// Run one query, giving up after `timeout`. `register` sees the socket before the
-/// query runs, so that a newer query can shut it down.
+/// Run one query, giving up at `deadline`, whatever the daemon does until then.
+/// `register` sees the socket before every attempt to connect, so that a newer query
+/// can shut it down, and its error ends the query.
 pub fn query(
     sock: &Path,
     query: QueryRequest,
-    timeout: Duration,
-    register: impl FnOnce(&UnixStream),
+    deadline: Instant,
+    register: impl FnMut(&UnixStream) -> io::Result<()>,
 ) -> io::Result<Vec<ResultRow>> {
-    let mut stream = connect(sock, timeout)?;
-    register(&stream);
+    let mut stream = Connection::open(sock, deadline, register)?;
     send_request(&mut stream, &Request::Query(query))?;
     match read_response(&mut stream)? {
         Response::Results(results) => Ok(results.rows),
@@ -420,7 +568,7 @@ pub fn open_session(
     register: impl Fn(&UnixStream) -> io::Result<()>,
     mut preview: impl FnMut(Vec<SessionRow>) -> io::Result<()>,
 ) -> io::Result<(SessionClient<UnixStream>, Vec<SessionRow>)> {
-    let connection = connect(sock, QUERY_TIMEOUT)?;
+    let connection = connect_session(sock, QUERY_TIMEOUT)?;
     register(&connection)?;
     let opened = SessionClient::open_with_page(connection, open.clone(), rows, &mut preview);
     match opened {
@@ -428,7 +576,7 @@ pub fn open_session(
         Err(error) if unknown_request(&error) => {}
         opened => return opened.map_err(response_error),
     }
-    let connection = connect(sock, QUERY_TIMEOUT)?;
+    let connection = connect_session(sock, QUERY_TIMEOUT)?;
     register(&connection)?;
     let mut session = SessionClient::open_with_preview(connection, open.clone(), preview).map_err(
         |error| {
@@ -496,6 +644,119 @@ mod tests {
         let error = read_response(&mut reader).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         assert!(error.to_string().contains("Daemon response timed out"));
+    }
+
+    /// A daemon whose queue of new connections is full, and the connections in it.
+    fn stuck_daemon(path: &Path) -> (UnixListener, Vec<UnixStream>) {
+        let listener = UnixListener::bind(path).unwrap();
+        // SAFETY: takes no pointers. Makes the queue as short as possible.
+        assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
+        let mut waiting = Vec::new();
+        while let Ok(connection) = Connection::within(path, Duration::from_millis(50)) {
+            waiting.push(connection.stream);
+            assert!(waiting.len() < 10, "the queue does not fill up");
+        }
+        (listener, waiting)
+    }
+
+    fn query_of(raw: String) -> QueryRequest {
+        QueryRequest {
+            id: 1,
+            raw,
+            max_results: 1,
+            offset: 0,
+            format: toge_core::ipc::OutputFormat::Default,
+            highlight: false,
+        }
+    }
+
+    /// How long a query with a deadline in 200 ms takes to time out.
+    fn time_out(path: &Path, raw: String) -> Duration {
+        const LIMIT: Duration = Duration::from_millis(200);
+        let begun = Instant::now();
+        let error = query(path, query_of(raw), begun + LIMIT, |_| Ok(())).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
+        let took = begun.elapsed();
+        assert!(took >= LIMIT, "{took:?}");
+        took
+    }
+
+    /// Generous for a busy machine, but far below what the operations take in all.
+    const SOON: Duration = Duration::from_secs(2);
+
+    #[test]
+    fn a_full_accept_queue_does_not_outlast_the_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.sock");
+        let (listener, waiting) = stuck_daemon(&path);
+        assert!(time_out(&path, "report".into()) < SOON);
+        // It is connected to once there is room.
+        let late = thread::spawn({
+            let path = path.clone();
+            move || Connection::within(&path, Duration::from_secs(10)).map(|_| ())
+        });
+        thread::sleep(Duration::from_millis(50));
+        for _ in &waiting {
+            listener.accept().unwrap();
+        }
+        late.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn waiting_for_a_full_accept_queue_can_be_called_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.sock");
+        let _stuck = stuck_daemon(&path);
+        let mut attempts = 0;
+        let deadline = Instant::now() + Duration::from_mins(1);
+        let error = query(&path, query_of("report".into()), deadline, |_| {
+            attempts += 1;
+            if attempts < 3 {
+                return Ok(());
+            }
+            Err(io::ErrorKind::ConnectionAborted.into())
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
+    }
+
+    #[test]
+    fn slow_fragments_do_not_renew_the_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            read_frame(&mut stream, MAX_IPC_MESSAGE_SIZE).unwrap();
+            stream.write_all(&1_000_000u64.to_le_bytes()).unwrap();
+            // Until the client has left. The whole answer would take hours.
+            while stream.write_all(&[0]).is_ok() {
+                thread::sleep(Duration::from_millis(20));
+            }
+        });
+        assert!(time_out(&path, "report".into()) < SOON);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_daemon_that_does_not_read_cannot_hold_up_a_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.sock");
+        let _listener = UnixListener::bind(&path).unwrap();
+        // More than the socket buffers.
+        assert!(time_out(&path, "x".repeat(8 * 1024 * 1024)) < SOON);
+    }
+
+    #[test]
+    fn sockets_that_cannot_exist_are_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let kind = |path: &Path| status(path).unwrap_err().kind();
+        assert_eq!(kind(&dir.path().join("none")), io::ErrorKind::NotFound);
+        let long = dir.path().join("x".repeat(200));
+        assert_eq!(kind(&long), io::ErrorKind::InvalidInput);
+        let stale = dir.path().join("stale");
+        drop(UnixListener::bind(&stale).unwrap());
+        assert_eq!(kind(&stale), io::ErrorKind::ConnectionRefused);
     }
 
     #[test]

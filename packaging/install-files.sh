@@ -43,8 +43,19 @@ put 644 "$src/man/toge.1" share/man/man1/toge.1
 service=share/dbus-1/services/io.github.fishdaa.Toge.SearchProvider.service
 put 644 "$src/integration/io.github.fishdaa.Toge.SearchProvider.service" "$service"
 if [ "$prefix" != /usr ]; then
-  exec_line="Exec=$prefix/bin/toge-ui --search-provider"
-  awk -v line="$exec_line" '/^Exec=/ { print line; next } { print }' \
+  program=$prefix/bin/toge-ui
+  case $program in
+    *[!A-Za-z0-9_./+:@%,-]*)
+      # D-Bus splits the line like a shell. Within single quotes only a single quote is
+      # special, but dbus-daemon first resolves backslash escapes in the whole line.
+      program=$(printf '%s' "$program" | sed "s/\\\\/&&/g; s/'/'\"'\"'/g")
+      program="'$program'"
+      ;;
+  esac
+  # Not `awk -v`, which would resolve backslashes as well.
+  EXEC_LINE="Exec=$program --search-provider" awk '
+    /^Exec=/ { print ENVIRON["EXEC_LINE"]; next }
+    { print }' \
     "$src/integration/io.github.fishdaa.Toge.SearchProvider.service" >"$root/$service"
 fi
 put 644 "$src/integration/io.github.fishdaa.Toge.search-provider.ini" \

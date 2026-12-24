@@ -315,7 +315,7 @@ mod tests {
             search("report ext:pdf", false),
             search("", false),
             search("  spaces kept  ", true),
-            search(r#"path:"/tmp/a\n$(touch x);`id`/" nopath:"#, true),
+            search(r#"under:"/tmp/a\n$(touch x);`id`" "#, true),
             search("line\nbreak\r and \\ ünï", false),
             search(&"x".repeat(MAX_QUERY), false),
             search(&"\\".repeat(MAX_QUERY), false),

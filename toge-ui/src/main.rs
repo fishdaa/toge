@@ -105,7 +105,9 @@ fn parse_search(args: &[std::ffi::OsString]) -> Result<instance::Request, String
     }
     let mut text = match &folder {
         // With a space, so that text typed after it is a word of its own.
-        Some(folder) => folder_query::within(std::path::Path::new(folder))? + " ",
+        Some(folder) => {
+            folder_query::within(std::path::Path::new(folder), &folder_query::roots())? + " "
+        }
         None => String::new(),
     };
     if let Some(query) = &query {
@@ -273,10 +275,10 @@ mod cli_tests {
     #[test]
     fn folder_comes_before_the_query() {
         let dir = tempfile::tempdir().unwrap();
-        let folder = dir.path().join("My Files");
+        let folder = dir.path().canonicalize().unwrap().join("My Files");
         std::fs::create_dir(&folder).unwrap();
         let folder = folder.to_str().unwrap();
-        let scope = format!("path:\"{folder}/\" nopath: ");
+        let scope = format!("under:\"{folder}\" ");
         assert_eq!(search(&["--in-folder", folder]), (scope.clone(), false));
         assert_eq!(
             search(&["--query", "ext:pdf", "--in-folder", folder]),

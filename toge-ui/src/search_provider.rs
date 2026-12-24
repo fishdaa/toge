@@ -5,12 +5,12 @@
 //! asks the daemon, and exits when nobody has searched for a while.
 use crate::client::{self, RUN_RECORDER};
 use crate::{actions, home};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::process::{Child, Command};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 use toge_core::filters::{self, FilterFile};
@@ -30,6 +30,13 @@ const SEARCH_TIMEOUT: Duration = Duration::from_millis(1500);
 const MAX_RESULTS: usize = 20;
 /// Matches fetched to choose the results from.
 const CANDIDATES: usize = 200;
+/// The longest search text in bytes. Nobody types more, and any program on the bus
+/// may send it.
+const MAX_QUERY: usize = 4 * 1024;
+/// Results to remember, so also those of the searches before the latest.
+const REMEMBERED: usize = 10 * MAX_RESULTS;
+/// Programs that may be starting at the same time.
+const MAX_LAUNCHES: usize = 8;
 
 const OPEN_FOLDER: &str = "open-folder";
 const OPEN_TOGE: &str = "open-toge";
@@ -51,10 +58,16 @@ struct Hit {
     close: bool,
 }
 
+/// The search text of `terms`, or `None` if it is too long.
+fn joined(terms: &[String]) -> Option<String> {
+    let length: usize = terms.iter().map(|term| term.len() + 1).sum();
+    (length <= MAX_QUERY + 1).then(|| terms.join(" "))
+}
+
 /// Whether `text` is worth a search. A single letter matches nearly everything, but
 /// a single character of another script may be a word.
 fn searchable(text: &str) -> bool {
-    !home::is_empty(text) && text.trim().len() > 1
+    text.len() <= MAX_QUERY && text.trim().len() > 1 && !home::is_empty(text)
 }
 
 /// The words of a search without any syntax, in lower case.
@@ -295,17 +308,84 @@ impl Environment {
     }
 }
 
+/// Who searches. Each has a search of its own in progress.
+#[derive(Clone, Copy, Debug)]
+enum Desktop {
+    Gnome,
+    KRunner,
+}
+
+/// What is known about the latest [`REMEMBERED`] results, by path.
+struct Recent<T>(VecDeque<(String, T)>);
+
+impl<T> Default for Recent<T> {
+    fn default() -> Self {
+        Self(VecDeque::new())
+    }
+}
+
+impl<T> Recent<T> {
+    fn put(&mut self, path: &str, value: T) {
+        self.0.retain(|(known, _)| known != path);
+        if self.0.len() == REMEMBERED {
+            self.0.pop_front();
+        }
+        self.0.push_back((path.into(), value));
+    }
+
+    fn get(&self, path: &str) -> Option<&T> {
+        let found = self.0.iter().rev().find(|(known, _)| known == path);
+        found.map(|(_, value)| value)
+    }
+}
+
+/// The search in progress, and its number.
 #[derive(Default)]
-struct State {
-    /// The latest search text, for opening it in Toge.
-    query: String,
-    /// The latest results, by path, and whether they are folders.
-    folders: HashMap<String, bool>,
-    /// The connection of the search in progress, and its number.
+struct Search {
     running: Option<UnixStream>,
     latest: u64,
+}
+
+#[derive(Default)]
+struct State {
+    gnome: Search,
+    krunner: Search,
+    /// Whether results are folders. The desktop may ask about those of a search after
+    /// the next one has begun.
+    folders: Recent<bool>,
+    /// The search text that found a match of `KRunner`, for opening it in Toge.
+    queries: Recent<Arc<str>>,
     /// Lets the next program that is started take the focus.
     activation_token: Option<String>,
+}
+
+impl State {
+    fn search(&mut self, desktop: Desktop) -> &mut Search {
+        match desktop {
+            Desktop::Gnome => &mut self.gnome,
+            Desktop::KRunner => &mut self.krunner,
+        }
+    }
+}
+
+/// One of the [`MAX_LAUNCHES`], until dropped.
+struct Launching(Arc<AtomicUsize>);
+
+impl Launching {
+    fn begin(running: &Arc<AtomicUsize>) -> Option<Self> {
+        running
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                (count < MAX_LAUNCHES).then_some(count + 1)
+            })
+            .ok()?;
+        Some(Self(running.clone()))
+    }
+}
+
+impl Drop for Launching {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 struct Provider {
@@ -313,6 +393,10 @@ struct Provider {
     state: Mutex<State>,
     activity: Arc<Activity>,
     starting_daemon: Arc<AtomicBool>,
+    launching: Arc<AtomicUsize>,
+    /// Programs that were still running when last looked at. A thread waiting for each
+    /// would stay as long as its window.
+    programs: Arc<Mutex<Vec<Child>>>,
 }
 
 impl Provider {
@@ -322,26 +406,28 @@ impl Provider {
             state: Mutex::default(),
             activity: Arc::default(),
             starting_daemon: Arc::default(),
+            launching: Arc::default(),
+            programs: Arc::default(),
         }
     }
 
     /// Search for `text`. Nothing is found while the daemon is not ready, when the
-    /// text is no valid search (yet), or once a newer search has begun.
-    fn search(&self, text: &str) -> Vec<Hit> {
+    /// text is no valid search (yet), or once a newer search of `desktop` has begun.
+    fn search(&self, desktop: Desktop, text: &str) -> Vec<Hit> {
         let number = {
             let mut state = lock(&self.state);
-            text.clone_into(&mut state.query);
-            state.latest += 1;
+            let search = state.search(desktop);
+            search.latest += 1;
             // The daemon notices, and stops reading files for that search.
-            if let Some(stream) = state.running.take() {
+            if let Some(stream) = search.running.take() {
                 let _ = stream.shutdown(std::net::Shutdown::Both);
             }
-            state.latest
+            search.latest
         };
         if !searchable(text) {
             return Vec::new();
         }
-        let hits = self.find(text, number).unwrap_or_else(|error| {
+        let hits = self.find(desktop, text, number).unwrap_or_else(|error| {
             if matches!(
                 error.kind(),
                 io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
@@ -351,18 +437,24 @@ impl Provider {
             Vec::new()
         });
         let mut state = lock(&self.state);
-        if state.latest != number {
+        let search = state.search(desktop);
+        if search.latest != number {
             return Vec::new();
         }
-        state.running = None;
-        state.folders = hits
-            .iter()
-            .map(|hit| (hit.path.clone(), hit.is_dir))
-            .collect();
+        search.running = None;
+        let query: Arc<str> = text.into();
+        // The best ones last, so that they are remembered the longest.
+        for hit in hits.iter().rev() {
+            state.folders.put(&hit.path, hit.is_dir);
+            if matches!(desktop, Desktop::KRunner) {
+                state.queries.put(&hit.path, query.clone());
+            }
+        }
         hits
     }
 
-    fn find(&self, text: &str, number: u64) -> io::Result<Vec<Hit>> {
+    fn find(&self, desktop: Desktop, text: &str, number: u64) -> io::Result<Vec<Hit>> {
+        let deadline = Instant::now() + SEARCH_TIMEOUT;
         let words = plain_words(text);
         let expanded = if filters::may_use_macros(text) {
             let file = FilterFile::load(&self.environment.filters);
@@ -370,10 +462,10 @@ impl Provider {
         } else {
             text.into()
         };
-        let deadline = Instant::now() + SEARCH_TIMEOUT;
+        let query = |raw, limit| self.query(desktop, raw, limit, number, deadline);
         let mut rows = Vec::new();
         if let Some(words) = &words {
-            rows = self.query(prefix_search(words), CANDIDATES, number, deadline)?;
+            rows = query(prefix_search(words), CANDIDATES)?;
         }
         if rows.len() < MAX_RESULTS {
             let limit = if words.is_some() {
@@ -381,7 +473,7 @@ impl Provider {
             } else {
                 MAX_RESULTS
             };
-            for row in self.query(expanded, limit, number, deadline)? {
+            for row in query(expanded, limit)? {
                 if !rows.iter().any(|known| known.path == row.path) {
                     rows.push(row);
                 }
@@ -392,15 +484,12 @@ impl Provider {
 
     fn query(
         &self,
+        desktop: Desktop,
         raw: String,
         max_results: usize,
         number: u64,
         deadline: Instant,
     ) -> io::Result<Vec<ResultRow>> {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Err(io::ErrorKind::TimedOut.into());
-        }
         let request = QueryRequest {
             id: number,
             raw,
@@ -409,13 +498,19 @@ impl Provider {
             format: OutputFormat::Default,
             highlight: false,
         };
-        client::query(&self.environment.socket, request, left, |stream| {
+        let mut registered = false;
+        client::query(&self.environment.socket, request, deadline, |stream| {
             let mut state = lock(&self.state);
-            if state.latest == number {
-                state.running = stream.try_clone().ok();
-            } else {
-                let _ = stream.shutdown(std::net::Shutdown::Both);
+            let search = state.search(desktop);
+            if search.latest != number {
+                return Err(io::ErrorKind::ConnectionAborted.into());
             }
+            if !registered {
+                // Shutting it down also works before it is connected.
+                search.running = Some(stream.try_clone()?);
+                registered = true;
+            }
+            Ok(())
         })
     }
 
@@ -437,27 +532,47 @@ impl Provider {
         });
     }
 
+    /// Whether `path` is a folder, as far as is known. This answers calls on the thread
+    /// of the connection, where asking a file system that hangs would stop everything.
     fn is_folder(&self, path: &str) -> bool {
-        let known = lock(&self.state).folders.get(path).copied();
-        known.unwrap_or_else(|| Path::new(path).is_dir())
+        (lock(&self.state).folders.get(path).copied()).unwrap_or(false)
     }
 
     /// Start `command` in the background, then call `started` if that worked.
-    fn launch(&self, mut command: Command, started: impl FnOnce() + Send + 'static) {
+    fn launch(
+        &self,
+        mut command: Command,
+        started: impl FnOnce() + Send + 'static,
+    ) -> zbus::fdo::Result<()> {
+        let Some(launching) = Launching::begin(&self.launching) else {
+            return Err(zbus::fdo::Error::LimitsExceeded(
+                "too many programs are being started".into(),
+            ));
+        };
         if let Some(token) = lock(&self.state).activation_token.take() {
             command.env("XDG_ACTIVATION_TOKEN", token);
         }
         let working = self.activity.begin();
+        let programs = self.programs.clone();
         std::thread::spawn(move || {
+            // Dropped in reverse, so nothing is launching once there is no work.
             let _working = working;
-            match actions::launch(&mut command) {
-                Ok(()) => started(),
+            let _launching = launching;
+            match actions::start(&mut command) {
+                Ok(program) => {
+                    let mut programs = lock(&programs);
+                    programs.retain_mut(|program| matches!(program.try_wait(), Ok(None)));
+                    programs.extend(program);
+                    drop(programs);
+                    started();
+                }
                 Err(error) => eprintln!(
                     "Could not start {}: {error}",
                     command.get_program().display()
                 ),
             }
         });
+        Ok(())
     }
 
     /// Open `path` and count that. Only full paths are ids of results; anything else
@@ -467,21 +582,20 @@ impl Provider {
         let mut command = Command::new(&self.environment.opener);
         command.arg(&path);
         let socket = self.environment.socket.clone();
-        let counted = run_history::enabled(&self.environment.preferences);
+        let preferences = self.environment.preferences.clone();
         self.launch(command, move || {
-            if counted
+            if run_history::enabled(&preferences)
                 && let Err(error) = RUN_RECORDER.record(RUN_RECORDER.begin(), &socket, &[path])
             {
                 eprintln!("Could not update the run history: {error}");
             }
-        });
-        Ok(())
+        })
     }
 
-    fn open_toge(&self, query: &str) {
+    fn open_toge(&self, query: &str) -> zbus::fdo::Result<()> {
         let mut command = Command::new(&self.environment.client);
         command.arg("--query").arg(query);
-        self.launch(command, || {});
+        self.launch(command, || {})
     }
 
     fn run_action(&self, path: &str, action: &str) -> zbus::fdo::Result<()> {
@@ -490,13 +604,12 @@ impl Provider {
             "" => self.open(path),
             OPEN_FOLDER => self.open(&full.parent().unwrap_or(full).to_string_lossy()),
             OPEN_TOGE => {
-                let mut query = lock(&self.state).query.clone();
-                if query.trim().is_empty() {
-                    // This process was started after the search.
-                    query = quoted(&display_name(path));
+                let query = lock(&self.state).queries.get(path).cloned();
+                match query {
+                    Some(query) => self.open_toge(&query),
+                    // From a search long ago, or before this process was started.
+                    None => self.open_toge(&quoted(&display_name(path))),
                 }
-                self.open_toge(&query);
-                Ok(())
             }
             _ => Err(zbus::fdo::Error::InvalidArgs(format!(
                 "unknown action: {action}"
@@ -515,12 +628,12 @@ fn full_path(path: &str) -> zbus::fdo::Result<&Path> {
 }
 
 /// [`Provider::search`] without blocking the connection.
-async fn search(provider: &Arc<Provider>, text: String) -> Vec<Hit> {
+async fn search(provider: &Arc<Provider>, desktop: Desktop, text: String) -> Vec<Hit> {
     let provider = provider.clone();
     let working = provider.activity.begin();
     blocking::unblock(move || {
         let _working = working;
-        provider.search(&text)
+        provider.search(desktop, &text)
     })
     .await
 }
@@ -553,7 +666,9 @@ impl GnomeShell {
 #[zbus::interface(name = "org.gnome.Shell.SearchProvider2")]
 impl GnomeShell {
     async fn get_initial_result_set(&self, terms: Vec<String>) -> Vec<String> {
-        let hits = search(&self.0, terms.join(" ")).await;
+        // What is too long still ends the search before it.
+        let text = joined(&terms).unwrap_or_default();
+        let hits = search(&self.0, Desktop::Gnome, text).await;
         hits.into_iter().map(|hit| hit.path).collect()
     }
 
@@ -594,9 +709,11 @@ impl GnomeShell {
         clippy::needless_pass_by_value,
         reason = "the signature of the call"
     )]
-    fn launch_search(&self, terms: Vec<String>, timestamp: u32) {
+    fn launch_search(&self, terms: Vec<String>, timestamp: u32) -> zbus::fdo::Result<()> {
         let _working = self.0.activity.begin();
-        self.0.open_toge(&terms.join(" "));
+        let text = joined(&terms)
+            .ok_or_else(|| zbus::fdo::Error::InvalidArgs("the search text is too long".into()))?;
+        self.0.open_toge(&text)
     }
 }
 
@@ -643,7 +760,7 @@ impl KRunner {
 
     #[zbus(name = "Match")]
     async fn find_matches(&self, query: String) -> Vec<Match> {
-        search(&self.0, query)
+        search(&self.0, Desktop::KRunner, query)
             .await
             .into_iter()
             .map(|hit| krunner_match(hit, &self.0.environment.home))

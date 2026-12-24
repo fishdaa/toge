@@ -499,8 +499,8 @@ fn pills(search: &Search, custom: &[CustomFilter]) -> Vec<Pill> {
             let filter = match name.as_str() {
                 "path" => !value.is_empty(),
                 "fuzzy" | "dupe" | "sizedupe" | "dm" | "dc" | "da" | "rc" | "runcount" | "size"
-                | "parent" | "infolder" | "nosubfolders" | "depth" | "parents" | "content"
-                | "attrib" => true,
+                | "parent" | "infolder" | "nosubfolders" | "under" | "depth" | "parents"
+                | "content" | "attrib" => true,
                 _ => type_filter(&name) || is_media,
             };
             let parsed = filter.then(|| Query::parse(token).ok()).flatten()?;
@@ -887,7 +887,7 @@ mod tests {
         assert_eq!(
             labels(
                 "ext:pdf;docx dm:thisweek dc:2026-01-02 da:today size:>10mb path:\"my dir\" \
-                 rc: rc:last5mins runcount:>=3 parent:/srv depth:2 fuzzy:reprot dupe: sizedupe: content:\"to do\" report"
+                 rc: rc:last5mins runcount:>=3 parent:/srv under:\"/a b\" depth:2 fuzzy:reprot dupe: sizedupe: content:\"to do\" report"
             ),
             [
                 "ext=pdf;docx",
@@ -900,6 +900,7 @@ mod tests {
                 "rc=last5mins",
                 "runcount=>=3",
                 "parent=/srv",
+                "under=/a b",
                 "depth=2",
                 "fuzzy=reprot",
                 "dupe=",

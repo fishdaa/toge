@@ -11,6 +11,7 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -436,6 +437,43 @@ class PackagingTest(unittest.TestCase):
             "/usr/local/bin/toge-ui --search-provider",
         )
         self.assertEqual(service.stat().st_mode & 0o777, 0o644)
+
+    def test_prefix_with_spaces_is_one_argument_in_the_service(self):
+        # D-Bus resolves backslashes in the value, then splits it like a shell.
+        for prefix in ("/opt/my apps", "/opt/it's $HOME \"x\" `id`", "/opt/back\\slash"):
+            with self.subTest(prefix=prefix):
+                dest = self.root / "dest dir" / str(len(prefix))
+                run(PACKAGING / "install-files.sh", dest, self.bin, prefix)
+                share = pathlib.Path(f"{dest}{prefix}/share")
+                service = share / "dbus-1/services/io.github.fishdaa.Toge.SearchProvider.service"
+                command = desktop_file(service)["D-BUS Service"]["Exec"].replace("\\\\", "\\")
+                self.assertEqual(
+                    shlex.split(command), [f"{prefix}/bin/toge-ui", "--search-provider"]
+                )
+                self.assertEqual(service.stat().st_mode & 0o777, 0o644)
+
+    @needs("dbus-run-session", "dbus-send")
+    def test_dbus_starts_the_client_below_a_prefix_with_spaces(self):
+        prefix = self.root / "it's my $prefix"
+        # The client only has to leave a trace of how it was started.
+        started = self.root / "started"
+        client = self.bin / "toge-ui"
+        client.write_text(f'#!/bin/sh\nprintf "%s\\n" "$0" "$@" >"{started}.new"\n'
+                          f'mv "{started}.new" "{started}"\nexit 1\n')
+        client.chmod(0o755)
+        run(PACKAGING / "install-files.sh", "", self.bin, prefix)
+        # Fails, as this client leaves again without taking the name.
+        subprocess.run(
+            ["dbus-run-session", "--", "dbus-send", "--session", "--print-reply",
+             "--reply-timeout=10000", "--dest=org.freedesktop.DBus", "/",
+             "org.freedesktop.DBus.StartServiceByName",
+             "string:io.github.fishdaa.Toge.SearchProvider", "uint32:0"],
+            env={**os.environ, "XDG_DATA_HOME": f"{prefix}/share"},
+            capture_output=True, timeout=30,
+        )
+        self.assertEqual(
+            started.read_text().splitlines(), [f"{prefix}/bin/toge-ui", "--search-provider"]
+        )
 
     def test_spec_lists_every_installed_file(self):
         files = (PACKAGING / "toge.spec").read_text().split("%files\n")[1]

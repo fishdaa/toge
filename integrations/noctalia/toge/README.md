@@ -53,7 +53,7 @@ Queries use toge's own syntax. Terms are combined with a space (and), `|` (or) a
 | `file:` `folder:` | Only files, or only folders |
 | `ext:pdf;docx` | Extensions |
 | `audio:` `doc:` `exe:` `pic:` `video:` `zip:` | Kinds of files |
-| `path:` `nopath:` `parent:` `depth:` | By where they are |
+| `path:` `nopath:` `parent:` `under:` `depth:` | By where they are |
 | `size:` `attrib:` | By size (`>10mb`), directory (`D`) or hidden (`H`) |
 | `dm:` `dc:` `da:` | Modified, created or accessed (`today`, `lastweek`, `2026-01..2026-06`) |
 | `rc:` | Changed while toged was watching (`rc:today`, `rc:last10mins`) |
