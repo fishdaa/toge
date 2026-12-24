@@ -3,9 +3,9 @@ use sha2::{Digest, Sha256};
 use slint::ComponentHandle;
 use std::ffi::CStr;
 use std::fmt::Write as _;
-use std::fs::{File, Metadata, OpenOptions};
+use std::fs::Metadata;
 use std::io::{self, Read};
-use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -215,24 +215,9 @@ fn mime_type(name: &str, head: Option<&[u8]>) -> String {
         })
 }
 
-/// Open a regular file for reading, without waiting on a pipe or device that
-/// took its place.
-fn open_file(path: &Path) -> io::Result<(File, Metadata)> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(path)?;
-    let metadata = file.metadata()?;
-    if metadata.is_file() {
-        Ok((file, metadata))
-    } else {
-        Err(io::Error::other("This is not a regular file"))
-    }
-}
-
 fn read_head(path: &Path) -> Option<Vec<u8>> {
     let mut head = Vec::new();
-    let (file, _) = open_file(path).ok()?;
+    let (file, _) = crate::preview::open_file(path).ok()?;
     file.take(SNIFF_LEN).read_to_end(&mut head).ok()?;
     Some(head)
 }
@@ -325,7 +310,7 @@ fn sha256(
     current: impl Fn() -> bool,
     mut progress: impl FnMut(u64, u64),
 ) -> io::Result<Option<String>> {
-    let (mut file, before) = open_file(path)?;
+    let (mut file, before) = crate::preview::open_file(path)?;
     let total = before.len();
     let mut hasher = Sha256::new();
     let mut buffer = vec![0; HASH_CHUNK];
@@ -481,6 +466,7 @@ pub fn connect(ui: &crate::AppWindow) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::File;
     use std::os::unix::fs::PermissionsExt;
 
     fn value<'a>(details: &'a Details, label: &str) -> &'a str {
@@ -656,7 +642,7 @@ mod tests {
         let path = dir.path().join("log");
         std::fs::write(&path, "start").unwrap();
         let grow = |_, _| {
-            let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+            let mut file = File::options().append(true).open(&path).unwrap();
             io::Write::write_all(&mut file, b"more").unwrap();
         };
         let error = sha256(&path, || true, grow).unwrap_err();

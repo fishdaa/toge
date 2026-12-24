@@ -5,7 +5,7 @@ use super::{
 };
 use std::ffi::OsStr;
 use std::io::Cursor;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::sync::OnceLock;
 
 const NAMES: &[&str] = &[
@@ -118,7 +118,25 @@ fn read_png(path: &Path) -> Result<Pixels, &'static str> {
     png_pixels(png_reader(read_output(path, MAX_RENDER_BYTES)?)?)
 }
 
+/// The folder in which desktop programs share their thumbnails.
+pub fn desktop_cache() -> Option<PathBuf> {
+    std::env::var_os("XDG_CACHE_HOME")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
+}
+
 pub(super) fn cached_thumbnail(path: &Path, min_width: u32) -> Option<Pixels> {
+    find_thumbnail(&desktop_cache()?, path, min_width, false)
+}
+
+/// As [`cached_thumbnail`], but only one made after the file last changed. A file
+/// replaced by another of the same size and time keeps its old one otherwise.
+pub(super) fn current_thumbnail(cache: &Path, path: &Path, min_width: u32) -> Option<Pixels> {
+    find_thumbnail(cache, path, min_width, true)
+}
+
+fn find_thumbnail(cache: &Path, path: &Path, min_width: u32, current: bool) -> Option<Pixels> {
     let absolute = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -126,11 +144,7 @@ pub(super) fn cached_thumbnail(path: &Path, min_width: u32) -> Option<Pixels> {
     };
     let uri = url::Url::from_file_path(&absolute).ok()?.to_string();
     let metadata = fs::metadata(path).ok()?;
-    let cache = std::env::var_os("XDG_CACHE_HOME")
-        .filter(|path| !path.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))?;
-    thumbnail_in(&cache, &uri, &metadata, min_width)
+    thumbnail_in(cache, &uri, &metadata, min_width, current)
 }
 
 fn thumbnail_in(
@@ -138,6 +152,7 @@ fn thumbnail_in(
     uri: &str,
     metadata: &fs::Metadata,
     min_width: u32,
+    current: bool,
 ) -> Option<Pixels> {
     let mtime = metadata
         .modified()
@@ -148,15 +163,16 @@ fn thumbnail_in(
         .to_string();
     let name = format!("{:x}.png", md5::compute(uri.as_bytes()));
     for category in ["xx-large", "x-large", "large", "normal"] {
+        let file = cache.join("thumbnails").join(category).join(&name);
         let result = (|| {
-            let mut reader = png_reader(
-                read_output(
-                    &cache.join("thumbnails").join(category).join(&name),
-                    MAX_RENDER_BYTES,
-                )
-                .ok()?,
-            )
-            .ok()?;
+            if current {
+                let made = fs::metadata(&file).ok()?;
+                let changed = (metadata.ctime(), metadata.ctime_nsec());
+                if (made.mtime(), made.mtime_nsec()) <= changed {
+                    return None;
+                }
+            }
+            let mut reader = png_reader(read_output(&file, MAX_RENDER_BYTES).ok()?).ok()?;
             if reader.info().width < min_width {
                 return None;
             }
@@ -202,7 +218,7 @@ fn thumbnail_in(
                 return None;
             }
             drop(pixels);
-            read_png(&cache.join("thumbnails").join(category).join(&name)).ok()
+            read_png(&file).ok()
         })();
         if result.is_some() {
             return result;
@@ -308,15 +324,41 @@ mod tests {
         fs::create_dir_all(&folder).unwrap();
         let thumb = folder.join(format!("{:x}.png", md5::compute(uri.as_bytes())));
         thumbnail(&thumb, &uri, &mtime);
-        let pixels = thumbnail_in(dir.path(), &uri, &metadata, 128).unwrap();
+        let pixels = thumbnail_in(dir.path(), &uri, &metadata, 128, false).unwrap();
         assert_eq!((pixels.width(), pixels.height()), (256, 128));
         assert_eq!(&pixels.as_bytes()[..4], &[10, 20, 30, 128]);
-        assert!(thumbnail_in(dir.path(), &uri, &metadata, 300).is_none());
+        assert!(thumbnail_in(dir.path(), &uri, &metadata, 300, false).is_none());
         thumbnail(&thumb, "file:///wrong", &mtime);
-        assert!(thumbnail_in(dir.path(), &uri, &metadata, 128).is_none());
+        assert!(thumbnail_in(dir.path(), &uri, &metadata, 128, false).is_none());
         thumbnail(&thumb, &uri, "0");
-        assert!(thumbnail_in(dir.path(), &uri, &metadata, 128).is_none());
+        assert!(thumbnail_in(dir.path(), &uri, &metadata, 128, false).is_none());
         fs::write(&thumb, b"not png").unwrap();
-        assert!(thumbnail_in(dir.path(), &uri, &metadata, 128).is_none());
+        assert!(thumbnail_in(dir.path(), &uri, &metadata, 128, false).is_none());
+        // Reading a named pipe would block the thread for good.
+        fs::remove_file(&thumb).unwrap();
+        crate::preview::make_pipe(&thumb);
+        assert!(thumbnail_in(dir.path(), &uri, &metadata, 128, false).is_none());
+    }
+
+    #[test]
+    fn a_desktop_thumbnail_from_before_the_file_changed_is_not_current() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("a.png");
+        fs::write(&source, b"source").unwrap();
+        let changed = fs::metadata(&source).unwrap().modified().unwrap();
+        let since = changed.duration_since(std::time::UNIX_EPOCH).unwrap();
+        let uri = url::Url::from_file_path(&source).unwrap().to_string();
+        let folder = dir.path().join("thumbnails/large");
+        fs::create_dir_all(&folder).unwrap();
+        let thumb = folder.join(format!("{:x}.png", md5::compute(uri.as_bytes())));
+        thumbnail(&thumb, &uri, &since.as_secs().to_string());
+        let minute = std::time::Duration::from_mins(1);
+        for (made, current) in [(changed - minute, false), (changed + minute, true)] {
+            let file = File::options().write(true).open(&thumb).unwrap();
+            file.set_modified(made).unwrap();
+            let found = current_thumbnail(dir.path(), &source, 128);
+            assert_eq!(found.is_some(), current);
+            assert!(find_thumbnail(dir.path(), &source, 128, false).is_some());
+        }
     }
 }

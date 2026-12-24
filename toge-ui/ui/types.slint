@@ -165,3 +165,11 @@ export struct AdvancedSearchErrors {
     album: string,
     title: string,
 }
+
+// The picture of a result in the grid view.
+export struct Thumbnail {
+    image: image,
+    ready: bool,
+    // Smaller than its tile, and shown at its own size.
+    small: bool,
+}
