@@ -163,11 +163,13 @@ Both `toge` and `toge-ui` share the same Everything-inspired query syntax:
 | `size:` | Filter by size (`>10mb`, `1kb..5mb`, `<=512b`) | `size:>100mb` |
 | `dm:` / `dc:` / `da:` | Date modified / created / accessed | `dm:today`, `dm:2026-01..2026-12` |
 | `dm:` periods | `today`, `yesterday`, `thisweek`, `lastweek`, `thismonth`, `lastmonth` (UTC; weeks start on Monday; also for `dc:` / `da:`) | `dm:lastweek`, `dm:thismonth` |
+| `rc:` | Live changes seen by the running daemon (`today`, `yesterday`, `thisweek`, `last5mins`, `last24hours`, `>2026-01-31`; alone: any) | `rc:last10mins` |
+| `runcount:` | How often you opened the item from `toge-ui` (`n`, `min..max`, `>=n`; alone: at least once) | `runcount:>=3` |
 | `content:` | Text inside files (up to 10 MB, binary files skipped); combine with other filters to search fewer files | `ext:rs content:todo` |
 | `attrib:` | Attributes (`D` directory, `H` hidden) | `attrib:DH` |
 | `case:` / `ww:` | Match case / whole word | `case:Makefile`, `ww:test` |
 | `regex:` | Regular expression search | `regex:^main\.rs$` |
-| `sort:` | Sort order (`name`, `path`, `size`, `modified`, `ext`, `-asc`/`-desc`) | `sort:modified-desc` |
+| `sort:` | Sort order (`name`, `path`, `size`, `modified`, `ext`, `recent-change`, `run-count`, `-asc`/`-desc`) | `sort:modified-desc` |
 | Type macros | Built-in extension presets | `audio:`, `doc:`, `pic:`, `video:`, `zip:` |
 
 ### GUI Development Profiles

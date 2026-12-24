@@ -80,10 +80,40 @@ In `v0.4.1`:
 - dialogs that share the same surfaces, borders, and spacing, with text at a
   contrast of at least 4.5:1 in both themes
 
-## Next minor release
+In `v0.4.2`:
 
 - the desktop client is named `toge-ui` instead of `toge-slint`; installers and
   packages keep a `toge-slint` symlink, so existing keybinds keep working
+
+## v0.4.x: everyday power features
+
+Backward-compatible additions, released in small steps. Many are known from
+Everything on Windows.
+
+### Phase 1: finding what you just used
+
+- run history: count what is opened from Toge, search it with `runcount:`, and
+  sort by it, with a switch and a clear button in Options
+- recent changes: `rc:` finds what the running daemon saw being created,
+  modified, or renamed, without a disk scan
+- custom filters and macros: name a search and use it like a built-in filter
+- home search: choose what an empty search shows
+
+### Phase 2: seeing and describing files
+
+- a grid view with thumbnails
+- an advanced search dialog that writes the query for you
+- filters for media metadata, such as dimensions, duration, artist, and album
+
+## v0.5.x: beyond one live index
+
+### Phase 3
+
+- offline file lists: save and search `.efu` lists, for example of drives that
+  are not connected
+- named instances, each with its own index and settings
+- undo history for renames, moves, and other file actions
+- an opt-in HTTP server, and a stable IPC protocol with an SDK
 
 ## Toward 1.0
 

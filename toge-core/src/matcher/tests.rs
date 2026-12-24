@@ -92,6 +92,8 @@ fn substring_query(text: &str) -> Query {
         date_modified: None,
         date_created: None,
         date_accessed: None,
+        recent_change: None,
+        run_count: None,
         attributes: None,
         content: Vec::new(),
         offset: 0,
@@ -285,6 +287,8 @@ fn test_all_terms_must_match_for_and_query() {
         date_modified: None,
         date_created: None,
         date_accessed: None,
+        recent_change: None,
+        run_count: None,
         attributes: None,
         content: Vec::new(),
         offset: 0,
@@ -908,4 +912,48 @@ fn path_filter_straddle_and_leaf_matches_are_exact() {
     // Unicode case-folding across straddle boundary.
     assert_eq!(hits("path:üdir/target"), vec!["/home/user/Üdir/target.rs"]);
     assert_eq!(hits("path:İdir/target"), vec!["/home/user/İdir/target.rs"]);
+}
+
+#[test]
+fn recent_changes_and_run_counts_filter_in_every_search_mode() {
+    let mut index = Index::new();
+    for name in ["old.rs", "new.rs", "new.txt", "quiet.rs", "never.md"] {
+        index.insert(&format!("/r/src/{name}"), false);
+    }
+    // 2025-01-15 and 2025-01-20, at noon.
+    index.record_change(0, 1_736_942_400);
+    index.record_change(1, 1_737_374_400);
+    index.record_change(2, 1_737_374_400);
+    index.set_run_counts([("/r/src/old.rs", 1), ("/r/src/quiet.rs", 4)]);
+    for (raw, expected) in [
+        ("rc:", vec![0, 1, 2]),
+        ("rc:2025-01-15", vec![0]),
+        ("rc:>2025-01-15", vec![1, 2]),
+        ("rc:>=2025-01-15 ext:rs", vec![0, 1]),
+        ("rc:<2025-01-20", vec![0]),
+        ("rc:last5mins", vec![]),
+        ("rc: path:src new", vec![1, 2]),
+        ("runcount:", vec![0, 3]),
+        ("runcount:>0", vec![0, 3]),
+        ("runcount:>=3", vec![3]),
+        ("runcount:1", vec![0]),
+        ("runcount:0", vec![1, 2, 4]),
+        ("runcount:<2 ext:rs", vec![0, 1]),
+        ("runcount:0..9", vec![0, 1, 2, 3, 4]),
+        ("rc: runcount:", vec![0]),
+        ("rc: runcount:0", vec![1, 2]),
+    ] {
+        let query = Query::parse(raw).unwrap();
+        assert_eq!(match_query(&index, &query), expected, "{raw}");
+        assert_eq!(
+            iter_query(&index, &query).collect::<Vec<_>>(),
+            expected,
+            "incremental {raw}"
+        );
+    }
+    // Only entries that can match are looked at.
+    let candidates = |raw: &str| candidate_ids(&index, &Query::parse(raw).unwrap());
+    assert_eq!(candidates("rc:"), Some(vec![0, 1, 2]));
+    assert_eq!(candidates("runcount:"), Some(vec![0, 3]));
+    assert_eq!(candidates("runcount:0"), None);
 }

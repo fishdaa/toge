@@ -1,7 +1,8 @@
 //! Offscreen Slint verification of the Options window and the status bar: the
 //! sidebar's pages, switching between Dark and Light, the live updates card in its
 //! states, the index health dot, and the shortcut hints, which make way in narrow
-//! windows. It also draws the About and live updates approval windows. The software
+//! windows. It also uses the run history card, the query syntax help, and searches
+//! for recent changes and opened files, and draws the About and live updates approval windows. The software
 //! renderer draws the real UI without a window, against a small daemon stand-in.
 //!
 //! Run with an optional output directory. It receives `options-dark.png`,
@@ -73,6 +74,7 @@ use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use toge_core::Index;
@@ -95,6 +97,13 @@ const ACCESS: usize = 3;
 /// Centres of the sidebar's pages.
 const PAGE_X: f32 = 80.0;
 const PAGES: [f32; 4] = [29.0, 67.0, 105.0, 143.0];
+/// The checkbox and the button of the run history card on General.
+const COUNT_RUNS: (f32, f32) = (205.0, 375.0);
+const CLEAR_RUNS: (f32, f32) = (250.0, 432.0);
+/// The query syntax help on the rail of the main window.
+const HELP: (f32, f32) = (18.0, 523.0);
+/// Whether the daemon was asked to forget the run history.
+static CLEARED: AtomicBool = AtomicBool::new(false);
 /// The Theme box on General, and the choices it drops down.
 const THEME_BOX: (f32, f32) = (320.0, 131.0);
 
@@ -249,6 +258,10 @@ fn answer(
             let status = daemon.lock().unwrap().clone();
             reply(&Response::Status(status))
         }
+        Ok(Request::ClearRunHistory) => {
+            CLEARED.store(true, Ordering::Release);
+            reply(&Response::Ok)
+        }
         Ok(Request::OpenSessionPage { open, .. }) => {
             let query = match Query::parse(&open.raw) {
                 Ok(query) => query,
@@ -331,6 +344,9 @@ fn fixture() -> Index {
         let path = format!("/home/user/{file}");
         index.insert_with_metadata(&path, false, size, 1_766_400_000 - number * 250_000, 0, 0);
     }
+    index.record_change(3, 1_766_400_000);
+    index.record_change(4, 1_766_400_100);
+    index.set_run_counts([("/home/user/Documents/Quarterly-Report.pdf", 4)]);
     index
 }
 
@@ -561,9 +577,78 @@ fn pages(theme: &'static str) -> Vec<Step> {
     ]
 }
 
+/// The run history card: counting off and on again, then clearing the counts.
+fn run_history() -> Vec<Step> {
+    let saved = || preferences::load(&preferences::path()).run_history_enabled;
+    vec![
+        step(900, move |stage| {
+            assert!(stage.options.get_run_history_enabled() && saved());
+            stage.save("run-history-dark");
+            click(stage.options.window(), COUNT_RUNS.0, COUNT_RUNS.1);
+            assert!(!stage.options.get_run_history_enabled() && !saved());
+            assert!(!windows::run_history_enabled());
+        }),
+        step(700, move |stage| {
+            stage.save("run-history-off-dark");
+            click(stage.options.window(), COUNT_RUNS.0, COUNT_RUNS.1);
+            assert!(windows::run_history_enabled() && saved());
+        }),
+        step(700, |stage| {
+            assert!(!CLEARED.load(Ordering::Acquire));
+            click(stage.options.window(), CLEAR_RUNS.0, CLEAR_RUNS.1);
+        }),
+        step(700, |stage| {
+            assert!(CLEARED.load(Ordering::Acquire));
+            assert_eq!(stage.options.get_run_history_message(), "Cleared");
+            assert_eq!(stage.options.get_error_message(), "");
+            stage.save("run-history-cleared-dark");
+        }),
+    ]
+}
+
+/// The syntax help, and the filters it explains, in the main window.
+fn activity_search(theme: &'static str) -> Vec<Step> {
+    let search = |raw: &'static str| {
+        move |stage: &Stage| {
+            stage.app.set_query_text(raw.into());
+            stage.app.invoke_query_edited(raw.into());
+        }
+    };
+    vec![
+        step(300, |stage| {
+            offscreen::record(false);
+            offscreen::activate(MAIN, MAIN_SIZE);
+            click(stage.app.window(), HELP.0, HELP.1);
+        }),
+        step(400, move |stage| {
+            assert!(stage.app.get_help_open());
+            stage.save(&format!("help-{theme}"));
+            key(stage.app.window(), Key::Escape);
+            assert!(!stage.app.get_help_open());
+        }),
+        step(100, search("rc:")),
+        step(600, move |stage| {
+            assert_eq!(worker::results(&stage.app).total(), 2);
+            stage.save(&format!("search-rc-{theme}"));
+        }),
+        step(100, search("runcount:>0")),
+        step(600, move |stage| {
+            assert_eq!(worker::results(&stage.app).total(), 1);
+            stage.save(&format!("search-runcount-{theme}"));
+        }),
+        step(100, search("")),
+        step(400, |_| {
+            offscreen::activate(OPTIONS, OPTIONS_SIZE);
+            offscreen::record(true);
+        }),
+    ]
+}
+
 fn steps() -> Vec<Step> {
     use preferences::Theme::{Dark, Light};
     let mut steps = status_bar();
+    steps.extend(run_history());
+    steps.extend(activity_search("dark"));
     steps.extend(pages("dark"));
     steps.extend([
         step(900, |stage| {
@@ -582,6 +667,7 @@ fn steps() -> Vec<Step> {
         }),
     ]);
     steps.extend(pages("light"));
+    steps.extend(activity_search("light"));
     steps.push(step(700, |stage| {
         stage.other_windows("light");
         offscreen::record(false);

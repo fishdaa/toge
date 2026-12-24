@@ -794,3 +794,122 @@ fn duplicate_sessions_skip_previews_and_follow_size_changes() {
     let error = Session::open(&st, &open_sized, false, None).err().unwrap();
     assert!(error.contains("sizedupe:"), "{error}");
 }
+
+#[test]
+fn open_sessions_follow_changes_and_runs_and_drop_expired_ones() {
+    let config = Config::default_config();
+    let dir = Path::new("/nonexistent");
+    let env = SessionEnv::new(&config, dir, dir);
+    let st = daemon(&[("/r/a", 1), ("/r/b", 2), ("/r/c", 3)]);
+    let now = crate::current_unix_time();
+    let mut recent = open(&st, "rc:last5mins", None);
+    let mut ranked = open(&st, "", Some((SortKey::RunCount, false)));
+    let mut plain = open(&st, "", Some((SortKey::Name, true)));
+    let sync = |session: &mut Session| {
+        session.built_at = Instant::now().checked_sub(Duration::from_mins(1)).unwrap();
+        session.handle(&st, SessionRequest::Sync, &env).state()
+    };
+    assert_eq!(recent.state().total_count, 0);
+    {
+        let mut state = st.index.write();
+        state.index.record_change(1, now);
+        state.index.set_run_counts([("/r/c", 2)]);
+    }
+    assert_eq!(sync(&mut recent).unwrap().total_count, 1);
+    assert_eq!(fetch_paths(&mut recent, &st, &env, 0, 9), ["/r/b"]);
+    sync(&mut ranked);
+    assert_eq!(fetch_paths(&mut ranked, &st, &env, 0, 1), ["/r/c"]);
+    // Other searches are not rebuilt for this, nor these without a reason.
+    assert_eq!(sync(&mut plain).unwrap().generation, 1);
+    let generation = recent.state().generation;
+    assert_eq!(sync(&mut recent).unwrap().generation, generation);
+
+    // Six minutes later, without any further change.
+    st.index.write().index.record_change(1, now - 360);
+    recent.activity_revision = st.index.read().index.activity_revision();
+    assert_eq!(sync(&mut recent).unwrap().total_count, 0);
+}
+
+#[test]
+fn open_sessions_follow_calendar_periods_past_midnight() {
+    thread_local! {
+        static NOW: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+    }
+    const MIDNIGHT: i64 = 20_000 * 86_400;
+    let config = Config::default_config();
+    let dir = Path::new("/nonexistent");
+    let env = SessionEnv::new(&config, dir, dir);
+    let st = daemon(&[("/r/before", 1), ("/r/evening", 2), ("/r/never", 3)]);
+    {
+        let index = &mut st.index.write().index;
+        index.record_change(0, MIDNIGHT - 86_400 - 60);
+        index.record_change(1, MIDNIGHT - 60);
+    }
+    let sync = |session: &mut Session, now: i64| {
+        NOW.set(now);
+        session.built_at = Instant::now().checked_sub(Duration::from_mins(1)).unwrap();
+        let state = session.handle(&st, SessionRequest::Sync, &env).state();
+        (
+            state.unwrap().generation,
+            fetch_paths(session, &st, &env, 0, 9),
+        )
+    };
+    let (before, evening) = (String::from("/r/before"), String::from("/r/evening"));
+    // Results just before and just after midnight, without any new event.
+    for (raw, late, early) in [
+        ("rc:yesterday", vec![before.clone()], vec![evening.clone()]),
+        (
+            "rc:<today",
+            vec![before.clone()],
+            vec![before.clone(), evening.clone()],
+        ),
+        (
+            "rc:<=yesterday",
+            vec![before.clone()],
+            vec![before.clone(), evening.clone()],
+        ),
+        ("rc:today", vec![evening.clone()], vec![]),
+        ("rc:>yesterday", vec![evening.clone()], vec![]),
+        ("rc:last5mins", vec![evening.clone()], vec![evening.clone()]),
+        (
+            "rc:",
+            vec![before.clone(), evening.clone()],
+            vec![before.clone(), evening.clone()],
+        ),
+    ] {
+        let mut session = open(&st, raw, None);
+        session.clock = || NOW.get();
+        NOW.set(MIDNIGHT - 30);
+        session.build(&st.index, false);
+        let built = session.state().generation;
+        assert_eq!(sync(&mut session, MIDNIGHT - 1), (built, late.clone()));
+        // The query runs again only if that can change the results.
+        let rebuilt = built + u64::from(late != early);
+        let expected = (rebuilt, early);
+        assert_eq!(sync(&mut session, MIDNIGHT), expected, "{raw}");
+        assert_eq!(sync(&mut session, MIDNIGHT + 60), expected, "{raw}");
+    }
+}
+
+#[test]
+fn reconciling_a_path_keeps_its_recent_change() {
+    let root = tempfile::Builder::new()
+        .prefix("toged-test-")
+        .tempdir()
+        .unwrap();
+    let file = root.path().join("renamed.txt");
+    fs::write(&file, b"1").unwrap();
+    let file = file.to_str().unwrap();
+    let config = Config {
+        roots: vec![root.path().to_path_buf()],
+        ..Config::default_config()
+    };
+    let dir = Path::new("/nonexistent");
+    let env = SessionEnv::new(&config, dir, dir);
+    let st = daemon(&[(file, 1)]);
+    st.index.write().index.record_change(0, 77);
+    let mut session = open(&st, "rc:", None);
+    let paths = vec![file.to_owned()];
+    session.handle(&st, SessionRequest::Reconcile { paths }, &env);
+    assert_eq!(fetch_paths(&mut session, &st, &env, 0, 9), [file]);
+}

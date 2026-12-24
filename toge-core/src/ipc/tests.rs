@@ -309,3 +309,22 @@ fn stream_client_requires_completion_and_validates_frames() {
     };
     assert!(stream_query(&mut connection, &request, |_| Ok(())).is_err());
 }
+
+#[test]
+fn run_history_requests_round_trip_and_bound_their_paths() {
+    let record = |count: usize| Request::RecordRun {
+        paths: vec!["/tmp/日本.txt".into(); count],
+    };
+    for request in [
+        record(0),
+        record(MAX_RECORDED_RUNS),
+        Request::ClearRunHistory,
+    ] {
+        assert_eq!(Request::decode(&request.encode()).unwrap(), request);
+    }
+    assert!(Request::decode(&record(MAX_RECORDED_RUNS + 1).encode()).is_err());
+    let mut trailing = record(1).encode();
+    trailing.push(0);
+    assert!(Request::decode(&trailing).is_err());
+    assert!(Request::decode(&record(1).encode()[..12]).is_err());
+}

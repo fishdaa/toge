@@ -5,12 +5,14 @@ use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 use toge_core::ipc::session::{
     SessionClient, SessionOpen, SessionRequest, SessionResponse, SessionRow,
 };
-use toge_core::ipc::{MAX_IPC_MESSAGE_SIZE, Request, Response, StatusResponse};
+use toge_core::ipc::{MAX_IPC_MESSAGE_SIZE, MAX_RECORDED_RUNS, Request, Response, StatusResponse};
 
 pub fn socket_path() -> PathBuf {
     env::var_os("TOGE_SOCKET").map_or_else(|| default_state_dir().join("toged.sock"), PathBuf::from)
@@ -271,8 +273,100 @@ pub fn status_with_pid(sock: &Path) -> io::Result<(StatusResponse, Option<u32>)>
 
 /// Ask the running daemon to rebuild its index from disk.
 pub fn reindex(sock: &Path) -> io::Result<()> {
-    let mut stream = connect(sock, REINDEX_TIMEOUT)?;
-    send_request(&mut stream, &Request::Reindex)?;
+    request_ok(sock, REINDEX_TIMEOUT, &Request::Reindex)
+}
+
+/// Decides which opened files are still to be counted. Opening can take as long as
+/// the user looks at the app chooser, and by then counting may have been turned
+/// off or the counts cleared.
+pub struct RunRecorder {
+    /// Bumped when what was begun before is no longer to be counted.
+    generation: AtomicU64,
+    /// Held while the daemon is told, so that an older open cannot arrive after
+    /// the request to clear the counts.
+    sending: Mutex<()>,
+}
+
+pub static RUN_RECORDER: RunRecorder = RunRecorder::new();
+
+impl RunRecorder {
+    const fn new() -> Self {
+        Self {
+            generation: AtomicU64::new(0),
+            sending: Mutex::new(()),
+        }
+    }
+
+    /// Note that something is being opened. The result is for
+    /// [`RunRecorder::record`], once it is open.
+    pub fn begin(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    /// Do not count what is being opened now: counting was turned off. Does not wait
+    /// for the daemon, so the window can call this.
+    pub fn forget_begun(&self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Count one opening of each of `paths`, unless counting was turned off or the
+    /// counts were cleared since `begun`.
+    pub fn record(&self, begun: u64, sock: &Path, paths: &[PathBuf]) -> io::Result<()> {
+        let _sending = self.lock();
+        if self.generation.load(Ordering::Acquire) != begun {
+            return Ok(());
+        }
+        record_run(sock, paths)
+    }
+
+    /// Forget which files were opened, including those being opened now.
+    pub fn clear(&self, sock: &Path) -> io::Result<()> {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        let _sending = self.lock();
+        clear_run_history(sock)
+    }
+
+    fn lock(&self) -> MutexGuard<'_, ()> {
+        self.sending.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Count one opening of each of `paths`.
+fn record_run(sock: &Path, paths: &[PathBuf]) -> io::Result<()> {
+    for paths in paths.chunks(MAX_RECORDED_RUNS) {
+        let paths = paths
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect();
+        run_history_request(sock, &Request::RecordRun { paths })?;
+    }
+    Ok(())
+}
+
+/// Forget which files were opened.
+fn clear_run_history(sock: &Path) -> io::Result<()> {
+    run_history_request(sock, &Request::ClearRunHistory)
+}
+
+fn run_history_request(sock: &Path, request: &Request) -> io::Result<()> {
+    request_ok(sock, STATUS_TIMEOUT, request).map_err(|error| {
+        if unknown_request(&error) {
+            // A daemon from before run history, still running after an update.
+            io::Error::other("The running toged is too old for run history. Restart it.")
+        } else {
+            error
+        }
+    })
+}
+
+/// Whether the daemon answered that it does not know the request.
+fn unknown_request(error: &io::Error) -> bool {
+    error.to_string() == "unknown request type"
+}
+
+fn request_ok(sock: &Path, timeout: Duration, request: &Request) -> io::Result<()> {
+    let mut stream = connect(sock, timeout)?;
+    send_request(&mut stream, request)?;
     match read_response(&mut stream)? {
         Response::Ok => Ok(()),
         Response::Error(error) => Err(io::Error::other(error)),
@@ -302,20 +396,19 @@ pub fn open_session(
     register: impl Fn(&UnixStream) -> io::Result<()>,
     mut preview: impl FnMut(Vec<SessionRow>) -> io::Result<()>,
 ) -> io::Result<(SessionClient<UnixStream>, Vec<SessionRow>)> {
-    let unsupported = |error: &io::Error| error.to_string() == "unknown request type";
     let connection = connect(sock, QUERY_TIMEOUT)?;
     register(&connection)?;
     let opened = SessionClient::open_with_page(connection, open.clone(), rows, &mut preview);
     match opened {
         // A daemon from before inline first pages, still running after an update.
-        Err(error) if unsupported(&error) => {}
+        Err(error) if unknown_request(&error) => {}
         opened => return opened.map_err(response_error),
     }
     let connection = connect(sock, QUERY_TIMEOUT)?;
     register(&connection)?;
     let mut session = SessionClient::open_with_preview(connection, open.clone(), preview).map_err(
         |error| {
-            if unsupported(&error) {
+            if unknown_request(&error) {
                 io::Error::other(
                     "Daemon does not support progressive result sessions. Restart or rebuild toged.",
                 )
@@ -343,6 +436,7 @@ pub fn fetch_page<S: Read + Write>(
 mod tests {
     use super::*;
     use std::os::unix::net::UnixListener;
+    use std::sync::mpsc;
     use toge_core::ipc::session::{SessionState, read_frame, write_frame};
 
     #[test]
@@ -378,6 +472,111 @@ mod tests {
         let error = read_response(&mut reader).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         assert!(error.to_string().contains("Daemon response timed out"));
+    }
+
+    #[test]
+    fn runs_are_recorded_in_bounded_requests_and_old_daemons_are_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = thread::spawn(move || {
+            let mut received = Vec::new();
+            for (number, stream) in listener.incoming().take(3).enumerate() {
+                let mut stream = stream.unwrap();
+                let bytes = read_frame(&mut stream, MAX_IPC_MESSAGE_SIZE)
+                    .unwrap()
+                    .unwrap();
+                received.push(Request::decode(&bytes).unwrap());
+                let response = if number < 2 {
+                    Response::Ok
+                } else {
+                    Response::Error("unknown request type".into())
+                };
+                write_frame(&mut stream, &response.encode()).unwrap();
+            }
+            received
+        });
+        let paths = vec![PathBuf::from("/tmp/a"); MAX_RECORDED_RUNS + 1];
+        record_run(&path, &paths).unwrap();
+        let error = clear_run_history(&path).unwrap_err();
+        assert!(error.to_string().contains("too old"), "{error}");
+        let counts: Vec<_> = server
+            .join()
+            .unwrap()
+            .iter()
+            .map(|request| match request {
+                Request::RecordRun { paths } => paths.len(),
+                _ => 0,
+            })
+            .collect();
+        assert_eq!(counts, [MAX_RECORDED_RUNS, 1, 0]);
+    }
+
+    #[test]
+    fn a_slow_open_is_not_counted_after_opting_out_or_clearing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let answer = |stream: &mut UnixStream| {
+            let bytes = read_frame(stream, MAX_IPC_MESSAGE_SIZE).unwrap().unwrap();
+            write_frame(stream, &Response::Ok.encode()).unwrap();
+            Request::decode(&bytes).unwrap()
+        };
+        let recorder = &RunRecorder::new();
+        let sock = path.as_path();
+        let opened = [PathBuf::from("/tmp/a")];
+        // An open that takes until told to finish.
+        let slow_open = |finish: mpsc::Receiver<()>| {
+            let begun = recorder.begin();
+            let opened = &opened;
+            move || {
+                finish.recv().unwrap();
+                recorder.record(begun, sock, opened).unwrap();
+            }
+        };
+        thread::scope(|scope| {
+            // Turned off, and on again, while opening.
+            let (finish, finished) = mpsc::channel();
+            let open = scope.spawn(slow_open(finished));
+            recorder.forget_begun();
+            finish.send(()).unwrap();
+            open.join().unwrap();
+
+            // Cleared while opening: only the request to clear arrives.
+            let (finish, finished) = mpsc::channel();
+            let open = scope.spawn(slow_open(finished));
+            let clear = scope.spawn(|| recorder.clear(sock).unwrap());
+            let request = answer(&mut listener.accept().unwrap().0);
+            assert!(matches!(request, Request::ClearRunHistory), "{request:?}");
+            finish.send(()).unwrap();
+            clear.join().unwrap();
+            open.join().unwrap();
+
+            // Cleared while an open is being counted: the clearing comes second.
+            let (finish, finished) = mpsc::channel();
+            let open = scope.spawn(slow_open(finished));
+            finish.send(()).unwrap();
+            let (mut recording, _) = listener.accept().unwrap();
+            let begun = recorder.begin();
+            let clear = scope.spawn(|| recorder.clear(sock).unwrap());
+            while recorder.begin() == begun {
+                thread::yield_now();
+            }
+            listener.set_nonblocking(true).unwrap();
+            thread::sleep(Duration::from_millis(50));
+            let early = listener.accept().map(drop).unwrap_err();
+            assert_eq!(early.kind(), io::ErrorKind::WouldBlock);
+            listener.set_nonblocking(false).unwrap();
+            let request = answer(&mut recording);
+            assert!(matches!(request, Request::RecordRun { .. }), "{request:?}");
+            let request = answer(&mut listener.accept().unwrap().0);
+            assert!(matches!(request, Request::ClearRunHistory), "{request:?}");
+            open.join().unwrap();
+            clear.join().unwrap();
+        });
+        // Nothing else was sent.
+        listener.set_nonblocking(true).unwrap();
+        assert!(listener.accept().is_err());
     }
 
     #[test]

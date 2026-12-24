@@ -11,6 +11,10 @@
 //! are resolved via the btrfs root mount fd, with path translation back to the
 //! real subvolume mount points.
 //!
+//! Renames arrive as one `FAN_RENAME` event naming both paths. Kernels before
+//! 5.17 lack it and report the two halves separately; there, halves that follow
+//! each other directly are paired, and others become a delete and a move in.
+//!
 //! Requires `CAP_SYS_ADMIN` (for `FAN_MARK_FILESYSTEM` and mounting) and
 //! `CAP_DAC_READ_SEARCH` (for `open_by_handle_at`).
 //!
@@ -70,6 +74,8 @@ const FAN_MOVED_TO: u64 = 0x0000_0080;
 const FAN_CREATE: u64 = 0x0000_0100;
 const FAN_DELETE: u64 = 0x0000_0200;
 const FAN_Q_OVERFLOW: u64 = 0x0000_4000;
+/// Since Linux 5.17.
+const FAN_RENAME: u64 = 0x1000_0000;
 const FAN_ONDIR: u64 = 0x4000_0000;
 
 const FAN_NOFD: i32 = -1;
@@ -77,6 +83,8 @@ const AT_FDCWD: i32 = -100;
 
 const FAN_EVENT_INFO_TYPE_DFID_NAME: u8 = 2;
 const FAN_EVENT_INFO_TYPE_DFID: u8 = 3;
+const FAN_EVENT_INFO_TYPE_OLD_DFID_NAME: u8 = 10;
+const FAN_EVENT_INFO_TYPE_NEW_DFID_NAME: u8 = 12;
 
 const O_RDONLY: i32 = 0;
 const O_CLOEXEC: i32 = 0x0008_0000;
@@ -89,7 +97,9 @@ const FILE_HANDLE_HDR_LEN: usize = 8;
 
 const MAX_HANDLE_SZ: usize = 128;
 
-const WATCH_MASK: u64 =
+const WATCH_MASK: u64 = FAN_CREATE | FAN_DELETE | FAN_MODIFY | FAN_RENAME | FAN_ONDIR;
+/// For kernels without `FAN_RENAME`.
+const LEGACY_WATCH_MASK: u64 =
     FAN_CREATE | FAN_DELETE | FAN_MODIFY | FAN_MOVED_FROM | FAN_MOVED_TO | FAN_ONDIR;
 
 // mount(2) flags
@@ -292,13 +302,22 @@ impl FanotifyWatcher {
     }
 
     fn try_mark_filesystem(&self, path: &Path) -> io::Result<()> {
+        match self.mark_filesystem(path, WATCH_MASK) {
+            Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
+                self.mark_filesystem(path, LEGACY_WATCH_MASK)
+            }
+            marked => marked,
+        }
+    }
+
+    fn mark_filesystem(&self, path: &Path, mask: u64) -> io::Result<()> {
         let cstr = CString::new(path.as_os_str().as_encoded_bytes())
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         let ret = unsafe {
             fanotify_mark(
                 self.fd.as_raw_fd(),
                 FAN_MARK_ADD | FAN_MARK_FILESYSTEM,
-                WATCH_MASK,
+                mask,
                 AT_FDCWD,
                 cstr.as_ptr(),
             )
@@ -402,12 +421,28 @@ impl FanotifyWatcher {
         Some(path)
     }
 
+    /// The path in the first resolvable info record of one of `info_types`.
+    fn extract_path(
+        &mut self,
+        event_start: usize,
+        event_len: usize,
+        info_types: &[u8],
+    ) -> Option<PathBuf> {
+        let (parent, name) = self.extract_dir_and_name(event_start, event_len, info_types)?;
+        Some(if name.is_empty() {
+            parent
+        } else {
+            parent.join(name)
+        })
+    }
+
     fn extract_dir_and_name(
         &mut self,
         event_start: usize,
-        event_len: u32,
+        event_len: usize,
+        info_types: &[u8],
     ) -> Option<(PathBuf, OsString)> {
-        let event_end = event_start + event_len as usize;
+        let event_end = event_start + event_len;
         let mut off = event_start + METADATA_LEN;
 
         while off + FID_HDR_LEN <= event_end {
@@ -417,7 +452,7 @@ impl FanotifyWatcher {
                 break;
             }
 
-            if info_type == FAN_EVENT_INFO_TYPE_DFID_NAME || info_type == FAN_EVENT_INFO_TYPE_DFID {
+            if info_types.contains(&info_type) {
                 let fh_off = off + FID_HDR_LEN + FSID_LEN;
                 if fh_off + FILE_HANDLE_HDR_LEN > event_end {
                     break;
@@ -437,16 +472,11 @@ impl FanotifyWatcher {
                     &self.buf[data_start..data_start + handle_bytes as usize],
                 );
 
-                let name = if info_type == FAN_EVENT_INFO_TYPE_DFID_NAME {
-                    let name_start = data_start + handle_bytes as usize;
-                    if name_start < off + info_len {
-                        let name_end = (off + info_len).min(event_end);
-                        let raw = &self.buf[name_start..name_end];
-                        let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
-                        Some(OsStr::from_bytes(&raw[..end]).to_os_string())
-                    } else {
-                        None
-                    }
+                let name_start = data_start + handle_bytes as usize;
+                let name = if info_type != FAN_EVENT_INFO_TYPE_DFID && name_start < off + info_len {
+                    let raw = &self.buf[name_start..off + info_len];
+                    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+                    Some(OsStr::from_bytes(&raw[..end]).to_os_string())
                 } else {
                     None
                 };
@@ -556,27 +586,41 @@ impl FsWatcher for FanotifyWatcher {
     }
 
     fn poll_events(&mut self) -> io::Result<Vec<WatchEvent>> {
-        let mut events = Vec::new();
         let n = unsafe { read(self.fd.as_raw_fd(), self.buf.as_mut_ptr(), self.buf.len()) };
         if n < 0 {
             let err = io::Error::last_os_error();
             if err.kind() == io::ErrorKind::WouldBlock {
-                return Ok(events);
+                return Ok(Vec::new());
             }
             return Err(err);
         }
 
         // `n < 0` returned above, so `n` is non-negative here.
-        let n = n.cast_unsigned();
+        Ok(self.parse_events(n.cast_unsigned()))
+    }
+
+    /// The mark covers the whole filesystem, new folders included.
+    fn reports_new_folder_contents(&self) -> bool {
+        true
+    }
+}
+
+impl FanotifyWatcher {
+    /// The events in the first `n` bytes of the buffer.
+    fn parse_events(&mut self, n: usize) -> Vec<WatchEvent> {
+        let mut events = Vec::new();
+        // Whether the event before was the first half of a rename, and of a
+        // folder. Its `Delete` is the last of `events`.
+        let mut moved_from: Option<bool> = None;
         let mut offset = 0;
 
         while offset + METADATA_LEN <= n {
-            let event_len_u32 = self.read_u32(offset);
-            let event_len = event_len_u32 as usize;
+            let event_len = self.read_u32(offset) as usize;
             let vers = self.buf[offset + 4];
             let _metadata_len = self.read_u16(offset + 6);
             let mask = self.read_u64(offset + 8);
             let fd = self.read_i32(offset + 16);
+            let previous_moved_from = moved_from.take();
 
             if event_len < METADATA_LEN || offset + event_len > n {
                 break;
@@ -601,6 +645,12 @@ impl FsWatcher for FanotifyWatcher {
 
             let is_dir = mask & FAN_ONDIR != 0;
 
+            if mask & FAN_RENAME != 0 {
+                self.parse_rename(offset, event_len, is_dir, &mut events);
+                offset += event_len;
+                continue;
+            }
+
             // For FAN_MODIFY events, the fd points to the modified file
             let path_opt = if fd == FAN_NOFD {
                 None
@@ -613,12 +663,12 @@ impl FsWatcher for FanotifyWatcher {
             // For dir events (CREATE, DELETE, MOVE), use DFID_NAME info records
             let path = if let Some(p) = path_opt {
                 p
-            } else if let Some((parent, name)) = self.extract_dir_and_name(offset, event_len_u32) {
-                if name.is_empty() {
-                    parent
-                } else {
-                    parent.join(&name)
-                }
+            } else if let Some(p) = self.extract_path(
+                offset,
+                event_len,
+                &[FAN_EVENT_INFO_TYPE_DFID_NAME, FAN_EVENT_INFO_TYPE_DFID],
+            ) {
+                p
             } else {
                 offset += event_len;
                 continue;
@@ -632,12 +682,28 @@ impl FsWatcher for FanotifyWatcher {
 
             let path_str = path.to_string_lossy().to_string();
 
-            if mask & FAN_CREATE != 0 || mask & FAN_MOVED_TO != 0 {
+            // The kernel merges events for the same name, so a mask can hold
+            // several. Only an unmerged half can be told to belong to the other.
+            let structural = mask & (FAN_CREATE | FAN_DELETE | FAN_MOVED_FROM | FAN_MOVED_TO);
+            if structural == FAN_MOVED_TO
+                && previous_moved_from == Some(is_dir)
+                && let Some(WatchEvent::Delete { path: from }) = events.last()
+            {
+                let from = from.clone();
+                events.pop();
+                events.push(WatchEvent::Move { from, to: path_str });
+            } else if structural == FAN_MOVED_TO {
+                events.push(WatchEvent::MovedIn {
+                    path: path_str,
+                    is_dir,
+                });
+            } else if mask & (FAN_CREATE | FAN_MOVED_TO) != 0 {
                 events.push(WatchEvent::Create {
                     path: path_str,
                     is_dir,
                 });
-            } else if mask & FAN_DELETE != 0 || mask & FAN_MOVED_FROM != 0 {
+            } else if structural != 0 {
+                moved_from = (structural == FAN_MOVED_FROM).then_some(is_dir);
                 events.push(WatchEvent::Delete { path: path_str });
             } else if mask & FAN_MODIFY != 0 {
                 events.push(WatchEvent::Modify { path: path_str });
@@ -646,6 +712,162 @@ impl FsWatcher for FanotifyWatcher {
             offset += event_len;
         }
 
-        Ok(events)
+        events
+    }
+
+    /// Add the `FAN_RENAME` event at `offset` to `events`.
+    fn parse_rename(
+        &mut self,
+        offset: usize,
+        event_len: usize,
+        is_dir: bool,
+        events: &mut Vec<WatchEvent>,
+    ) {
+        let from = self.extract_path(offset, event_len, &[FAN_EVENT_INFO_TYPE_OLD_DFID_NAME]);
+        let to = self.extract_path(offset, event_len, &[FAN_EVENT_INFO_TYPE_NEW_DFID_NAME]);
+        if is_dir {
+            for path in [&from, &to].into_iter().flatten() {
+                self.dirs.invalidate(path);
+            }
+        }
+        let text = |path: PathBuf| path.to_string_lossy().into_owned();
+        // A side is missing if its folder is gone by now.
+        events.extend(match (from, to) {
+            (Some(from), Some(to)) => Some(WatchEvent::Move {
+                from: text(from),
+                to: text(to),
+            }),
+            (Some(from), None) => Some(WatchEvent::Delete { path: text(from) }),
+            (None, Some(to)) => Some(WatchEvent::MovedIn {
+                path: text(to),
+                is_dir,
+            }),
+            (None, None) => None,
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HANDLE: &[u8] = b"parent handle";
+    const FSID: [u8; FSID_LEN] = [7; FSID_LEN];
+
+    /// A watcher that needs no privileges and knows the folder `/r`.
+    fn watcher() -> FanotifyWatcher {
+        let mut dirs = DirHandleCache::new(DIR_CACHE_CAPACITY);
+        dirs.insert(HandleKey::new(FSID, 1, HANDLE).unwrap(), "/r".into());
+        FanotifyWatcher {
+            fd: fs::File::open("/dev/null").unwrap().into(),
+            marked: Vec::new(),
+            marked_count: 0,
+            btrfs_mounts: Vec::new(),
+            buf: Vec::new(),
+            dirs,
+        }
+    }
+
+    /// The bytes the kernel sends for an event about `names` in `/r`.
+    fn event(mask: u64, names: &[(u8, &str)]) -> Vec<u8> {
+        let mut info = Vec::new();
+        for (info_type, name) in names {
+            let len = FID_HDR_LEN + FSID_LEN + FILE_HANDLE_HDR_LEN + HANDLE.len() + name.len() + 1;
+            info.extend([*info_type, 0]);
+            info.extend(u16::try_from(len).unwrap().to_ne_bytes());
+            info.extend(FSID);
+            info.extend(u32::try_from(HANDLE.len()).unwrap().to_ne_bytes());
+            info.extend(1_i32.to_ne_bytes());
+            info.extend(HANDLE);
+            info.extend(name.as_bytes());
+            info.push(0);
+        }
+        let mut bytes = Vec::new();
+        bytes.extend(
+            u32::try_from(METADATA_LEN + info.len())
+                .unwrap()
+                .to_ne_bytes(),
+        );
+        bytes.extend([FANOTIFY_METADATA_VERSION, 0]);
+        bytes.extend(u16::try_from(METADATA_LEN).unwrap().to_ne_bytes());
+        bytes.extend(mask.to_ne_bytes());
+        bytes.extend(FAN_NOFD.to_ne_bytes());
+        bytes.extend(1_i32.to_ne_bytes());
+        bytes.extend(info);
+        bytes
+    }
+
+    fn parse(events: &[Vec<u8>]) -> Vec<WatchEvent> {
+        let mut watcher = watcher();
+        watcher.buf = events.concat();
+        watcher.parse_events(watcher.buf.len())
+    }
+
+    fn moved(from: &str, to: &str) -> WatchEvent {
+        WatchEvent::Move {
+            from: from.into(),
+            to: to.into(),
+        }
+    }
+
+    #[test]
+    fn a_rename_event_keeps_both_paths() {
+        let old = (FAN_EVENT_INFO_TYPE_OLD_DFID_NAME, "dir");
+        let new = (FAN_EVENT_INFO_TYPE_NEW_DFID_NAME, "moved");
+        let mask = FAN_RENAME | FAN_ONDIR;
+        assert_eq!(
+            parse(&[
+                event(mask, &[old, new]),
+                event(mask, &[old]),
+                event(mask, &[new]),
+            ]),
+            [
+                moved("/r/dir", "/r/moved"),
+                WatchEvent::Delete {
+                    path: "/r/dir".into()
+                },
+                WatchEvent::MovedIn {
+                    path: "/r/moved".into(),
+                    is_dir: true
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn rename_halves_of_older_kernels_are_paired_when_adjacent() {
+        let half = |mask, name| event(mask, &[(FAN_EVENT_INFO_TYPE_DFID_NAME, name)]);
+        let deleted = |path: &str| WatchEvent::Delete { path: path.into() };
+        let moved_in = |path: &str, is_dir| WatchEvent::MovedIn {
+            path: path.into(),
+            is_dir,
+        };
+        assert_eq!(
+            parse(&[
+                half(FAN_MOVED_FROM | FAN_ONDIR, "a"),
+                half(FAN_MOVED_TO | FAN_ONDIR, "b"),
+                // Another event in between, a different kind of item, and a
+                // delete are no pairs.
+                half(FAN_MOVED_FROM, "c"),
+                half(FAN_MODIFY, "x"),
+                half(FAN_MOVED_TO, "d"),
+                half(FAN_MOVED_FROM, "e"),
+                half(FAN_MOVED_TO | FAN_ONDIR, "f"),
+                half(FAN_DELETE, "g"),
+                half(FAN_MOVED_TO, "h"),
+            ]),
+            [
+                moved("/r/a", "/r/b"),
+                deleted("/r/c"),
+                WatchEvent::Modify {
+                    path: "/r/x".into()
+                },
+                moved_in("/r/d", false),
+                deleted("/r/e"),
+                moved_in("/r/f", true),
+                deleted("/r/g"),
+                moved_in("/r/h", false),
+            ]
+        );
     }
 }

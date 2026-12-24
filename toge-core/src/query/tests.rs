@@ -444,3 +444,99 @@ fn content_filters_parse_quoted_text_and_select_files() {
     assert!(Query::parse("content:\"open").is_err());
     assert!(Query::parse(&format!("content:{}", "x".repeat(MAX_CONTENT_LEN + 1))).is_err());
 }
+
+#[test]
+fn recent_change_periods_are_relative_named_or_compared() {
+    // 2025-01-15 (a Wednesday) at noon.
+    let now = 1_736_942_400;
+    let midnight = now - 43_200;
+    let day = 86_400;
+    for (value, min, max) in [
+        ("", None, None),
+        ("today", Some(midnight), Some(midnight + day - 1)),
+        ("Yesterday", Some(midnight - day), Some(midnight - 1)),
+        (
+            "thisweek",
+            Some(midnight - 2 * day),
+            Some(midnight + 5 * day - 1),
+        ),
+        (
+            "lastweek",
+            Some(midnight - 9 * day),
+            Some(midnight - 2 * day - 1),
+        ),
+        ("last5mins", Some(now - 300), None),
+        ("last10mins", Some(now - 600), None),
+        ("last1hour", Some(now - 3600), None),
+        ("LastHour", Some(now - 3600), None),
+        ("last24hours", Some(now - day), None),
+        ("last2days", Some(now - 2 * day), None),
+        ("last2weeks", Some(now - 14 * day), None),
+        (
+            "2025-01-10",
+            Some(midnight - 5 * day),
+            Some(midnight - 4 * day - 1),
+        ),
+        (">2025-01-10", Some(midnight - 4 * day), None),
+        (">=2025-01-10", Some(midnight - 5 * day), None),
+        ("<2025-01-10", None, Some(midnight - 5 * day - 1)),
+        ("<=yesterday", None, Some(midnight - 1)),
+    ] {
+        let parsed = parse_recent_change(value, now).unwrap();
+        assert_eq!(parsed, RangeFilter { min, max }, "{value}");
+    }
+    for value in [
+        "someday",
+        ">",
+        "last",
+        "last5",
+        "last5parsecs",
+        "last99999999999999999999mins",
+        "last9223372036854775807weeks",
+        "2025-13-01",
+    ] {
+        assert!(parse_recent_change(value, now).is_err(), "{value}");
+    }
+    let query = Query::parse("RC: report").unwrap();
+    assert!(query.recent_change.is_some() && query.filters_activity());
+    assert_eq!(query.terms.len(), 1);
+}
+
+#[test]
+fn run_counts_take_numbers_ranges_and_comparisons() {
+    for (raw, min, max) in [
+        ("runcount:", Some(1), None),
+        ("runcount:>0", Some(1), None),
+        ("runcount:>=3", Some(3), None),
+        ("runcount:<=3", None, Some(3)),
+        ("runcount:0", Some(0), Some(0)),
+        ("runcount:2..5", Some(2), Some(5)),
+    ] {
+        let query = Query::parse(raw).unwrap();
+        assert_eq!(query.run_count, Some(RangeFilter { min, max }), "{raw}");
+        assert!(query.filters_activity());
+    }
+    for (raw, message) in [
+        ("runcount:often", "invalid runcount: often"),
+        ("runcount:<0", "runcount cannot be less than zero"),
+        ("runcount:5..2", "runcount range is reversed"),
+    ] {
+        assert_eq!(Query::parse(raw).unwrap_err().to_string(), message);
+    }
+    assert!(!Query::parse("report").unwrap().filters_activity());
+}
+
+#[test]
+fn activity_sort_keys_parse_in_both_directions() {
+    for (raw, sort) in [
+        ("sort:recent-change", Sort::RecentChangeAsc),
+        ("sort:rc-asc", Sort::RecentChangeAsc),
+        ("sort:recent-change-desc", Sort::RecentChangeDesc),
+        ("sort:rc-desc", Sort::RecentChangeDesc),
+        ("sort:run-count", Sort::RunCountAsc),
+        ("sort:run-count-desc", Sort::RunCountDesc),
+        ("sort:runcount-desc", Sort::RunCountDesc),
+    ] {
+        assert_eq!(Query::parse(raw).unwrap().sort, sort, "{raw}");
+    }
+}

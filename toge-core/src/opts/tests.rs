@@ -210,3 +210,18 @@ fn test_parse_no_wait_flag() {
     assert!(opts.no_wait);
     assert_eq!(opts.search, "foo");
 }
+
+#[test]
+fn activity_sorts_default_to_the_most_active_first() {
+    use crate::query::{Query, Sort};
+    for (args, expected) in [
+        (vec!["--sort", "recent-change"], Sort::RecentChangeDesc),
+        (vec!["--sort", "rc"], Sort::RecentChangeDesc),
+        (vec!["--sort", "run-count"], Sort::RunCountDesc),
+        (vec!["--sort", "run-count-asc"], Sort::RunCountAsc),
+    ] {
+        let args = std::iter::once("toge").chain(args).map(String::from);
+        let opts = NdlOptions::parse(args).unwrap();
+        assert_eq!(Query::parse(&opts.search).unwrap().sort, expected);
+    }
+}

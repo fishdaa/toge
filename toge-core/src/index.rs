@@ -59,6 +59,7 @@ impl Entry {
 #[derive(Debug, Clone, Copy)]
 pub struct EntryRef<'a> {
     index: &'a Index,
+    id: u32,
     entry: &'a Entry,
 }
 
@@ -110,6 +111,19 @@ impl<'a> EntryRef<'a> {
         } else {
             self.entry.size
         }
+    }
+
+    /// When a live filesystem change to the entry was last observed (see
+    /// [`Index::record_change`]), in Unix seconds.
+    #[inline]
+    pub fn recent_change(&self) -> Option<i64> {
+        self.index.recent_change(self.id)
+    }
+
+    /// How often the entry was opened (see [`Index::set_run_counts`]).
+    #[inline]
+    pub fn run_count(&self) -> u32 {
+        self.index.run_count(self.id)
     }
 
     /// The index this entry belongs to.
@@ -503,6 +517,16 @@ pub struct Index {
     /// contain entries but are not entries themselves, such as the indexed
     /// roots, in case they become entries.
     folder_totals: Option<FxHashMap<String, u64>>,
+    /// Entry ID to the Unix time of its last observed live change. Holds only
+    /// entries that changed, and is not saved with the index.
+    recent_changes: FxHashMap<u32, i64>,
+    /// How often paths were opened, by path hash, whether indexed or not, so
+    /// that an entry that comes back is counted again.
+    run_history: FxHashMap<u64, u32>,
+    /// The counts of `run_history` by entry ID.
+    run_counts: FxHashMap<u32, u32>,
+    /// Bumped whenever `recent_changes` or `run_history` changes.
+    activity_revision: u64,
 }
 
 /// Converts a position in the index to its entry ID.
@@ -549,6 +573,99 @@ impl Index {
         self.metadata_revision
     }
 
+    /// Counter that changes whenever a live change or a run count is recorded.
+    pub fn activity_revision(&self) -> u64 {
+        self.activity_revision
+    }
+
+    /// Remember that a live change to entry `id` was observed at `unix_secs`.
+    pub fn record_change(&mut self, id: u32, unix_secs: i64) {
+        if (id as usize) < self.records.len() {
+            self.recent_changes.insert(id, unix_secs);
+            self.activity_revision += 1;
+        }
+    }
+
+    /// When a live change to entry `id` was last observed.
+    #[inline]
+    pub fn recent_change(&self, id: u32) -> Option<i64> {
+        if self.recent_changes.is_empty() {
+            return None;
+        }
+        self.recent_changes.get(&id).copied()
+    }
+
+    /// Entries with an observed live change, in index order.
+    pub fn changed_ids(&self) -> Vec<u32> {
+        let mut ids: Vec<u32> = self.recent_changes.keys().copied().collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// The observed changes at and below `path`, as the rest of the entry's path
+    /// after it and the time. Looks only at entries that changed.
+    pub fn changes_under(&self, path: &str) -> Vec<(String, i64)> {
+        if let Some(id) = self.id_by_path(path)
+            && !self.entry(id).is_dir
+        {
+            let time = self.recent_change(id);
+            return time.map(|time| (String::new(), time)).into_iter().collect();
+        }
+        self.recent_changes
+            .iter()
+            .filter_map(|(&id, &time)| {
+                let entry = self.entry(id);
+                if !entry.path_starts_with(path) {
+                    return None;
+                }
+                let rest = entry.path().split_off(path.len());
+                (rest.is_empty() || rest.starts_with('/')).then_some((rest, time))
+            })
+            .collect()
+    }
+
+    /// Replace all run counts with those of `counts`, given by path. Paths need
+    /// not be indexed: they count once they are.
+    pub fn set_run_counts<'a>(&mut self, counts: impl IntoIterator<Item = (&'a str, u32)>) {
+        self.run_history = counts
+            .into_iter()
+            .filter(|&(_, count)| count > 0)
+            .map(|(path, count)| (fnv1a_64(path.as_bytes()), count))
+            .collect();
+        self.resolve_run_counts();
+        self.activity_revision += 1;
+    }
+
+    /// Look up which entries the run history is about.
+    fn resolve_run_counts(&mut self) {
+        self.run_counts = self
+            .run_history
+            .iter()
+            .filter_map(|(&hash, &count)| {
+                let slot = self
+                    .paths
+                    .find(path_tag(hash), |id| self.entry(id).path_hash() == hash)?;
+                Some((self.paths.id_at(slot), count))
+            })
+            .collect();
+    }
+
+    /// How often entry `id` was opened.
+    #[inline]
+    pub fn run_count(&self, id: u32) -> u32 {
+        if self.run_counts.is_empty() {
+            return 0;
+        }
+        self.run_counts.get(&id).copied().unwrap_or(0)
+    }
+
+    /// Entries that were opened at least once, in index order.
+    pub fn run_ids(&self) -> Vec<u32> {
+        let mut ids: Vec<u32> = self.run_counts.keys().copied().collect();
+        ids.sort_unstable();
+        ids
+    }
+
     /// Identifies the meaning of every [`EntryRef::parent_id`]: while it is
     /// unchanged, a parent ID keeps naming the same directory text. Distinct
     /// indexes never share a non-zero version.
@@ -581,13 +698,22 @@ impl Index {
     }
 
     /// Mark this index as the replacement of `previous`, invalidating IDs
-    /// handed out by it.
+    /// handed out by it. Observed changes and run counts carry over.
     pub fn succeed(&mut self, previous: &Index) {
         self.epoch = previous.epoch.max(self.epoch) + 1;
         self.revision = previous.revision.max(self.revision) + 1;
         self.metadata_revision = previous.metadata_revision.max(self.metadata_revision) + 1;
         self.removals.clear();
         self.removal_base = self.epoch;
+        for (&id, &time) in &previous.recent_changes {
+            if let Some(id) = self.id_by_path(&previous.entry(id).path()) {
+                let newest = self.recent_changes.entry(id).or_insert(time);
+                *newest = time.max(*newest);
+            }
+        }
+        self.run_history.clone_from(&previous.run_history);
+        self.resolve_run_counts();
+        self.activity_revision = previous.activity_revision.max(self.activity_revision) + 1;
     }
 
     /// The removals that took this index from `epoch` to the current one, as
@@ -639,27 +765,39 @@ impl Index {
     pub fn entry(&self, id: u32) -> EntryRef<'_> {
         EntryRef {
             index: self,
+            id,
             entry: &self.records[id as usize],
         }
     }
 
     pub fn get(&self, id: u32) -> Option<EntryRef<'_>> {
-        self.records
-            .get(id as usize)
-            .map(|entry| EntryRef { index: self, entry })
+        self.records.get(id as usize).map(|entry| EntryRef {
+            index: self,
+            id,
+            entry,
+        })
     }
 
-    /// View `entry`, a copy of one of this index's records (for example with
+    /// View `entry`, a copy of the record of entry `id` (for example with
     /// fresher metadata), with access to its name and path.
-    pub fn view<'a>(&'a self, entry: &'a Entry) -> EntryRef<'a> {
-        EntryRef { index: self, entry }
+    pub fn view<'a>(&'a self, id: u32, entry: &'a Entry) -> EntryRef<'a> {
+        EntryRef {
+            index: self,
+            id,
+            entry,
+        }
     }
 
     /// Every entry, in ID order.
     pub fn iter(&self) -> impl ExactSizeIterator<Item = EntryRef<'_>> + '_ {
         self.records
             .iter()
-            .map(move |entry| EntryRef { index: self, entry })
+            .enumerate()
+            .map(move |(id, entry)| EntryRef {
+                index: self,
+                id: entry_id(id),
+                entry,
+            })
     }
 
     fn find_slot(&self, path: &str, path_hash: u64) -> Option<usize> {
@@ -781,6 +919,11 @@ impl Index {
         entry.set_metadata(metadata);
         push_index_value(&mut self.records, entry);
         self.paths.insert(path_tag(path_hash), id);
+        if !self.run_history.is_empty()
+            && let Some(&count) = self.run_history.get(&path_hash)
+        {
+            self.run_counts.insert(id, count);
+        }
 
         if index_ext && !is_dir {
             let ext = if ext_rel > 0 { &name[ext_rel..] } else { "" };
@@ -889,7 +1032,7 @@ impl Index {
         if !entry.is_dir
             && let Some(list) = self
                 .by_ext
-                .get_mut(&self.view(&entry).extension().to_lowercase())
+                .get_mut(&self.view(id, &entry).extension().to_lowercase())
             && let Ok(pos) = list.binary_search(&id)
         {
             list.remove(pos);
@@ -901,10 +1044,12 @@ impl Index {
 
         let old_last_id = self.entry_count_u32() - 1;
         self.records.swap_remove(id as usize);
+        swap_remove_key(&mut self.recent_changes, id, old_last_id);
+        swap_remove_key(&mut self.run_counts, id, old_last_id);
 
         if id != old_last_id {
             let moved = self.records[id as usize];
-            let moved_hash = self.view(&moved).path_hash();
+            let moved_hash = self.view(id, &moved).path_hash();
             let slot = self
                 .paths
                 .find(path_tag(moved_hash), |candidate| candidate == old_last_id)
@@ -912,7 +1057,7 @@ impl Index {
             self.paths.set_id(slot, id);
             self.unindex_name(&moved, |list| list.replace(old_last_id, id));
             if !moved.is_dir {
-                let ext = self.view(&moved).extension().to_lowercase();
+                let ext = self.view(id, &moved).extension().to_lowercase();
                 if let Some(list) = self.by_ext.get_mut(&ext) {
                     replace_sorted_id(list, old_last_id, id);
                 }
@@ -1169,6 +1314,8 @@ impl Index {
         self.trigrams.shrink_to_fit();
         self.paths.shrink_to_fit();
         self.removals.shrink_to_fit();
+        self.recent_changes.shrink_to_fit();
+        self.run_counts.shrink_to_fit();
     }
 
     /// Allocated index storage in bytes: records, the name arena, the
@@ -1193,6 +1340,9 @@ impl Index {
                 .map(Posting::heap_bytes)
                 .sum::<usize>()
             + self.removals.capacity() * size_of::<(u32, u32)>()
+            + hash_table_bytes(self.recent_changes.capacity(), size_of::<(u32, i64)>())
+            + hash_table_bytes(self.run_history.capacity(), size_of::<(u64, u32)>())
+            + hash_table_bytes(self.run_counts.capacity(), size_of::<(u32, u32)>())
             + self.folder_totals.as_ref().map_or(0, |totals| {
                 hash_table_bytes(totals.capacity(), size_of::<(String, u64)>())
                     + totals.keys().map(String::capacity).sum::<usize>()
@@ -1216,6 +1366,18 @@ impl Index {
     #[cfg(test)]
     pub(crate) fn path_table_len(&self) -> usize {
         self.paths.len()
+    }
+}
+
+/// Mirror `swap_remove(id)` on a map keyed by entry ID, where `last` is the entry
+/// that moves into the freed slot.
+fn swap_remove_key<V>(map: &mut FxHashMap<u32, V>, id: u32, last: u32) {
+    if map.is_empty() {
+        return;
+    }
+    map.remove(&id);
+    if let Some(value) = map.remove(&last) {
+        map.insert(id, value);
     }
 }
 

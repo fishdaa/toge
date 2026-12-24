@@ -40,6 +40,8 @@ Search text may contain filters, for example:
   fuzzy:reprot          Names close to a word, allowing typos and abbreviations
   content:todo          Files containing a text (read after all other filters)
   dm:thisweek           Modified this week; also lastweek, thismonth, lastmonth
+  rc:last10mins         Changes seen by the daemon; also rc:today, rc:last1hour
+  runcount:>0           Opened from toge-ui before; sort with --sort run-count
   dupe:                 Matches that share their name with another match
   sizedupe:             Files that share their size with another match
 
@@ -87,7 +89,8 @@ Search:
   -a, -diacritics          Match diacritics
   -path <path>             Restrict results to a path
   -s                       Sort by path
-  -sort <key>              Sort by key, for example name-asc or size-desc
+  -sort <key>              Sort by key, for example name-asc, size-desc,
+                           recent-change or run-count
   -sort-ascending, -sort-descending
   /ad, /a-d                Folders only, files only
   /oN /o-N /oS /o-S /oE /o-E /oD /o-D

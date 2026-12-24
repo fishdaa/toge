@@ -30,7 +30,7 @@ _toge() {
                 return
                 ;;
             sort)
-                local keys='name path size modified ext' key words=
+                local keys='name path size modified ext recent-change run-count' key words=
                 for key in $keys; do
                     words+="$key-asc $key-desc "
                 done

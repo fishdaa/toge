@@ -259,6 +259,11 @@ pub fn hide_on_open() -> bool {
     preference_state().borrow().hide_on_open
 }
 
+/// Whether opened files and folders are counted.
+pub fn run_history_enabled() -> bool {
+    preference_state().borrow().run_history_enabled
+}
+
 pub fn apply_theme_to_all(theme: preferences::Theme) {
     APP.with_borrow(|app| {
         for entry in &app.windows {
@@ -338,6 +343,8 @@ fn refresh_options_state(ui: &OptionsWindow) {
     ui.set_theme_index(theme.index());
     preferences::apply_theme(ui, theme);
     ui.set_hide_on_open(hide_on_open());
+    ui.set_run_history_enabled(run_history_enabled());
+    ui.set_run_history_message("".into());
     ui.set_autostart_enabled(settings::autostart_enabled(&settings::xdg_config_home()));
     match settings::load_config(&settings::config_path()) {
         Ok(config) => apply_config_to_options(ui, &config),
@@ -628,6 +635,60 @@ pub fn create_options_window() -> Result<OptionsWindow, slint::PlatformError> {
                 ui.set_error_message(format!("Could not save this setting: {error}").into());
             }
         }
+    });
+
+    let weak = ui.as_weak();
+    let pref_state = preference_state();
+    ui.on_toggle_run_history(move |enabled| {
+        let Some(ui) = weak.upgrade() else { return };
+        let mut state = pref_state.borrow_mut();
+        let previous = std::mem::replace(&mut state.run_history_enabled, enabled);
+        match state.save(&preferences::path()) {
+            Ok(()) => {
+                if !enabled {
+                    crate::client::RUN_RECORDER.forget_begun();
+                }
+                ui.set_error_message("".into());
+                ui.set_general_message(
+                    if enabled {
+                        "Opened files and folders are counted."
+                    } else {
+                        "Opened files and folders are no longer counted. Earlier counts are kept until you clear them."
+                    }
+                    .into(),
+                );
+            }
+            Err(error) => {
+                state.run_history_enabled = previous;
+                ui.set_run_history_enabled(previous);
+                ui.set_general_message("".into());
+                ui.set_error_message(format!("Could not save this setting: {error}").into());
+            }
+        }
+    });
+
+    let weak = ui.as_weak();
+    ui.on_clear_run_history(move || {
+        let Some(ui) = weak.upgrade() else { return };
+        ui.set_clearing_run_history(true);
+        ui.set_run_history_message("".into());
+        let weak = ui.as_weak();
+        let socket = crate::client::socket_path();
+        std::thread::spawn(move || {
+            let outcome = crate::client::RUN_RECORDER.clear(&socket);
+            let _ = weak.upgrade_in_event_loop(move |ui| {
+                ui.set_clearing_run_history(false);
+                let (message, error) = match outcome {
+                    Ok(()) => ("Cleared".to_string(), String::new()),
+                    Err(error) => (
+                        String::new(),
+                        format!("Could not clear the run history: {error}"),
+                    ),
+                };
+                ui.set_run_history_message(message.into());
+                ui.set_error_message(error.into());
+            });
+        });
     });
 
     let weak = ui.as_weak();

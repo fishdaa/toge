@@ -4,7 +4,7 @@
 # declared both ways (-o and -l). Keep in sync with toge-core/src/opts.rs
 # (checked by scripts/tests/test_packaging.py).
 
-set -l sort_keys {name,path,size,modified,ext}-{asc,desc}
+set -l sort_keys {name,path,size,modified,ext,recent-change,run-count}-{asc,desc}
 
 complete -c toge -f
 complete -c toge -n __fish_is_first_token -a doctor -d 'Check the daemon, index, watcher, and desktop integration'

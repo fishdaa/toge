@@ -5,7 +5,7 @@
 # scripts/tests/test_packaging.py).
 
 local -a sort_keys
-sort_keys=({name,path,size,modified,ext}-{asc,desc})
+sort_keys=({name,path,size,modified,ext,recent-change,run-count}-{asc,desc})
 
 _arguments \
   '*'{-r,-regex,--regex}'[regex search]:regular expression:' \

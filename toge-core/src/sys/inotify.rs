@@ -81,7 +81,7 @@ fn coalesce_modifies(events: Vec<WatchEvent>) -> Vec<WatchEvent> {
                     continue;
                 }
             }
-            WatchEvent::Create { path, is_dir } => {
+            WatchEvent::Create { path, is_dir } | WatchEvent::MovedIn { path, is_dir } => {
                 if *is_dir {
                     active_modifies.retain(|p| !path_affected_by(p, path));
                 } else {
@@ -454,7 +454,7 @@ impl InotifyWatcher {
                             }
                         }
                     } else {
-                        out.push(WatchEvent::Create {
+                        out.push(WatchEvent::MovedIn {
                             path: path_str.clone(),
                             is_dir,
                         });

@@ -1,5 +1,6 @@
 //! toged — background indexing daemon.
 
+use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::io::{self, Read, Write};
@@ -24,6 +25,7 @@ use toge_core::ipc::{
 };
 use toge_core::matcher::{QueryMatcher, candidate_ids, match_query};
 use toge_core::query::Query;
+use toge_core::run_history::{self, RunHistory};
 use toge_core::sort::{OrderCache, SortKey};
 use toge_core::sys::inotify::{is_watch_limit_error, read_max_user_watches};
 use toge_core::sys::{FanotifyWatcher, FsWatcher, InotifyWatcher, WatchEvent};
@@ -43,9 +45,12 @@ use content::match_contents;
 /// sessions and saves read it concurrently, and only changes to it (watcher
 /// events, reconciliation, metadata refreshes) take it exclusively. Status
 /// fields have their own mutex, so a status poll never waits for a slow query
-/// or an index write. Lock order: index, then the order cache, then status.
+/// or an index write. Lock order: run history, index, then the order cache, then
+/// status.
 struct Daemon {
     index: IndexLock,
+    /// Which files were opened how often. The index holds a copy of the counts.
+    runs: Mutex<RunHistory>,
     status: Mutex<StatusState>,
 }
 
@@ -63,6 +68,7 @@ impl Daemon {
     fn new(index: Index, status: DaemonStatus, status_message: impl Into<String>) -> Self {
         Self {
             index: IndexLock::new(index),
+            runs: Mutex::default(),
             status: Mutex::new(StatusState {
                 status,
                 status_message: status_message.into(),
@@ -82,6 +88,35 @@ impl Daemon {
         self
     }
 
+    /// Start with the run history kept in `state_dir`.
+    fn with_run_history(mut self, state_dir: &Path) -> Self {
+        let runs =
+            RunHistory::load(&state_dir.join(run_history::FILE_NAME)).unwrap_or_else(|error| {
+                eprintln!("Could not read the run history: {error}");
+                RunHistory::default()
+            });
+        self.index.write().index.set_run_counts(runs.counts());
+        self.runs = Mutex::new(runs);
+        self
+    }
+
+    /// Change the run history, save it in `state_dir`, and let searches see it.
+    /// If it cannot be saved, nothing changes.
+    fn update_runs(
+        &self,
+        state_dir: &Path,
+        change: impl FnOnce(&mut RunHistory),
+    ) -> io::Result<()> {
+        let mut runs = self.runs.lock().unwrap();
+        let mut changed = runs.clone();
+        change(&mut changed);
+        ensure_private_dir(state_dir)?;
+        changed.save(&state_dir.join(run_history::FILE_NAME))?;
+        self.index.write().index.set_run_counts(changed.counts());
+        *runs = changed;
+        Ok(())
+    }
+
     fn status(&self) -> MutexGuard<'_, StatusState> {
         self.status.lock().unwrap()
     }
@@ -92,11 +127,19 @@ impl Daemon {
 }
 
 /// The served index with the caches tied to it.
+const PENDING_MOVE_TTL: Duration = Duration::from_secs(30);
+const MAX_PENDING_MOVES: usize = 256;
+
+type PendingMoveMap = HashMap<String, (Instant, Vec<(String, i64)>)>;
+
 struct IndexState {
     index: Index,
     /// Whole-index name/path orders shared by all queries. Its own mutex lets
     /// readers that share the index lock bring it up to date.
     orders: Mutex<OrderCache>,
+    /// Preserved child `rc:` timestamps for directories whose intermediate rename
+    /// target was already moved on before the next watcher read arrived.
+    pending_moves: PendingMoveMap,
     /// Bumped by [`replace_index`], so a background reconcile can tell that the
     /// index it was updating is gone.
     generation: u64,
@@ -145,6 +188,7 @@ impl IndexLock {
             state: RwLock::new(IndexState {
                 index,
                 orders: Mutex::new(OrderCache::default()),
+                pending_moves: HashMap::new(),
                 generation: 0,
             }),
             roots: Vec::new(),
@@ -384,6 +428,7 @@ fn replace_index(daemon: &Daemon, mut index: Index) -> u64 {
     let mut state = daemon.index.write();
     index.succeed(&state.index);
     let old = std::mem::replace(&mut state.index, index);
+    state.pending_moves.clear();
     state.generation += 1;
     let generation = state.generation;
     drop(state);
@@ -640,6 +685,21 @@ fn remove_deleted_path(index: &mut Index, path: &str, roots: &[PathBuf]) {
     }
 }
 
+/// Remember a live change to `path`, if it is indexed.
+fn record_change(index: &mut Index, path: &str, time: i64) {
+    if let Some(id) = index.id_by_path(path) {
+        index.record_change(id, time);
+    }
+}
+
+/// Put back `changes`, taken with [`Index::changes_under`] before their entries
+/// were removed, for the entries now at and below `path`.
+fn restore_changes(index: &mut Index, path: &str, changes: &[(String, i64)]) {
+    for (rest, time) in changes {
+        record_change(index, &format!("{path}{rest}"), *time);
+    }
+}
+
 #[cfg(test)]
 fn mark_watcher_unavailable(daemon: &Daemon, detail: &str) {
     mark_watcher_unavailable_locked(&mut daemon.status(), detail);
@@ -765,6 +825,13 @@ impl FsWatcher for ActiveWatcher {
         match self {
             Self::Fanotify(watcher) => watcher.poll_events(),
             Self::Inotify(watcher) => watcher.poll_events(),
+        }
+    }
+
+    fn reports_new_folder_contents(&self) -> bool {
+        match self {
+            Self::Fanotify(watcher) => watcher.reports_new_folder_contents(),
+            Self::Inotify(watcher) => watcher.reports_new_folder_contents(),
         }
     }
 }
@@ -973,6 +1040,22 @@ fn handle_request(
             st.status_message = format!("Indexed {} entries", daemon.index.count());
             Response::Ok
         }
+        Request::RecordRun { paths } => {
+            let now = current_unix_time();
+            let recorded = daemon.update_runs(state_dir, |runs| {
+                for path in paths.iter().filter(|path| path.starts_with('/')) {
+                    runs.record(path, now);
+                }
+            });
+            match recorded {
+                Ok(()) => Response::Ok,
+                Err(e) => Response::Error(format!("could not save the run history: {e}")),
+            }
+        }
+        Request::ClearRunHistory => match daemon.update_runs(state_dir, RunHistory::clear) {
+            Ok(()) => Response::Ok,
+            Err(e) => Response::Error(format!("could not clear the run history: {e}")),
+        },
         Request::Status => {
             let st = daemon.status();
             Response::Status(status_response(&st, daemon.index.count()))
@@ -1155,11 +1238,13 @@ fn prepare_query_ids<'a>(
         let epoch = state.index.epoch();
         let revision = state.index.revision();
         let metadata_revision = state.index.metadata_revision();
+        let activity_revision = state.index.activity_revision();
         let metadata_matters = needs_all_metadata || query.size.is_some() || query.duplicate_sizes;
         state = refresh_metadata(index_lock, state, Some(&ids), &needs);
         if state.index.epoch() != epoch
             || state.index.revision() != revision
             || (metadata_matters && state.index.metadata_revision() != metadata_revision)
+            || (query.filters_activity() && state.index.activity_revision() != activity_revision)
         {
             ids = match_query(&state.index, query);
         }
@@ -1430,7 +1515,7 @@ fn stream_results(
                 if !matched && needs_dates && missing_query_dates(&entry, &query) {
                     refresh_copy(index, id, &mut entry, &mut pending);
                 }
-                if !matched && !matcher.matches(index.view(&entry)) {
+                if !matched && !matcher.matches(index.view(id, &entry)) {
                     continue;
                 }
                 if !matched && index_size && !entry.is_dir && entry.size == 0 {
@@ -1440,13 +1525,13 @@ fn stream_results(
                 summary.total_count += 1;
                 summary.total_size = summary
                     .total_size
-                    .saturating_add(index.view(&entry).summed_size());
+                    .saturating_add(index.view(id, &entry).summed_size());
                 if ordinal < request.query.offset
                     || summary.returned_count >= request.query.max_results
                 {
                     continue;
                 }
-                rows.push(result_row(index.view(&entry), highlighter.as_ref()));
+                rows.push(result_row(index.view(id, &entry), highlighter.as_ref()));
                 summary.returned_count += 1;
                 if rows.len() == STREAM_BATCH_SIZE {
                     break;
@@ -1550,6 +1635,10 @@ fn sort_params(sort: toge_core::query::Sort) -> (SortKey, bool) {
         toge_core::query::Sort::AccessedDesc => (SortKey::Accessed, false),
         toge_core::query::Sort::ExtensionAsc => (SortKey::Extension, true),
         toge_core::query::Sort::ExtensionDesc => (SortKey::Extension, false),
+        toge_core::query::Sort::RecentChangeAsc => (SortKey::RecentChange, true),
+        toge_core::query::Sort::RecentChangeDesc => (SortKey::RecentChange, false),
+        toge_core::query::Sort::RunCountAsc => (SortKey::RunCount, true),
+        toge_core::query::Sort::RunCountDesc => (SortKey::RunCount, false),
     }
 }
 
@@ -1739,7 +1828,11 @@ fn main() {
         DaemonStatus::LoadingIndex,
         "Checking for cached index",
     );
-    let daemon = Arc::new(daemon.with_roots(&discover_roots(&config)));
+    let daemon = Arc::new(
+        daemon
+            .with_roots(&discover_roots(&config))
+            .with_run_history(&state_dir),
+    );
 
     let socket = socket_path.unwrap_or_else(|| state_dir.join("toged.sock"));
 
@@ -1910,6 +2003,9 @@ enum IndexChange {
         path: String,
         is_dir: bool,
         metadata: (u64, i64, i64, i64),
+        /// Whether what a folder already holds is new as well, rather than
+        /// unchanged or reported by events of its own.
+        with_contents: bool,
     },
     Delete {
         path: String,
@@ -1921,8 +2017,18 @@ enum IndexChange {
     Move {
         from: String,
         to: String,
+        /// Whether `to` is a folder, or nothing if it is gone again.
+        is_dir: Option<bool>,
+        /// Whether `from` still exists on disk when `to` is gone.
+        from_reused: Option<bool>,
     },
     Overflow,
+}
+
+/// Whether the item at `path` is a folder, or nothing if there is none. A link to
+/// a folder is not one.
+fn is_dir_on_disk(path: &str) -> Option<bool> {
+    fs::symlink_metadata(path).ok().map(|found| found.is_dir())
 }
 
 /// Resolve raw events without holding the index lock. Events outside the
@@ -1930,19 +2036,26 @@ enum IndexChange {
 fn resolve_events(
     events: Vec<WatchEvent>,
     scope: &WatchScope,
-    _watcher: &mut impl FsWatcher,
+    watcher: &impl FsWatcher,
 ) -> Vec<IndexChange> {
+    let created = |path: String, is_dir, with_contents| IndexChange::Create {
+        metadata: metadata_snapshot(&path),
+        path,
+        is_dir,
+        with_contents,
+    };
     let mut changes = Vec::new();
     for event in events {
         match event {
             WatchEvent::Create { path, is_dir } => {
                 if scope.covers(&path, is_dir) {
-                    let metadata = metadata_snapshot(&path);
-                    changes.push(IndexChange::Create {
-                        path,
-                        is_dir,
-                        metadata,
-                    });
+                    let with_contents = !watcher.reports_new_folder_contents();
+                    changes.push(created(path, is_dir, with_contents));
+                }
+            }
+            WatchEvent::MovedIn { path, is_dir } => {
+                if scope.covers(&path, is_dir) {
+                    changes.push(created(path, is_dir, false));
                 }
             }
             WatchEvent::Delete { path } => {
@@ -1957,23 +2070,34 @@ fn resolve_events(
                 }
             }
             WatchEvent::Move { from, to } => {
-                let from_covered = scope.covers(&from, false);
-                let to_is_dir = Path::new(&to).is_dir();
-                let to_covered = scope.covers(&to, to_is_dir);
+                // Covers most renames elsewhere without looking at the disk.
+                if !scope.covers(&from, false) && !scope.covers(&to, false) {
+                    continue;
+                }
+                let is_dir = is_dir_on_disk(&to);
+                let to_covered = scope.covers(&to, is_dir.unwrap_or(false));
+                // The old name can be in use again, by an item whose creation the
+                // kernel merged into an event before this one.
+                let from_is_dir = is_dir_on_disk(&from);
+                let from_reused = from_is_dir.filter(|&is_dir| scope.covers(&from, is_dir));
+                let reused = if is_dir.is_some() || !to_covered {
+                    from_reused.map(|is_dir| created(from.clone(), is_dir, false))
+                } else {
+                    None
+                };
 
-                match (from_covered, to_covered) {
+                match (scope.covers(&from, false), to_covered) {
                     (false, false) => {}
                     (true, false) => changes.push(IndexChange::Delete { path: from }),
-                    (false, true) => {
-                        let metadata = metadata_snapshot(&to);
-                        changes.push(IndexChange::Create {
-                            path: to,
-                            is_dir: to_is_dir,
-                            metadata,
-                        });
-                    }
-                    (true, true) => changes.push(IndexChange::Move { from, to }),
+                    (false, true) => changes.push(created(to, is_dir.unwrap_or(false), false)),
+                    (true, true) => changes.push(IndexChange::Move {
+                        from,
+                        to,
+                        is_dir,
+                        from_reused: if is_dir.is_none() { from_reused } else { None },
+                    }),
                 }
+                changes.extend(reused);
             }
             WatchEvent::Overflow { .. } => changes.push(IndexChange::Overflow),
         }
@@ -1981,28 +2105,65 @@ fn resolve_events(
     changes
 }
 
-/// Apply one resolved change to the index, adding its watcher log lines to
-/// `log`. Returns true when events were lost and the index must be
-/// reconciled with the disk.
+/// What applying a batch of changes leaves for later ones.
+#[derive(Default)]
+struct Applied {
+    /// Watcher log lines.
+    log: Vec<String>,
+    /// Modified files that are not indexed.
+    unindexed: Vec<String>,
+}
+
+fn stash_pending_move(pending: &mut PendingMoveMap, path: String, changes: Vec<(String, i64)>) {
+    if changes.is_empty() {
+        return;
+    }
+    let now = Instant::now();
+    pending.retain(|_, (recorded, _)| now.duration_since(*recorded) <= PENDING_MOVE_TTL);
+    if pending.len() >= MAX_PENDING_MOVES
+        && !pending.contains_key(&path)
+        && let Some(oldest) = pending
+            .iter()
+            .min_by_key(|(_, (recorded, _))| *recorded)
+            .map(|(key, _)| key.clone())
+    {
+        pending.remove(&oldest);
+    }
+    pending.insert(path, (now, changes));
+}
+
+/// Apply one resolved change to the index. Returns true when events were lost and
+/// the index must be reconciled with the disk.
 fn apply_change(
     index: &mut Index,
+    pending_moves: &mut PendingMoveMap,
     change: &IndexChange,
     config: &Config,
     roots: &[PathBuf],
-    log: &mut Vec<String>,
+    applied: &mut Applied,
 ) -> bool {
+    let log = &mut applied.log;
+    let now = current_unix_time();
     match change {
         IndexChange::Create {
             path,
             is_dir,
             metadata,
+            with_contents,
         } => {
             log.push(format!(
                 "create {}{}",
                 path,
                 if *is_dir { " (dir)" } else { "" }
             ));
+            let known = index.count();
             index_created_path_with(index, path, *is_dir, *metadata, config);
+            record_change(index, path, now);
+            if *with_contents {
+                for id in known..index.count() {
+                    index.record_change(entry_id(id), now);
+                }
+            }
         }
         IndexChange::Delete { path } => {
             log.push(format!("delete {path}"));
@@ -2015,12 +2176,52 @@ fn apply_change(
                 let is_dir = index.entry(id).is_dir;
                 let (size, modified, created, accessed) = *metadata;
                 index.insert_with_metadata(path, is_dir, size, modified, created, accessed);
+                index.record_change(id, now);
+            } else {
+                applied.unindexed.push(path.clone());
             }
         }
-        IndexChange::Move { from, to } => {
+        IndexChange::Move {
+            from,
+            to,
+            is_dir,
+            from_reused,
+        } => {
             log.push(format!("move {from} -> {to}"));
+            // Only the moved item itself changed; what it holds keeps its times.
+            let mut changes = index.changes_under(from);
+            if let Some((recorded, saved)) = pending_moves.remove(from)
+                && recorded.elapsed() <= PENDING_MOVE_TTL
+                && changes.is_empty()
+            {
+                changes = saved;
+            }
             remove_deleted_path(index, from, roots);
-            index_created_path(index, to, Path::new(to).is_dir(), config);
+            if let Some(is_dir) = *is_dir {
+                index_created_path(index, to, is_dir, config);
+                restore_changes(index, to, &changes);
+                // Fanotify names a folder as it is called now, so a file modified just
+                // before this move was looked for in its new place.
+                for path in &applied.unindexed {
+                    if Path::new(path).starts_with(to) {
+                        record_change(index, path, now);
+                    }
+                }
+                record_change(index, to, now);
+            } else {
+                // Moved on or deleted before we read the disk: keep child times
+                // across watcher reads until the onward move arrives.
+                stash_pending_move(pending_moves, to.clone(), changes.clone());
+                if let Some(reused_is_dir) = *from_reused {
+                    // Either the folder was moved back (kernel-merged) or a new
+                    // item was created at `from`. Restoring onto existing entries
+                    // preserves the surviving folder's child times without
+                    // stamping nonexistent paths on a recreated empty folder.
+                    index_created_path(index, from, reused_is_dir, config);
+                    restore_changes(index, from, &changes);
+                    record_change(index, from, now);
+                }
+            }
         }
         IndexChange::Overflow => {
             eprintln!("filesystem watcher queue overflow — some events may have been lost");
@@ -2044,19 +2245,24 @@ fn apply_changes(
     roots: &[PathBuf],
 ) -> bool {
     let mut overflowed = false;
+    let mut applied = Applied::default();
     for chunk in changes.chunks(WATCH_APPLY_BATCH) {
-        let mut log = Vec::new();
         let mut overflows = 0;
         {
             let mut state = daemon.index.write();
+            let IndexState {
+                index,
+                pending_moves,
+                ..
+            } = &mut *state;
             for change in chunk {
-                if apply_change(&mut state.index, change, config, roots, &mut log) {
+                if apply_change(index, pending_moves, change, config, roots, &mut applied) {
                     overflows += 1;
                 }
             }
         }
         let mut st = daemon.status();
-        for line in log {
+        for line in applied.log.drain(..) {
             append_watcher_log(&mut st, line);
         }
         if overflows > 0 {
@@ -2182,7 +2388,7 @@ fn start_watcher(
                 let had_overflow = events
                     .iter()
                     .any(|event| matches!(event, WatchEvent::Overflow { .. }));
-                let changes = resolve_events(events, &scope, &mut watcher);
+                let changes = resolve_events(events, &scope, &watcher);
                 if had_overflow {
                     for root in &scope.roots {
                         if let Err(err) = watcher.watch(root) {

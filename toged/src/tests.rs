@@ -234,6 +234,8 @@ fn highlight_path_marks_multiple_terms() {
         date_modified: None,
         date_created: None,
         date_accessed: None,
+        recent_change: None,
+        run_count: None,
         attributes: None,
         content: Vec::new(),
         offset: 0,
@@ -269,6 +271,8 @@ fn highlight_path_leaves_non_matching_name_unchanged() {
         date_modified: None,
         date_created: None,
         date_accessed: None,
+        recent_change: None,
+        run_count: None,
         attributes: None,
         content: Vec::new(),
         offset: 0,
@@ -719,7 +723,7 @@ fn watcher_drops_events_in_excluded_folders_before_locking() {
             },
         ],
         &scope,
-        &mut NullWatcher,
+        &NullWatcher,
     );
     assert!(matches!(
         changes.as_slice(),
@@ -905,7 +909,7 @@ fn unprivileged_fanotify_fallback_uses_inotify_and_receives_live_events() {
     while Instant::now() < deadline {
         let events = initialized.watcher.poll_events().unwrap();
         if !events.is_empty() {
-            let changes = resolve_events(events, &scope, &mut initialized.watcher);
+            let changes = resolve_events(events, &scope, &initialized.watcher);
             let _ = apply_changes(&daemon, &changes, &config, &scope.roots);
             if daemon.index.read().index.id_by_path(&created_str).is_some() {
                 indexed = true;
@@ -1062,6 +1066,7 @@ fn folder_sizes_are_built_and_kept_current_when_enabled() {
         path: text(&added),
         is_dir: true,
         metadata: metadata_snapshot(&text(&added)),
+        with_contents: false,
     }];
     apply_changes(&daemon, &changes, &config, &config.roots);
     let size = |path: &Path| {
@@ -1168,4 +1173,470 @@ fn highlight_path_marks_regex_matches_and_path_filters() {
     assert_eq!(highlight(r"regex:\d+"), "/tmp/a*12*.txt");
     assert_eq!(highlight("path:tmp"), "/*tmp*/a12.txt");
     assert_eq!(highlight("tmp"), "/tmp/a12.txt");
+}
+
+/// An index with `paths` served by a ready daemon that keeps state in `state_dir`.
+fn daemon_with(paths: &[(&str, bool)], state_dir: &Path) -> Daemon {
+    let mut index = Index::new();
+    for (path, is_dir) in paths {
+        index.insert(path, *is_dir);
+    }
+    Daemon::new(index, DaemonStatus::Ready, "").with_run_history(state_dir)
+}
+
+fn changed(daemon: &Daemon, raw: &str) -> Vec<String> {
+    let mut paths = query_paths(&daemon.index, raw).unwrap().0;
+    paths.sort();
+    paths
+}
+
+#[test]
+fn live_events_record_recent_changes() {
+    let root = visible_tempdir();
+    let state = visible_tempdir();
+    let path = |name: &str| root.path().join(name).to_str().unwrap().to_owned();
+    let paths = |names: &[&str]| names.iter().map(|name| path(name)).collect::<Vec<_>>();
+    fs::create_dir_all(root.path().join("dir")).unwrap();
+    for name in ["dir/edited", "dir/quiet", "same", "gone"] {
+        fs::write(root.path().join(name), b"1").unwrap();
+    }
+    let config = Config {
+        roots: vec![root.path().to_path_buf()],
+        ..Config::default_config()
+    };
+    let daemon = Daemon::new(Index::new(), DaemonStatus::Ready, "").with_run_history(state.path());
+    let (index, _) = build_index(&config, &daemon);
+    replace_index(&daemon, index);
+    // The initial scan is not a change.
+    assert!(changed(&daemon, "rc:").is_empty());
+
+    let metadata = |name: &str| metadata_snapshot(&path(name));
+    let apply = |changes: &[IndexChange]| {
+        apply_changes(&daemon, changes, &config, &config.roots);
+    };
+    fs::create_dir(root.path().join("made")).unwrap();
+    fs::write(root.path().join("made/inside"), b"1").unwrap();
+    fs::remove_file(root.path().join("gone")).unwrap();
+    apply(&[
+        IndexChange::Create {
+            path: path("made"),
+            is_dir: true,
+            metadata: metadata("made"),
+            with_contents: true,
+        },
+        IndexChange::Modify {
+            path: path("dir/edited"),
+            metadata: metadata("dir/edited"),
+        },
+        IndexChange::Modify {
+            path: path("not-indexed"),
+            metadata: metadata("not-indexed"),
+        },
+        IndexChange::Modify {
+            path: path("gone"),
+            metadata: (0, 0, 0, 0),
+        },
+        IndexChange::Delete { path: path("gone") },
+    ]);
+    let expected = paths(&["dir/edited", "made", "made/inside"]);
+    for raw in ["rc:", "rc:today", "rc:last5mins"] {
+        assert_eq!(changed(&daemon, raw), expected, "{raw}");
+    }
+    assert!(changed(&daemon, "rc:yesterday").is_empty());
+
+    // Moving a folder changes the folder; its contents keep their times.
+    fs::rename(root.path().join("dir"), root.path().join("moved")).unwrap();
+    apply(&[IndexChange::Move {
+        from: path("dir"),
+        to: path("moved"),
+        is_dir: Some(true),
+        from_reused: None,
+    }]);
+    let expected = paths(&["made", "made/inside", "moved", "moved/edited"]);
+    assert_eq!(changed(&daemon, "rc:"), expected);
+
+    // A rebuilt index still knows them.
+    let (index, _) = build_index(&config, &daemon);
+    replace_index(&daemon, index);
+    assert_eq!(changed(&daemon, "rc:"), expected);
+}
+
+/// Stands in for fanotify, which reports everything in a new folder.
+struct WholeFilesystemWatcher;
+impl toge_core::sys::FsWatcher for WholeFilesystemWatcher {
+    fn watch(&mut self, _: &Path) -> io::Result<()> {
+        Ok(())
+    }
+    fn unwatch(&mut self, _: &Path) -> io::Result<()> {
+        Ok(())
+    }
+    fn poll_events(&mut self) -> io::Result<Vec<toge_core::sys::WatchEvent>> {
+        Ok(Vec::new())
+    }
+    fn reports_new_folder_contents(&self) -> bool {
+        true
+    }
+}
+
+/// A folder `dir` holding `edited`, changed at time 77, and `quiet`, with the
+/// daemon that indexes it.
+struct ChangedFolder {
+    root: tempfile::TempDir,
+    config: Config,
+    scope: WatchScope,
+    daemon: Daemon,
+}
+
+impl ChangedFolder {
+    fn new() -> Self {
+        let root = visible_tempdir();
+        fs::create_dir(root.path().join("dir")).unwrap();
+        fs::write(root.path().join("dir/edited"), b"1").unwrap();
+        fs::write(root.path().join("dir/quiet"), b"1").unwrap();
+        let config = Config {
+            roots: vec![root.path().to_path_buf()],
+            ..Config::default_config()
+        };
+        let nowhere = Path::new("/nonexistent");
+        let scope = WatchScope::new(&config.roots, index_excludes(&config), nowhere, nowhere);
+        let daemon = Daemon::new(Index::new(), DaemonStatus::Ready, "");
+        let (mut index, _) = build_index(&config, &daemon);
+        let edited = root.path().join("dir/edited");
+        let id = index.id_by_path(edited.to_str().unwrap()).unwrap();
+        index.record_change(id, 77);
+        replace_index(&daemon, index);
+        Self {
+            root,
+            config,
+            scope,
+            daemon,
+        }
+    }
+
+    fn path(&self, name: &str) -> String {
+        self.root.path().join(name).to_str().unwrap().to_owned()
+    }
+
+    fn rename(&self, from: &str, to: &str) -> toge_core::sys::WatchEvent {
+        fs::rename(self.path(from), self.path(to)).unwrap();
+        self.moved(from, to)
+    }
+
+    fn moved(&self, from: &str, to: &str) -> toge_core::sys::WatchEvent {
+        toge_core::sys::WatchEvent::Move {
+            from: self.path(from),
+            to: self.path(to),
+        }
+    }
+
+    fn apply(&self, events: Vec<toge_core::sys::WatchEvent>) {
+        let changes = resolve_events(events, &self.scope, &WholeFilesystemWatcher);
+        apply_changes(&self.daemon, &changes, &self.config, &self.scope.roots);
+    }
+
+    /// Every entry with its time, or 0 for one of just now.
+    fn times(&self) -> Vec<(String, Option<i64>)> {
+        let now = crate::current_unix_time();
+        let state = self.daemon.index.read();
+        let mut times: Vec<_> = state
+            .index
+            .iter()
+            .map(|entry| {
+                let time = entry.recent_change();
+                let path = entry.path().split_off(self.path("").len());
+                (
+                    path,
+                    time.map(|time| if now - time < 60 { 0 } else { time }),
+                )
+            })
+            .collect();
+        times.sort();
+        times
+    }
+
+    fn assert_times(&self, expected: &[(&str, Option<i64>)]) {
+        let expected: Vec<_> = expected
+            .iter()
+            .map(|&(path, time)| (path.to_owned(), time))
+            .collect();
+        assert_eq!(self.times(), expected);
+    }
+}
+
+const RENAMED: [(&str, Option<i64>); 3] = [
+    ("moved", Some(0)),
+    ("moved/edited", Some(77)),
+    ("moved/quiet", None),
+];
+
+/// Needs the capabilities for fanotify, and checks nothing without them.
+#[test]
+fn a_folder_renamed_under_fanotify_is_the_only_recent_change() {
+    use toge_core::sys::{FanotifyWatcher, FsWatcher, WatchEvent};
+    let folder = ChangedFolder::new();
+    let Ok(mut watcher) = FanotifyWatcher::new() else {
+        return;
+    };
+    if watcher.watch(folder.root.path()).is_err() {
+        return;
+    }
+    let expected = folder.rename("dir", "moved");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut seen = false;
+    while !seen && Instant::now() < deadline {
+        watcher.wait_for_events(Duration::from_millis(50)).unwrap();
+        let events: Vec<WatchEvent> = watcher.poll_events().unwrap();
+        seen = events.contains(&expected);
+        let changes = resolve_events(events, &folder.scope, &watcher);
+        apply_changes(
+            &folder.daemon,
+            &changes,
+            &folder.config,
+            &folder.scope.roots,
+        );
+    }
+    assert!(seen);
+    folder.assert_times(&RENAMED);
+}
+
+#[test]
+fn renamed_folders_keep_the_times_of_what_they_hold() {
+    use toge_core::sys::WatchEvent;
+    let folder = ChangedFolder::new();
+    let event = folder.rename("dir", "moved");
+    folder.apply(vec![event]);
+    folder.assert_times(&RENAMED);
+
+    // Renamed twice before the events are read.
+    let folder = ChangedFolder::new();
+    let events = vec![
+        folder.rename("dir", "between"),
+        folder.rename("between", "moved"),
+    ];
+    folder.apply(events);
+    folder.assert_times(&RENAMED);
+
+    // Renamed twice, with the two events arriving in separate watcher reads.
+    let folder = ChangedFolder::new();
+    let first = folder.rename("dir", "between");
+    let second = folder.rename("between", "moved");
+    folder.apply(vec![first]);
+    folder.apply(vec![second]);
+    folder.assert_times(&RENAMED);
+
+    // Renamed twice and the original folder name recreated before applying.
+    let folder = ChangedFolder::new();
+    let first = folder.rename("dir", "between");
+    let second = folder.rename("between", "moved");
+    fs::create_dir(folder.path("dir")).unwrap();
+    let recreated = WatchEvent::Create {
+        path: folder.path("dir"),
+        is_dir: true,
+    };
+    folder.apply(vec![first, second, recreated]);
+    folder.assert_times(&[
+        ("dir", Some(0)),
+        ("moved", Some(0)),
+        ("moved/edited", Some(77)),
+        ("moved/quiet", None),
+    ]);
+
+    // Same sequence split across separate watcher reads: recreated `dir` must not
+    // steal child timestamps before `between -> moved` arrives in the next read.
+    let folder = ChangedFolder::new();
+    let first = folder.rename("dir", "between");
+    let second = folder.rename("between", "moved");
+    fs::create_dir(folder.path("dir")).unwrap();
+    let recreated = WatchEvent::Create {
+        path: folder.path("dir"),
+        is_dir: true,
+    };
+    folder.apply(vec![first]);
+    folder.apply(vec![second, recreated]);
+    folder.assert_times(&[
+        ("dir", Some(0)),
+        ("moved", Some(0)),
+        ("moved/edited", Some(77)),
+        ("moved/quiet", None),
+    ]);
+
+    // Into a folder made just before, whose scan already finds it.
+    let folder = ChangedFolder::new();
+    fs::create_dir(folder.path("new")).unwrap();
+    let created = WatchEvent::Create {
+        path: folder.path("new"),
+        is_dir: true,
+    };
+    let event = folder.rename("dir", "new/dir");
+    folder.apply(vec![created, event]);
+    folder.assert_times(&[
+        ("new", Some(0)),
+        ("new/dir", Some(0)),
+        ("new/dir/edited", Some(77)),
+        ("new/dir/quiet", None),
+    ]);
+
+    // A file modified before the rename, named by where it is now.
+    let folder = ChangedFolder::new();
+    let event = folder.rename("dir", "moved");
+    let path = folder.path("moved/quiet");
+    folder.apply(vec![WatchEvent::Modify { path }, event]);
+    folder.assert_times(&[
+        ("moved", Some(0)),
+        ("moved/edited", Some(77)),
+        ("moved/quiet", Some(0)),
+    ]);
+
+    // Without knowing where it came from, only its contents' old times are lost.
+    let folder = ChangedFolder::new();
+    folder.rename("dir", "moved");
+    folder.apply(vec![
+        WatchEvent::Delete {
+            path: folder.path("dir"),
+        },
+        WatchEvent::MovedIn {
+            path: folder.path("moved"),
+            is_dir: true,
+        },
+    ]);
+    folder.assert_times(&[
+        ("moved", Some(0)),
+        ("moved/edited", None),
+        ("moved/quiet", None),
+    ]);
+}
+
+#[test]
+fn renames_the_kernel_merged_leave_the_index_as_the_disk() {
+    // dir -> moved -> dir -> moved, the last merged into the first.
+    let folder = ChangedFolder::new();
+    folder.rename("dir", "moved");
+    folder.apply(vec![
+        folder.moved("dir", "moved"),
+        folder.moved("moved", "dir"),
+    ]);
+    folder.assert_times(&RENAMED);
+
+    // Same merged sequence split across separate watcher reads.
+    let folder = ChangedFolder::new();
+    folder.rename("dir", "moved");
+    folder.apply(vec![folder.moved("dir", "moved")]);
+    folder.apply(vec![folder.moved("moved", "dir")]);
+    folder.assert_times(&RENAMED);
+
+    // A new file took the old name; its creation is merged into an earlier event.
+    let folder = ChangedFolder::new();
+    let event = folder.rename("dir/quiet", "dir/quiet.bak");
+    fs::write(folder.path("dir/quiet"), b"2").unwrap();
+    folder.apply(vec![event]);
+    folder.assert_times(&[
+        ("dir", None),
+        ("dir/edited", Some(77)),
+        ("dir/quiet", Some(0)),
+        ("dir/quiet.bak", Some(0)),
+    ]);
+
+    // Deleted after the rename, without an event of its own.
+    let folder = ChangedFolder::new();
+    let event = folder.rename("dir", "moved");
+    fs::remove_dir_all(folder.path("moved")).unwrap();
+    folder.apply(vec![event]);
+    folder.assert_times(&[]);
+
+    // Moved to a hidden destination that is gone before the read, while a
+    // recreated visible source already took the old name.
+    let folder = ChangedFolder::new();
+    fs::create_dir(folder.path(".cache")).unwrap();
+    let event = folder.rename("dir/quiet", ".cache/tmp");
+    fs::remove_file(folder.path(".cache/tmp")).unwrap();
+    fs::write(folder.path("dir/quiet"), b"2").unwrap();
+    folder.apply(vec![event]);
+    folder.assert_times(&[
+        ("dir", None),
+        ("dir/edited", Some(77)),
+        ("dir/quiet", Some(0)),
+    ]);
+
+    // A renamed link to a folder is still not a folder.
+    let folder = ChangedFolder::new();
+    std::os::unix::fs::symlink(folder.path("dir"), folder.path("link")).unwrap();
+    let event = folder.rename("link", "renamed");
+    folder.apply(vec![event]);
+    folder.assert_times(&[
+        ("dir", None),
+        ("dir/edited", Some(77)),
+        ("dir/quiet", None),
+        ("renamed", Some(0)),
+    ]);
+}
+
+#[test]
+fn a_run_history_that_cannot_be_saved_is_left_alone() {
+    use toge_core::run_history::FILE_NAME;
+    let state = visible_tempdir();
+    // Here a folder is in the way of the file.
+    let broken = visible_tempdir();
+    fs::create_dir(broken.path().join(FILE_NAME)).unwrap();
+    let entries = [("/r/a", false), ("/r/b", false)];
+    let daemon = daemon_with(&entries, state.path());
+    let config = Config::default_config();
+    let request =
+        |request: Request, dir: &Path| handle_request(request, dir, &config, &daemon, None);
+    let record = |path: &str| Request::RecordRun {
+        paths: vec![path.into()],
+    };
+    assert_eq!(request(record("/r/a"), state.path()), Response::Ok);
+    for failing in [Request::ClearRunHistory, record("/r/b")] {
+        let response = request(failing, broken.path());
+        assert!(matches!(response, Response::Error(_)), "{response:?}");
+        assert_eq!(changed(&daemon, "runcount:"), ["/r/a"]);
+    }
+    assert_eq!(request(record("/r/a"), state.path()), Response::Ok);
+    assert_eq!(changed(&daemon, "runcount:2"), ["/r/a"]);
+    let restarted = daemon_with(&entries, state.path());
+    assert_eq!(changed(&restarted, "runcount:"), ["/r/a"]);
+    assert_eq!(changed(&restarted, "runcount:2"), ["/r/a"]);
+}
+
+#[test]
+fn recorded_runs_are_searchable_persistent_and_clearable() {
+    use toge_core::run_history::FILE_NAME;
+    let state = visible_tempdir();
+    let entries = [("/r/a", false), ("/r/b", false), ("/r/dir", true)];
+    let daemon = daemon_with(&entries, state.path());
+    let config = Config::default_config();
+    let request = |daemon: &Daemon, request: Request| {
+        handle_request(request, state.path(), &config, daemon, None)
+    };
+    let record = |paths: &[&str]| Request::RecordRun {
+        paths: paths.iter().map(ToString::to_string).collect(),
+    };
+    assert_eq!(
+        request(
+            &daemon,
+            record(&["/r/b", "/r/dir", "relative", "/r/unindexed"])
+        ),
+        Response::Ok
+    );
+    assert_eq!(request(&daemon, record(&["/r/b"])), Response::Ok);
+    let ranked = |daemon: &Daemon, raw: &str| query_paths(&daemon.index, raw).unwrap().0;
+    let raw = "runcount:>0 sort:run-count-desc";
+    assert_eq!(ranked(&daemon, raw), ["/r/b", "/r/dir"]);
+    assert_eq!(ranked(&daemon, "runcount:>=2"), ["/r/b"]);
+    assert_eq!(ranked(&daemon, "runcount:0"), ["/r/a"]);
+    let file = state.path().join(FILE_NAME);
+    let mode = fs::metadata(&file).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+
+    // A restarted daemon reads the same counts, also for an index built later.
+    let restarted = daemon_with(&[], state.path());
+    let mut index = Index::new();
+    index.insert("/r/unindexed", false);
+    index.insert("/r/b", false);
+    replace_index(&restarted, index);
+    assert_eq!(ranked(&restarted, raw), ["/r/b", "/r/unindexed"]);
+
+    assert_eq!(request(&restarted, Request::ClearRunHistory), Response::Ok);
+    assert!(ranked(&restarted, raw).is_empty());
+    assert_eq!(fs::read_to_string(&file).unwrap(), "");
 }
