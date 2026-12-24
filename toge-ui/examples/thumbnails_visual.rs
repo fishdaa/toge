@@ -678,7 +678,7 @@ fn flow(output: &Path) -> Vec<Step> {
             all_decoded(ui);
             assert_eq!(ui.get_grid_first_visible(), 14);
             // The headings sort as those of the list do.
-            click(ui, 70.0, ui.get_grid_top() - 15.0);
+            click(ui, 105.0, ui.get_grid_top() - 15.0);
             assert_eq!(ui.get_sort_column(), 0);
         }),
         step(700, move |ui| {

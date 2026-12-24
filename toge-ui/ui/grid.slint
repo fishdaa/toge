@@ -2,7 +2,6 @@ import { ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { Thumbnail } from "types.slint";
 import { FileIcon, TextButton } from "components.slint";
-import { HeaderCell } from "results.slint";
 
 component Tile inherits Rectangle {
     in property <string> name;
@@ -202,28 +201,41 @@ export component ResultsGrid {
             height: root.header-height;
             clip: true;
             background: Theme.surface;
-            // The table's headings, as far as they fit, with room for the arrow.
+            // Compact sort pills instead of table column headers.
             HorizontalLayout {
-                x: 0px; width: parent.width - sizes.width - 14px;
+                x: 10px; y: 4px;
+                width: max(0px, parent.width - sizes.width - 24px);
+                height: 22px;
+                spacing: 4px;
                 alignment: start;
-                if self.width >= 80px: HeaderCell {
-                    width: 80px; title: "Name"; resizable: false;
-                    sorted: root.sort-column == 0; ascending: root.sort-ascending;
+                if self.width >= 110px: Text {
+                    text: "Sort:";
+                    font-size: 11px;
+                    color: Theme.text-secondary;
+                    vertical-alignment: center;
+                }
+                if self.width >= 110px: TextButton {
+                    text: root.sort-column == 0 ? (root.sort-ascending ? "Name ▲" : "Name ▼") : "Name";
+                    accessible-name: "Sort by name";
+                    active: root.sort-column == 0;
                     clicked => { root.toggle-sort(0); }
                 }
-                if self.width >= 324px: HeaderCell {
-                    width: 72px; title: "Path"; resizable: false;
-                    sorted: root.sort-column == 1; ascending: root.sort-ascending;
+                if self.width >= 310px: TextButton {
+                    text: root.sort-column == 1 ? (root.sort-ascending ? "Path ▲" : "Path ▼") : "Path";
+                    accessible-name: "Sort by path";
+                    active: root.sort-column == 1;
                     clicked => { root.toggle-sort(1); }
                 }
-                if self.width >= 152px: HeaderCell {
-                    width: 72px; title: "Size"; resizable: false;
-                    sorted: root.sort-column == 2; ascending: root.sort-ascending;
+                if self.width >= 175px: TextButton {
+                    text: root.sort-column == 2 ? (root.sort-ascending ? "Size ▲" : "Size ▼") : "Size";
+                    accessible-name: "Sort by size";
+                    active: root.sort-column == 2;
                     clicked => { root.toggle-sort(2); }
                 }
-                if self.width >= 252px: HeaderCell {
-                    width: 100px; title: "Modified"; resizable: false;
-                    sorted: root.sort-column == 3; ascending: root.sort-ascending;
+                if self.width >= 255px: TextButton {
+                    text: root.sort-column == 3 ? (root.sort-ascending ? "Modified ▲" : "Modified ▼") : "Modified";
+                    accessible-name: "Sort by modified date";
+                    active: root.sort-column == 3;
                     clicked => { root.toggle-sort(3); }
                 }
             }
