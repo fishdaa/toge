@@ -501,7 +501,7 @@ fn saved(id: &str) -> String {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Positions in the 760 x 580 Options window.
-    const SHORTCUTS_TAB: (f32, f32) = (80.0, 105.0);
+    const SHORTCUTS_TAB: (f32, f32) = (80.0, 143.0);
     const RESET: (f32, f32) = (688.0, 44.0);
     const RECORD_FOCUS_SEARCH: (f32, f32) = (615.0, 138.0);
     const RECORD_COPY: (f32, f32) = (615.0, 418.0);
