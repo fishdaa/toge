@@ -114,6 +114,10 @@ const CLEAR_RUNS: (f32, f32) = (250.0, 443.0);
 const HOME_MODE: (f32, f32) = (370.0, 407.0);
 /// The button that starts a new filter.
 const NEW_FILTER: (f32, f32) = (690.0, 42.0);
+/// Edit of the first filter, and the buttons of both while it is being edited.
+const EDIT_FIRST: (f32, f32) = (620.0, 157.0);
+const DELETE_WHILE_EDITING: (f32, f32) = (694.0, 415.0);
+const EDIT_WHILE_EDITING: (f32, f32) = (620.0, 460.0);
 /// The filters on the rail of the main window.
 const FILTERS: (f32, f32) = (18.0, 95.0);
 /// The query syntax help on the rail of the main window.
@@ -848,6 +852,108 @@ fn home_search() -> Vec<Step> {
     ]
 }
 
+/// More filters than fit, one of them of plain words, written by another program
+/// while the windows are open. Then the editor, which guards its draft.
+fn many_filters() -> Vec<Step> {
+    use std::fmt::Write as _;
+    let backup = || toge_core::filters::path().with_extension("bak");
+    let pills = |stage: &Stage| -> Vec<String> {
+        let pills = stage.app.get_filter_pills();
+        pills.iter().map(|pill| pill.value.to_string()).collect()
+    };
+    let mut steps = vec![step(300, move |stage| {
+        let path = toge_core::filters::path();
+        std::fs::copy(&path, backup()).unwrap();
+        let mut text = std::fs::read_to_string(&path).unwrap();
+        for number in 1..=17 {
+            let _ = writeln!(
+                text,
+                "[[filter]]\nname = \"Project {number}\"\nquery = \"path:p{number}\""
+            );
+        }
+        text += "[[filter]]\nname = \"Quarterly\"\nquery = \"quarterly report\"\n";
+        std::fs::write(&path, text).unwrap();
+        offscreen::activate(MAIN, OPTIONS_SIZE);
+        type_text(stage.app.window(), "documents");
+        click(stage.app.window(), FILTERS.0, FILTERS.1);
+        assert_eq!(stage.app.get_custom_filters().row_count(), 20);
+    })];
+    // The list follows the highlighted choice to its end.
+    let to_the_end = |stage: &Stage| {
+        for _ in 0..29 {
+            key(stage.app.window(), Key::DownArrow);
+        }
+    };
+    steps.extend((0..29).map(|_| step(90, |stage| key(stage.app.window(), Key::DownArrow))));
+    steps.extend([
+        step(500, |stage| {
+            stage.save("main-filter-menu-end-dark");
+            preferences::apply_theme(&stage.app, preferences::Theme::Light);
+            stage.save("main-filter-menu-end-light");
+            preferences::apply_theme(&stage.app, preferences::Theme::Dark);
+            key(stage.app.window(), Key::Return);
+            assert_eq!(stage.app.get_query_text(), "documents quarterly report");
+        }),
+        step(900, move |stage| {
+            assert_eq!(pills(stage), ["Quarterly"]);
+            stage.save("main-filter-plain-pill-dark");
+            click(stage.app.window(), FILTERS.0, FILTERS.1);
+        }),
+        step(300, to_the_end),
+        step(700, move |stage| {
+            stage.save("main-filter-menu-active-dark");
+            key(stage.app.window(), Key::Return);
+            assert_eq!(stage.app.get_query_text(), "documents");
+            assert!(pills(stage).is_empty());
+        }),
+        step(700, |stage| {
+            stage.app.invoke_clear_search();
+            type_text(stage.app.window(), "ui:theme");
+        }),
+        step(700, move |stage| {
+            stage.app.invoke_search_option("regex".into(), true);
+            assert_eq!(stage.app.get_query_text(), "ui: regex: theme");
+            assert_eq!(pills(stage), ["Interface code"]);
+        }),
+        step(900, |stage| {
+            assert_eq!(worker::results(&stage.app).total(), 1);
+            stage.save("main-filter-regex-dark");
+            stage.app.invoke_clear_search();
+        }),
+        step(500, move |stage| {
+            std::fs::rename(backup(), toge_core::filters::path()).unwrap();
+            windows::refresh_filters();
+            stage.options.invoke_show_filters();
+            // This window was made for the test, so it reads the file by itself.
+            options_search::show_filters(&stage.options);
+            offscreen::activate(OPTIONS, OPTIONS_SIZE);
+        }),
+        step(700, |stage| {
+            click(stage.options.window(), EDIT_FIRST.0, EDIT_FIRST.1);
+            assert_eq!(stage.options.get_filter_replaces(), "Interface code");
+        }),
+        step(900, |stage| {
+            stage.save("options-filters-editing-dark");
+            // Neither another draft nor deleting the filter it belongs to.
+            let window = stage.options.window();
+            click(window, DELETE_WHILE_EDITING.0, DELETE_WHILE_EDITING.1);
+            click(window, EDIT_WHILE_EDITING.0, EDIT_WHILE_EDITING.1);
+            assert_eq!(stage.options.get_filter_replaces(), "Interface code");
+            assert_eq!(filters::current().filters.len(), 2);
+            stage.options.invoke_new_filter("ext:md".into());
+            assert_eq!(stage.options.get_filter_name(), "Interface code");
+            assert_ne!(stage.options.get_error_message(), "");
+        }),
+        step(900, |stage| {
+            stage.save("options-filters-draft-kept-dark");
+            stage.options.set_editing_filter(false);
+            stage.options.set_error_message("".into());
+        }),
+        step(300, |stage| stage.page(0)),
+    ]);
+    steps
+}
+
 /// The syntax help, and the filters it explains, in the main window.
 fn activity_search(theme: &'static str) -> Vec<Step> {
     let search = |raw: &'static str| {
@@ -895,6 +1001,7 @@ fn steps() -> Vec<Step> {
     steps.extend(new_filters());
     steps.extend(use_filters());
     steps.extend(home_search());
+    steps.extend(many_filters());
     steps.extend(activity_search("dark"));
     steps.extend(pages("dark"));
     steps.extend([

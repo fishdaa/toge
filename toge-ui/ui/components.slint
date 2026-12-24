@@ -96,9 +96,21 @@ export component RailPopover inherits Rectangle {
     drop-shadow-color: #40000000;
     accessible-role: groupbox;
     accessible-label: root.title;
+    // Scroll no further than needed to show what lies at `top` in the window.
+    public function reveal(top: length, height: length) {
+        // Room for an outline, and a hint of what comes next.
+        let start = scroll.absolute-position.y + 8px;
+        let end = scroll.absolute-position.y + scroll.visible-height - 8px;
+        if (top < start) {
+            scroll.viewport-y = min(0px, scroll.viewport-y + start - top);
+        } else if (top + height > end) {
+            scroll.viewport-y = max(min(0px, scroll.visible-height - scroll.viewport-height),
+                scroll.viewport-y + end - top - height);
+        }
+    }
     // Swallow clicks inside the popover so the backdrop doesn't dismiss it.
     TouchArea { }
-    ScrollView {
+    scroll := ScrollView {
         viewport-width: self.visible-width;
         viewport-height: content.preferred-height;
         content := VerticalLayout {

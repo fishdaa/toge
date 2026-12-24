@@ -45,10 +45,8 @@ fn usage() {
     println!("  runcount:>0           Opened from toge-ui before; sort with --sort run-count");
     println!("  dupe:                 Matches that share their name with another match");
     println!("  sizedupe:             Files that share their size with another match");
-    println!(
-        "  rust:parser           Your own filter with the macro rust, and a term. Filters are"
-    );
-    println!("                        kept in ~/.config/toge/filters.toml; edit them in toge-ui");
+    println!("  rust:parser           Your own filter with the macro rust, and a term");
+    println!("                        (edit in toge-ui or ~/.config/toge/filters.toml)");
     println!();
     println!("Output:");
     println!("  --json                JSON Lines output (one object per result or status)");

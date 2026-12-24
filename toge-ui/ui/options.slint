@@ -36,6 +36,7 @@ component FolderRow {
 // One of the user's own filters.
 component FilterRow {
     in property <CustomFilterEntry> filter;
+    in property <bool> enabled: true;
     callback edited();
     callback removed();
     HorizontalLayout {
@@ -78,6 +79,7 @@ component FilterRow {
             y: (parent.height - self.height) / 2;
             text: "Edit";
             width: 60px;
+            enabled: root.enabled;
             accessible-label: "Edit filter " + root.filter.name;
             clicked => { root.edited(); }
         }
@@ -85,6 +87,7 @@ component FilterRow {
             y: (parent.height - self.height) / 2;
             text: "Delete";
             width: 68px;
+            enabled: root.enabled;
             accessible-label: "Delete filter " + root.filter.name;
             clicked => { root.removed(); }
         }
@@ -247,7 +250,13 @@ export component OptionsWindow inherits Window {
         root.error-message = "";
         root.editing-filter = true;
     }
-    public function new-filter(query: string) { root.edit-filter("", "", "", query); }
+    public function new-filter(query: string) {
+        if (root.editing-filter) {
+            root.error-message = "Save or cancel the filter you are editing first.";
+            return;
+        }
+        root.edit-filter("", "", "", query);
+    }
     recorder := FocusScope {
         width: 100%; height: 100%;
         capture-key-pressed(event) => {
@@ -699,6 +708,8 @@ export component OptionsWindow inherits Window {
                                 if root.custom-filters.length == 0: HintText { text: "None yet. Create one here, or type a search and choose Save search in the Filters menu."; }
                                 for filter in root.custom-filters: FilterRow {
                                     filter: filter;
+                                    // Editing another one would discard the draft.
+                                    enabled: !root.editing-filter;
                                     edited => { root.edit-filter(filter.name, filter.name, filter.macro-name, filter.query); }
                                     removed => { root.delete-filter(filter.name); }
                                 }

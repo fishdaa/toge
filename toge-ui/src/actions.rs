@@ -1,5 +1,6 @@
 use crate::client::RUN_RECORDER;
 use crate::portal::SaveOutcome;
+use crate::worker::Mailbox;
 use clipboard_rs::{Clipboard, ClipboardContent, ClipboardContext};
 use slint::ComponentHandle;
 use std::cell::RefCell;
@@ -424,14 +425,19 @@ fn delete_summary(paths: &[PathBuf]) -> String {
 
 /// Ask the desktop where to save, then export there. The session thread is not
 /// kept waiting, so the results stay usable while the file chooser is open.
-fn choose_export(ui: &crate::AppWindow, format: crate::export::Format, choosing: &Arc<AtomicBool>) {
+fn choose_export(
+    ui: &crate::AppWindow,
+    mailbox: &Arc<Mailbox>,
+    format: crate::export::Format,
+    choosing: &Arc<AtomicBool>,
+) {
     if choosing.swap(true, Ordering::AcqRel) {
         ui.invoke_show_notice("A file chooser for an export is already open".into());
         return;
     }
     ui.invoke_show_notice("Choose where to save the export…".into());
-    let query = ui.get_query_text();
-    let choosing = choosing.clone();
+    let search = mailbox.generation();
+    let (choosing, mailbox) = (choosing.clone(), mailbox.clone());
     let weak = ui.as_weak();
     std::thread::spawn(move || {
         let folder = crate::export::directory();
@@ -439,19 +445,21 @@ fn choose_export(ui: &crate::AppWindow, format: crate::export::Format, choosing:
         let outcome = crate::portal::choose_save_path(&name, &folder);
         choosing.store(false, Ordering::Release);
         let _ = weak.upgrade_in_event_loop(move |ui| {
-            finish_export(&ui, outcome, folder, format, &query);
+            finish_export(&ui, &mailbox, search, outcome, folder, format);
         });
     });
 }
 
 /// Start the export that the file chooser's `outcome` asks for. The file goes to
-/// `folder` only when the desktop has no file chooser.
+/// `folder` only when the desktop has no file chooser. `search` is the generation
+/// of the search whose results were to be exported.
 fn finish_export(
     ui: &crate::AppWindow,
+    mailbox: &Mailbox,
+    search: u64,
     outcome: SaveOutcome,
     folder: PathBuf,
     format: crate::export::Format,
-    query: &str,
 ) {
     let destination = match outcome {
         SaveOutcome::Chosen(path) => crate::export::Destination::File(path),
@@ -464,7 +472,9 @@ fn finish_export(
             crate::export::Destination::Folder(folder)
         }
     };
-    if ui.get_query_text() != query {
+    // The same text can list something else by now: the home search or a custom
+    // filter may have changed.
+    if !mailbox.current(search) {
         ui.invoke_show_notice("The search changed — export the results again".into());
         return;
     }
@@ -484,7 +494,7 @@ fn finish_export(
     );
 }
 
-pub fn connect(ui: &crate::AppWindow) {
+pub fn connect(ui: &crate::AppWindow, mailbox: &Arc<Mailbox>) {
     crate::properties::connect(ui);
     crate::rename::connect(ui);
     let pending_deletes = Arc::new(Mutex::new(HashSet::<PathBuf>::new()));
@@ -504,11 +514,11 @@ pub fn connect(ui: &crate::AppWindow) {
             remove(&ui, paths, true, &pending);
         }
     });
-    let weak = ui.as_weak();
+    let (weak, mailbox) = (ui.as_weak(), mailbox.clone());
     let choosing = Arc::new(AtomicBool::new(false));
     ui.on_export_results(move |format| {
         if let (Some(ui), Some(format)) = (weak.upgrade(), crate::export::Format::parse(&format)) {
-            choose_export(&ui, format, &choosing);
+            choose_export(&ui, &mailbox, format, &choosing);
         }
     });
     let weak = ui.as_weak();
@@ -823,9 +833,13 @@ mod tests {
         };
         crate::worker::results(&ui).attach(send, state);
         let dir = tempfile::tempdir().unwrap();
+        let mailbox = Mailbox::default();
+        mailbox.submit("ext:rs".into(), None, true);
+        let search = mailbox.generation();
         let exported = |outcome| {
             while receive.try_recv().is_ok() {}
-            finish_export(&ui, outcome, dir.path().into(), Format::Csv, "");
+            let folder = dir.path().into();
+            finish_export(&ui, &mailbox, search, outcome, folder, Format::Csv);
             receive.try_iter().find_map(|command| match command {
                 Command::Export { destination, .. } => Some(destination),
                 _ => None,
@@ -845,6 +859,18 @@ mod tests {
             Some(Destination::Folder(dir.path().into()))
         );
         assert_eq!(ui.get_notice(), "Exporting…");
+
+        // Another home search takes over while the chooser is open. The search
+        // field is empty before and after, and the new session is attached.
+        mailbox.submit(String::new(), None, true);
+        assert_eq!(ui.get_query_text(), "");
+        let file = dir.path().join("late.csv");
+        assert_eq!(exported(SaveOutcome::Chosen(file)), None);
+        assert!(ui.get_notice().contains("search changed"));
+        // Or the window stops listing anything.
+        let search = mailbox.generation();
+        mailbox.cancel();
+        assert!(!mailbox.current(search));
     }
     #[test]
     fn clipboard_files_escape_special_characters_and_preserve_cut_intent() {

@@ -97,6 +97,11 @@ impl Mailbox {
     pub fn closed(&self) -> bool {
         self.state.lock().unwrap().closed
     }
+    /// Identifies the current search until another one, even for the same text,
+    /// replaces it. See [`Self::current`].
+    pub fn generation(&self) -> u64 {
+        self.state.lock().unwrap().generation
+    }
     pub fn current(&self, id: u64) -> bool {
         let s = self.state.lock().unwrap();
         !s.closed && s.generation == id

@@ -46,8 +46,8 @@ Search text may contain filters, for example:
   runcount:>0           Opened from toge-ui before; sort with --sort run-count
   dupe:                 Matches that share their name with another match
   sizedupe:             Files that share their size with another match
-  rust:parser           Your own filter with the macro rust, and a term. Filters are
-                        kept in ~/.config/toge/filters.toml; edit them in toge-ui
+  rust:parser           Your own filter with the macro rust, and a term
+                        (edit in toge-ui or ~/.config/toge/filters.toml)
 
 Output:
   --json                JSON Lines output (one object per result or status)

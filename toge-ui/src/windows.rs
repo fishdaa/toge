@@ -4,7 +4,8 @@ use crate::diagnostics::{self, Snapshot};
 use crate::home::{self, Plan};
 use crate::instance::Request;
 use crate::{
-    AboutWindow, AppWindow, OptionsWindow, options_search, preferences, settings, shortcuts, worker,
+    AboutWindow, AppWindow, OptionsWindow, options_search, preferences, search_controls, settings,
+    shortcuts, worker,
 };
 use slint::ComponentHandle;
 use std::cell::RefCell;
@@ -21,6 +22,7 @@ struct Entry {
     id: u64,
     ui: AppWindow,
     mailbox: Arc<worker::Mailbox>,
+    controls: Rc<search_controls::Controls>,
 }
 
 #[derive(Default)]
@@ -124,8 +126,8 @@ pub fn open() -> Result<AppWindow, slint::PlatformError> {
     if GRANTING_LIVE_UPDATES.load(Ordering::Relaxed) {
         ui.set_watcher_granting(true);
     }
-    crate::search_controls::connect(&ui);
-    let assist = crate::search_assist::connect(&ui);
+    let controls = search_controls::connect(&ui);
+    let assist = crate::search_assist::connect(&ui, controls.clone());
     crate::preview::connect(&ui);
     let id = APP.with_borrow_mut(|app| {
         app.next_id += 1;
@@ -148,11 +150,11 @@ pub fn open() -> Result<AppWindow, slint::PlatformError> {
     for immediate in [false, true] {
         let m = mailbox.clone();
         let weak = ui.as_weak();
-        let assist = assist.clone();
+        let (assist, controls) = (assist.clone(), controls.clone());
         let callback = move |text: slint::SharedString| {
             if let Some(ui) = weak.upgrade() {
                 search(&ui, &m, &text, immediate);
-                crate::search_controls::sync(&ui, &text);
+                controls.sync(&ui, &text);
                 assist.query_changed(&ui, &text, immediate);
                 ui.set_notice("".into());
             }
@@ -181,12 +183,12 @@ pub fn open() -> Result<AppWindow, slint::PlatformError> {
             }
         }
     });
-    crate::actions::connect(&ui);
+    crate::actions::connect(&ui, &mailbox);
     ui.show()?;
     let wake_daemon = preference_state().borrow().home.plan("") == Plan::Nothing;
     worker::start(mailbox.clone(), ui.as_weak(), wake_daemon);
     search(&ui, &mailbox, "", true);
-    crate::search_controls::sync(&ui, "");
+    controls.sync(&ui, "");
     APP.with_borrow_mut(|app| {
         app.windows.insert(
             0,
@@ -194,6 +196,7 @@ pub fn open() -> Result<AppWindow, slint::PlatformError> {
                 id,
                 ui: ui.clone_strong(),
                 mailbox,
+                controls,
             },
         );
     });
@@ -203,7 +206,7 @@ pub fn open() -> Result<AppWindow, slint::PlatformError> {
 /// Search for `text`, or do what is set for an empty search. Whatever the window
 /// searched for before no longer changes it.
 fn search(ui: &AppWindow, mailbox: &worker::Mailbox, text: &str, immediate: bool) {
-    crate::filters::refresh();
+    refresh_filters();
     let plan = preference_state().borrow().home.plan(text);
     let table = mailbox.sort().unwrap_or((-1, true));
     let (column, ascending) = match &plan {
@@ -378,7 +381,8 @@ fn refresh_options_state(ui: &OptionsWindow) {
     ui.set_hide_on_open(hide_on_open());
     ui.set_run_history_enabled(run_history_enabled());
     ui.set_run_history_message("".into());
-    options_search::show(ui, &preference_state().borrow().home);
+    let home = preference_state().borrow().home.clone();
+    options_search::show(ui, &home);
     ui.set_autostart_enabled(settings::autostart_enabled(&settings::xdg_config_home()));
     match settings::load_config(&settings::config_path()) {
         Ok(config) => apply_config_to_options(ui, &config),
@@ -533,25 +537,35 @@ fn trigger_reindex(ui: &OptionsWindow, config_changed: bool, folder_tab: bool) {
 
 /// Run every open window's search again.
 fn resubmit_searches() {
-    for (ui, mailbox) in search_windows() {
+    for (ui, mailbox, _) in search_windows() {
         search(&ui, &mailbox, &ui.get_query_text(), true);
     }
 }
 
 /// Searching calls back into this module, so it must not happen while the
 /// list of windows is borrowed.
-fn search_windows() -> Vec<(AppWindow, Arc<worker::Mailbox>)> {
+fn search_windows() -> Vec<(
+    AppWindow,
+    Arc<worker::Mailbox>,
+    Rc<search_controls::Controls>,
+)> {
     APP.with_borrow(|app| {
         app.windows
             .iter()
-            .map(|entry| (entry.ui.clone_strong(), entry.mailbox.clone()))
+            .map(|entry| {
+                (
+                    entry.ui.clone_strong(),
+                    entry.mailbox.clone(),
+                    entry.controls.clone(),
+                )
+            })
             .collect()
     })
 }
 
 /// Apply a changed home search to the windows that show it.
 pub fn home_changed() {
-    for (ui, mailbox) in search_windows() {
+    for (ui, mailbox, _) in search_windows() {
         let text = ui.get_query_text();
         if home::is_empty(&text) {
             search(&ui, &mailbox, &text, true);
@@ -559,17 +573,31 @@ pub fn home_changed() {
     }
 }
 
-/// Apply changed custom filters to every window.
-pub fn filters_changed() {
-    crate::filters::refresh();
-    for (ui, mailbox) in search_windows() {
+/// Read the custom filters again if their file changed. Everything that lists
+/// them then shows the new ones, and the searches they change run again.
+pub fn refresh_filters() {
+    let before = crate::filters::current();
+    let after = crate::filters::refresh();
+    if before == after {
+        return;
+    }
+    let options = APP.with_borrow(|app| {
+        app.options
+            .as_ref()
+            .map(slint::ComponentHandle::clone_strong)
+    });
+    if let Some(options) = options {
+        options_search::show_filters(&options);
+    }
+    for (ui, mailbox, controls) in search_windows() {
         let text = ui.get_query_text();
-        crate::search_controls::sync(&ui, &text);
+        controls.sync(&ui, &text);
         let plan = preference_state().borrow().home.plan(&text);
-        if let Plan::Search { text: planned, .. } = plan
-            && toge_core::filters::may_use_macros(&planned)
-        {
-            search(&ui, &mailbox, &text, true);
+        if let Plan::Search { text: planned, .. } = plan {
+            let expanded = |filters| toge_core::filters::expand(&planned, filters);
+            if expanded(&before.filters) != expanded(&after.filters) {
+                search(&ui, &mailbox, &text, true);
+            }
         }
     }
 }
@@ -1172,4 +1200,92 @@ fn apply_shortcuts(
     show_shortcuts(ui, &updated);
     *state.borrow_mut() = updated;
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::filters::testing::Store;
+    use slint::Model;
+
+    #[test]
+    fn a_changed_filters_file_reaches_every_list_and_search_that_uses_it() {
+        crate::preview::headless_window(900, 580);
+        let (rust, other) = (("Rust", "rust", "ext:rs"), ("Other", "other", "ext:md"));
+        let store = Store::new(&[rust, other]);
+        let state = preferences::UiState {
+            home: home::HomeSearch {
+                mode: home::HomeMode::CustomQuery,
+                query: "other:".into(),
+                ..home::HomeSearch::default()
+            },
+            ..preferences::UiState::default()
+        };
+        // Windows without workers, so their searches stay where they are.
+        let window = |id, text: &str| {
+            let ui = AppWindow::new().unwrap();
+            ui.set_rows(slint::ModelRc::new(crate::model::Results::default()));
+            let entry = Entry {
+                id,
+                mailbox: Arc::default(),
+                controls: search_controls::connect(&ui),
+                ui,
+            };
+            entry.ui.set_query_text(text.into());
+            entry.controls.sync(&entry.ui, text);
+            entry
+        };
+        let options = OptionsWindow::new().unwrap();
+        options_search::show_filters(&options);
+        APP.with_borrow_mut(|app| {
+            app.preferences = Some(Rc::new(RefCell::new(state)));
+            app.windows = vec![window(1, "rust:parser"), window(2, "report"), window(3, "")];
+            app.options = Some(options.clone_strong());
+        });
+        let searches = || -> Vec<_> {
+            search_windows()
+                .iter()
+                .map(|(_, mailbox, _)| mailbox.generation())
+                .collect()
+        };
+        refresh_filters();
+        assert_eq!(searches(), [0, 0, 0]);
+
+        // Only a new order: the lists follow, and no search changes.
+        store.write(&[other, rust]);
+        let windows = search_windows();
+        windows[1].0.invoke_filters_requested();
+        for (ui, ..) in &windows {
+            assert_eq!(ui.get_custom_filters().row_data(0).unwrap().name, "Other");
+        }
+        assert_eq!(
+            options.get_custom_filters().row_data(0).unwrap().name,
+            "Other"
+        );
+        assert_eq!(
+            options.get_home_filter_names().row_data(1).unwrap(),
+            "Other"
+        );
+        assert_eq!(searches(), [0, 0, 0]);
+
+        // Opening the list in one window runs the search of another one again.
+        store.write(&[other, ("Rust", "rust", "ext:rs;toml")]);
+        windows[1].0.invoke_filters_requested();
+        assert_eq!(searches(), [1, 0, 0]);
+        // An export that was started before must not take the new results.
+        assert!(!windows[0].1.current(0));
+
+        // So does typing. The home search uses a filter too.
+        store.write(&[("Other", "other", "ext:txt")]);
+        search(&windows[1].0, &windows[1].1, "report", true);
+        assert_eq!(searches(), [2, 1, 1]);
+        assert_eq!(windows[0].0.get_filter_pills().row_count(), 0);
+
+        // Another home search leaves the text empty, but is another search.
+        preference_state().borrow_mut().home.mode = home::HomeMode::ShowAll;
+        home_changed();
+        assert_eq!(windows[2].0.get_query_text(), "");
+        assert_eq!(searches(), [2, 1, 2]);
+        APP.with_borrow_mut(|app| *app = App::default());
+    }
 }

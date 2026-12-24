@@ -26,7 +26,8 @@ def workspace_version():
 def usage_lines(source):
     """Lines printed by a crate's `fn usage()`, without blank lines."""
     body = re.search(r"fn usage\(\) \{\n(.*?)\n\}", source.read_text(), re.S).group(1)
-    return [line for line in re.findall(r'println!\("(.*)"\);', body) if line.strip()]
+    # rustfmt puts the text of a long line on a line of its own.
+    return [line for line in re.findall(r'println!\(\s*"(.*)",?\s*\);', body) if line.strip()]
 
 
 def readme_cli_block(readme):

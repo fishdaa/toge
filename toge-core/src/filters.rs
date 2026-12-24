@@ -326,8 +326,8 @@ fn save(path: &Path, filters: Vec<CustomFilter>) -> Result<Vec<CustomFilter>, Sa
     Ok(filters)
 }
 
-/// Save `filter` in place of the one named `replaces`, or as a new one.
-/// Returns all filters.
+/// Save `filter` in place of the one named `replaces`, which must still exist, or
+/// as a new one. Returns all filters.
 pub fn save_filter(
     path: &Path,
     replaces: Option<&str>,
@@ -335,12 +335,20 @@ pub fn save_filter(
 ) -> Result<Vec<CustomFilter>, SaveError> {
     let mut filters = editable(path)?;
     let filter = tidy(filter);
+    let replaced = match replaces {
+        // Adding it instead would bring back a filter that was deleted.
+        Some(name) => Some(position(&filters, name).ok_or_else(|| {
+            SaveError::Refused(format!(
+                "“{name}” no longer exists. Save again to add this as a new filter."
+            ))
+        })?),
+        None => None,
+    };
     let problems = check(&filters, replaces, &filter);
     if !problems.is_empty() {
         return Err(SaveError::Invalid(problems));
     }
-    let position = replaces.and_then(|name| position(&filters, name));
-    if let Some(index) = position {
+    if let Some(index) = replaced {
         let old = filters[index].clone();
         if old.macro_name != filter.macro_name {
             refuse_if_used(&filters, &old)?;

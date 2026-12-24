@@ -294,6 +294,26 @@ fn editing_keeps_the_place_and_never_breaks_other_filters() {
 }
 
 #[test]
+fn an_edit_of_a_deleted_filter_does_not_bring_it_back() {
+    let (_dir, path) = store();
+    save_filter(&path, None, &filter("Rust", "rust", "ext:rs")).unwrap();
+    save_filter(&path, None, &filter("Work", "work", "path:dev")).unwrap();
+    remove_filter(&path, "Rust").unwrap();
+    let before = fs::read(&path).unwrap();
+    // Neither under its old name nor under a new one.
+    for name in ["Rust", "Renamed"] {
+        let edit = filter(name, "rust", "ext:rs;toml");
+        match save_filter(&path, Some("Rust"), &edit) {
+            Err(SaveError::Refused(message)) => {
+                assert!(message.contains("“Rust” no longer exists"), "{message}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(fs::read(&path).unwrap(), before);
+}
+
+#[test]
 fn an_edit_that_nests_other_filters_too_deep_is_refused() {
     let (_dir, path) = store();
     for n in 0..8 {

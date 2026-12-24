@@ -19,6 +19,7 @@ pub struct Assist {
     suggestions: RefCell<Vec<completion::Completion>>,
     /// The text is being replaced by this module rather than typed.
     replacing: Cell<bool>,
+    controls: Rc<crate::search_controls::Controls>,
 }
 
 fn record(query: &str, replaces: Option<&str>) -> bool {
@@ -116,6 +117,7 @@ impl Assist {
     /// Put a query in the search field and run it.
     fn replace(&self, ui: &AppWindow, text: &str) {
         self.replacing.set(true);
+        self.controls.forget();
         ui.set_query_text(text.into());
         ui.invoke_query_edited(text.into());
         self.replacing.set(false);
@@ -139,7 +141,7 @@ impl Assist {
     }
 }
 
-pub fn connect(ui: &AppWindow) -> Rc<Assist> {
+pub fn connect(ui: &AppWindow, controls: Rc<crate::search_controls::Controls>) -> Rc<Assist> {
     let assist = Rc::new(Assist {
         walk: RefCell::default(),
         settle: slint::Timer::default(),
@@ -147,6 +149,7 @@ pub fn connect(ui: &AppWindow) -> Rc<Assist> {
         text: RefCell::default(),
         suggestions: RefCell::default(),
         replacing: Cell::new(false),
+        controls,
     });
     crate::highlight::connect(ui);
 
@@ -203,9 +206,10 @@ pub fn connect(ui: &AppWindow) -> Rc<Assist> {
             show_bookmarks(&ui, bookmarks::remove(&bookmarks::path(), &name));
         }
     });
-    let weak = ui.as_weak();
+    let (weak, state) = (ui.as_weak(), assist.clone());
     ui.on_bookmark_apply(move |query| {
         if let Some(ui) = weak.upgrade() {
+            state.controls.forget();
             ui.set_query_text(query.clone());
             ui.invoke_submit(query.clone());
             ui.invoke_focus_search();
