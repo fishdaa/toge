@@ -58,7 +58,7 @@ jobs:
         run: scripts/release/set-version.sh "${RELEASE_VERSION#v}"
 
       - name: Build release binaries
-        run: cargo build --release -p toge -p toged -p toge-slint
+        run: cargo build --release -p toge -p toged -p toge-ui
 
       - name: Package binaries
         run: scripts/release/package-artifacts.sh "${{ inputs.version }}" "${{ inputs.channel }}" "${{ inputs.target_triple }}"

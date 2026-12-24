@@ -29,7 +29,7 @@ mod worker;
 slint::include_modules!();
 
 const USAGE: &str =
-    "Usage: toge-slint [--new-window | --toggle | --hide | --background | --version | --help]";
+    "Usage: toge-ui [--new-window | --toggle | --hide | --background | --version | --help]";
 
 #[derive(Debug, PartialEq, Eq)]
 enum CliAction {
@@ -49,7 +49,7 @@ fn parse_cli(args: &[std::ffi::OsString]) -> Result<CliAction, &'static str> {
                 &args[1],
             )))
         } else {
-            Err("Usage: toge-slint --request-watcher-access path/to/toged")
+            Err("Usage: toge-ui --request-watcher-access path/to/toged")
         };
     }
     match args {
@@ -66,7 +66,7 @@ fn parse_cli(args: &[std::ffi::OsString]) -> Result<CliAction, &'static str> {
 }
 
 fn print_help() {
-    println!("toge-slint {}", env!("CARGO_PKG_VERSION"));
+    println!("toge-ui {}", env!("CARGO_PKG_VERSION"));
     println!();
     println!("{USAGE}");
     println!();
@@ -87,7 +87,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             return Ok(());
         }
         CliAction::Version => {
-            println!("toge-slint {}", env!("CARGO_PKG_VERSION"));
+            println!("toge-ui {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
         CliAction::RequestWatcherAccess(path) => return access::request(&path),

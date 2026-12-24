@@ -22,8 +22,10 @@ rm -rf "$release_dir" dist
 mkdir -p "$release_dir" dist
 cp target/release/toge "$release_dir"/
 cp target/release/toged "$release_dir"/
-cp target/release/toge-slint "$release_dir"/
-cp toge-slint/README.md "$release_dir"/README-slint.md
+cp target/release/toge-ui "$release_dir"/
+# Compatibility with the former binary name, also for installers up to v0.4.1.
+ln -s toge-ui "$release_dir"/toge-slint
+cp toge-ui/README.md "$release_dir"/README-slint.md
 cp README.md CHANGELOG.md LICENSE "$release_dir"/
 cp scripts/install.sh scripts/uninstall.sh "$release_dir"/
 cp packaging/toge.desktop packaging/toge.svg "$release_dir"/

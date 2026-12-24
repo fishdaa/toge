@@ -80,6 +80,11 @@ In `v0.4.1`:
 - dialogs that share the same surfaces, borders, and spacing, with text at a
   contrast of at least 4.5:1 in both themes
 
+## Next minor release
+
+- the desktop client is named `toge-ui` instead of `toge-slint`; installers and
+  packages keep a `toge-slint` symlink, so existing keybinds keep working
+
 ## Toward 1.0
 
 - stabilize the CLI, query syntax, configuration, and IPC protocol

@@ -7,7 +7,7 @@ beside the binary archives. Beta and nightly releases carry the archives only.
 
 | Path | Purpose |
 | --- | --- |
-| `install-files.sh` | Installs binaries, desktop entry, icon, completions, and man page below a destination root. Every package uses it, so the layout is defined once. |
+| `install-files.sh` | Installs binaries, the `toge-slint` compatibility symlink to `toge-ui`, desktop entry, icon, completions, and man page below a destination root. Every package uses it, so the layout is defined once. |
 | `completions/`, `man/` | Shell completions and `toge(1)`, also shipped in the release archive and installed by `scripts/install.sh` |
 | `toge.spec` | RPM spec; builds from the tagged source, or packages existing binaries `--with prebuilt` |
 | `rpm/build-rpm.sh` | Builds an `.rpm` from release binaries |
@@ -21,7 +21,7 @@ beside the binary archives. Beta and nightly releases carry the archives only.
 Everything a release publishes for this machine's architecture, into `dist/`:
 
 ```bash
-cargo build --release --locked -p toge -p toged -p toge-slint
+cargo build --release --locked -p toge -p toged -p toge-ui
 scripts/release/package-native.sh   # needs dpkg-dev, rpmbuild, desktop-file-utils
 ```
 
@@ -39,7 +39,7 @@ The other package scripts wrap existing binaries. Build them on the oldest
 distribution you want to support, because they inherit its glibc requirement:
 
 ```bash
-cargo build --release --locked -p toge -p toged -p toge-slint
+cargo build --release --locked -p toge -p toged -p toge-ui
 packaging/deb/build-deb.sh            # needs dpkg-dev
 packaging/rpm/build-rpm.sh            # needs rpmbuild and desktop-file-utils
 packaging/appimage/build-appimage.sh  # needs appimagetool, or APPIMAGETOOL=<path>

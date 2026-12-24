@@ -1,11 +1,14 @@
-# Toge Slint
+# Toge UI
 
 Linux desktop client for the `toged` daemon. Uses Rust, Slint 1.17.1, Winit and
-the software renderer. Release archives include `toge-slint` alongside the CLI
+the software renderer. Release archives include `toge-ui` alongside the CLI
 and daemon.
 
+The binary was named `toge-slint` through v0.4.1. Installers and packages keep a
+`toge-slint` symlink to `toge-ui`, so existing keybinds and scripts keep working.
+
 Download the archive for your Linux architecture from GitHub Releases, extract
-it, and run `./install.sh` for desktop integration (or `./toge-slint` directly).
+it, and run `./install.sh` for desktop integration (or `./toge-ui` directly).
 Keep the bundled `toged` next to it so the client uses a daemon with the matching session protocol.
 This guide describes the current checkout; see
 [Unreleased](../CHANGELOG.md#unreleased) for features added after the latest
@@ -16,7 +19,7 @@ stable tag.
 very large trees that exceed `fs.inotify.max_user_watches`, upgrade to
 `fanotify` by granting the daemon's capabilities with the libcap tools:
 `sudo setcap cap_sys_admin,cap_dac_read_search+ep ./toged`, or click
-**Enable live updates** in the in-app banner when `toge-slint` detects that
+**Enable live updates** in the in-app banner when `toge-ui` detects that
 live updates are unavailable (uses Polkit `pkexec` and restarts `toged`, or
 click **Dismiss** to hide the banner). Rebuilding or replacing the daemon
 removes these capabilities. See the
@@ -58,27 +61,28 @@ restrictions can still prevent fanotify watches at runtime.
 To use your normal configuration and daemon:
 
 ```bash
-cargo build --release -p toge-slint -p toged
-./target/release/toge-slint
+cargo build --release -p toge-ui -p toged
+./target/release/toge-ui
 ```
 
 The app connects to `TOGE_SOCKET` or the usual XDG state socket, and starts `toged`
 from its executable directory or PATH if absent. An independent daemon keeps
 running after the GUI exits.
 
-One GUI process runs per daemon socket. It listens on `toge-slint-<socket-id>.sock` beside the
+One GUI process runs per daemon socket. It listens on `toge-slint-<socket-id>.sock` (the
+name is kept from before the rename) beside the
 daemon socket, and later launches hand their request to it and exit:
 
 ```bash
-toge-slint                # show the current window
-toge-slint --new-window   # open another search window
-toge-slint --toggle       # hide the current window, or show it again
-toge-slint --hide         # hide the current window
-toge-slint --background   # start in the tray/background without opening a window
+toge-ui                # show the current window
+toge-ui --new-window   # open another search window
+toge-ui --toggle       # hide the current window, or show it again
+toge-ui --hide         # hide the current window
+toge-ui --background   # start in the tray/background without opening a window
 ```
 
 With no GUI running, show, new-window, and toggle start one; hide has no effect;
-`--background` starts `toged` and keeps `toge-slint` running hidden in the tray with
+`--background` starts `toged` and keeps `toge-ui` running hidden in the tray with
 global shortcuts registered, without flashing a window on login (if a GUI instance is
 already running, `--background` leaves it unchanged).
 The commands can also be bound in a compositor (for example niri `spawn`). Ctrl+N
@@ -151,7 +155,7 @@ the search field. Tab moves through the list (or inserts its only entry), Enter
 inserts the chosen entry, and Escape closes the list. Until Tab chooses an entry,
 Enter still searches and Up/Down still move through the results.
 
-While `toged` is building or loading its index on first run, `toge-slint` shows
+While `toged` is building or loading its index on first run, `toge-ui` shows
 an indexing progress spinner and live status message until results are ready.
 If the watcher is degraded (for example if `inotify` exceeds
 `max_user_watches`), an in-app warning banner offers **Enable live updates**
@@ -346,7 +350,7 @@ deadline.
 - **General**: choose the UI **Theme** (`System`, `Light`, or `Dark`, saved to
   `toge/slint-ui.toml` and applied live to all windows and syntax-highlighted
   code previews), hide the search window after opening a result (off by default;
-  without a tray icon the window closes instead), toggle login autostart (`toge-slint --background` in
+  without a tray icon the window closes instead), toggle login autostart (`toge-ui --background` in
   `$XDG_CONFIG_HOME/autostart/toge.desktop`), and configure daemon indexing
   options (such as size metadata indexing) saved to `toge/config.toml`.
 - **Folders**: add or remove watched indexing roots and exclusion rules in
@@ -370,7 +374,7 @@ deadline.
   version 2 of the portal, **Configure in Desktop…** opens those settings.
 
   On desktops without the portal, the tab shows the commands to bind in your
-  compositor (`toge-slint --toggle` and `toge-slint --new-window`), each with a
+  compositor (`toge-ui --toggle` and `toge-ui --new-window`), each with a
   **Copy command** button. For niri development launches, bind the saved key
   in `~/.config/niri/config.kdl` to the helper, which discovers the launcher's
   temporary socket for the active profile:

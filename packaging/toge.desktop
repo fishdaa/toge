@@ -2,8 +2,8 @@
 Type=Application
 Name=Toge
 Comment=Fast local file search
-TryExec=toge-slint
-Exec=toge-slint
+TryExec=toge-ui
+Exec=toge-ui
 Icon=toge
 Terminal=false
 Categories=Utility;FileTools;

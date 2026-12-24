@@ -44,7 +44,7 @@ status = int(os.environ.get('BUILD_EXIT', '0'))
 if status: sys.exit(status)
 profile = 'release' if '--release' in sys.argv else 'debug'
 target = pathlib.Path(os.environ.get('CARGO_TARGET_DIR', str(pathlib.Path.cwd() / 'target')))
-for name in ['toge-slint', 'toged']:
+for name in ['toge-ui', 'toged']:
  if os.environ.get('MISSING_ARTIFACT') == name: continue
  print(json.dumps({'reason': 'compiler-artifact', 'target': {'name': name, 'kind': ['bin']},
                    'executable': str(target / profile / name), 'fresh': True}))
@@ -72,7 +72,7 @@ with open(os.environ['TRACE'], 'a') as f: f.write('daemon\\n')
 s = socket.socket(socket.AF_UNIX); s.bind(sys.argv[sys.argv.index('--socket') + 1]); s.listen()
 while True: time.sleep(1)
 ''')
-            self.write_executable(directory / "toge-slint", '''
+            self.write_executable(directory / "toge-ui", '''
 import os, pathlib, sys
 if '--request-watcher-access' in sys.argv:
  with open(os.environ['TRACE'], 'a') as f: f.write('access ' + sys.argv[2] + '\\n')
@@ -219,18 +219,18 @@ with open(os.environ['TRACE'], 'a') as f: f.write('gui ' + os.environ['TOGE_SOCK
         self.env["CARGO_TARGET_DIR"] = str(custom)
         self.capabilities.touch()
         for profile, args in [("debug", ()), ("release", ("--release",))]:
-            for name in ["toge-slint", "toged"]:
+            for name in ["toge-ui", "toged"]:
                 self.write_executable(self.root / "target" / profile / name, "raise SystemExit('stale binary launched')")
             self.trace.unlink(missing_ok=True)
             result = self.launch(*args)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn(str(custom / profile / "toged"), self.events()[1])
-            self.assertIn(str(custom / profile / "toge-slint"), result.stdout)
+            self.assertIn(str(custom / profile / "toge-ui"), result.stdout)
             self.assertEqual(self.events()[3], "daemon")
             self.assertTrue(self.events()[4].startswith("gui "))
 
     def test_missing_build_artifact_never_falls_back_to_existing_binary(self):
-        self.env["MISSING_ARTIFACT"] = "toge-slint"
+        self.env["MISSING_ARTIFACT"] = "toge-ui"
         self.capabilities.touch()
         result = self.launch()
         self.assertNotEqual(result.returncode, 0)

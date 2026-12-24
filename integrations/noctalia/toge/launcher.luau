@@ -59,6 +59,15 @@ local function maxResults()
     return math.clamp(math.floor(value), 5, 100)
 end
 
+-- Releases through v0.4.1 install the GUI as `toge-slint`.
+local function guiCommand()
+    local gui = configString("gui_command", "toge-ui")
+    if gui == "toge-ui" and not noctalia.commandExists(gui) then
+        return "toge-slint"
+    end
+    return gui
+end
+
 local function utilityRows()
     local rows = {
         {
@@ -74,7 +83,7 @@ local function utilityRows()
             glyph = "refresh",
         },
     }
-    local gui = configString("gui_command", "toge-slint")
+    local gui = guiCommand()
     if noctalia.commandExists(gui) then
         table.insert(rows, {
             id = "gui",
@@ -190,7 +199,7 @@ function onActivate(id)
         return
     end
     if id == "gui" then
-        noctalia.runAsync({ configString("gui_command", "toge-slint") })
+        noctalia.runAsync({ guiCommand() })
         return
     end
     -- Informational rows keep the launcher open where it is.

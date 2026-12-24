@@ -63,6 +63,8 @@ fn instance_path(daemon: &Path) -> PathBuf {
     for byte in daemon.file_name().unwrap_or_default().as_bytes() {
         id = (id ^ u64::from(*byte)).wrapping_mul(0x000_0100_0000_01b3);
     }
+    // The name predates the rename to `toge-ui`. Keeping it lets a freshly upgraded
+    // client reach an instance of the old binary that is still running.
     daemon.with_file_name(format!("toge-slint-{id:016x}.sock"))
 }
 
@@ -222,7 +224,7 @@ mod tests {
     #[test]
     fn later_launch_hands_requests_to_the_running_instance() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("toge-slint.sock");
+        let path = dir.path().join("gui.sock");
         assert!(!send(&path, Request::Toggle).unwrap());
         let (tx, rx) = channel();
         serve(bind(&path).unwrap(), move |request| {
@@ -248,7 +250,7 @@ mod tests {
     #[test]
     fn stale_socket_from_a_crashed_instance_is_replaced() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("toge-slint.sock");
+        let path = dir.path().join("gui.sock");
         drop(UnixListener::bind(&path).unwrap());
         assert!(path.exists());
         assert!(!send(&path, Request::Show).unwrap());

@@ -21,7 +21,7 @@ up as you type, even across hundreds of thousands of files.
   "toge is too old for this plugin" instead of results.
 - `toged`, the toge daemon, on `PATH` or installed next to `toge`. `toge`
   starts it on first use. Linux binary archives include both binaries and
-  `toge-slint`; DEB and RPM packages are no longer produced.
+  `toge-ui`; DEB and RPM packages are no longer produced.
 - `xdg-open`, used to open results.
 - `sleep`, used as a one-second timer while the index is still building.
 
@@ -55,7 +55,7 @@ query remains current.
 | --- | --- | --- | --- |
 | `max_results` | `int` | `20` | Maximum rows listed per query (5–100). |
 | `toge_command` | `string` | `toge` | Name or path of the toge CLI. |
-| `gui_command` | `string` | `toge-slint` | Program started by the **Open Toge** row. |
+| `gui_command` | `string` | `toge-ui` | Program started by the **Open Toge** row. The default falls back to `toge-slint`, its name through v0.4.1. |
 
 ## IPC
 

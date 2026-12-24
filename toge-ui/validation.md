@@ -5,6 +5,9 @@ renderers, limitations, and recordings belong to the named revision; older
 entries are not descriptions of the current implementation. See the
 [Slint README](README.md) for current behavior and requirements.
 
+Entries through v0.4.1 use the former crate and binary name `toge-slint`; it is now
+`toge-ui`, in the directory `toge-ui/`.
+
 The client now uses daemon-held result sessions with a bounded page cache,
 supports shortcut preferences and portal-backed global shortcuts, and previews
 selected files. The preview Support popup was removed after the pane-sized

@@ -647,7 +647,7 @@ pub fn create_options_window() -> Result<OptionsWindow, slint::PlatformError> {
                 ui.set_error_message("".into());
                 ui.set_general_message(
                     if enabled {
-                        "Enabled start on login (toge-slint --background)."
+                        "Enabled start on login (toge-ui --background)."
                     } else {
                         "Disabled start on login."
                     }

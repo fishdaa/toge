@@ -197,7 +197,7 @@ mod tests {
         );
     }
 
-    /// `cargo test -p toge-slint --release preview_latency -- --ignored --nocapture`
+    /// `cargo test -p toge-ui --release preview_latency -- --ignored --nocapture`
     #[test]
     #[ignore = "benchmark"]
     #[allow(clippy::cast_possible_truncation, reason = "wrapping test pattern")]

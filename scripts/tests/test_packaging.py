@@ -24,6 +24,7 @@ COMPLETIONS = PACKAGING / "completions"
 INSTALLED = {
     "usr/bin/toge",
     "usr/bin/toged",
+    "usr/bin/toge-ui",
     "usr/bin/toge-slint",
     "usr/share/applications/toge.desktop",
     "usr/share/icons/hicolor/scalable/apps/toge.svg",
@@ -141,11 +142,21 @@ class PackagingTest(unittest.TestCase):
             src.write_text('#include <stdio.h>\nint main(void) { puts("toge-test-fixture"); return 0; }\n')
             base = self.root / "fixture-bin"
             run(compiler, src, "-o", base)
-            for name in ("toge", "toged", "toge-slint"):
+            for name in ("toge", "toged", "toge-ui"):
                 shutil.copy(base, self.bin / name)
         else:
-            for name in ("toge", "toged", "toge-slint"):
+            for name in ("toge", "toged", "toge-ui"):
                 shutil.copy(shutil.which("env"), self.bin / name)
+
+    def assert_client_runs_under_both_names(self, bin_dir):
+        """`toge-ui` runs, and the former name `toge-slint` is a relative link to it."""
+        link = bin_dir / "toge-slint"
+        self.assertFalse((bin_dir / "toge-ui").is_symlink())
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(os.readlink(link), "toge-ui")
+        version = run(bin_dir / "toge-ui", "--version").stdout
+        self.assertTrue(version.strip())
+        self.assertEqual(run(link, "--version").stdout, version)
 
     def files_below(self, root):
         return {str(p.relative_to(root)) for p in root.rglob("*") if p.is_file()}
@@ -167,7 +178,7 @@ class PackagingTest(unittest.TestCase):
             shutil.copy(REPO / name, repo / name)
         shutil.copytree(REPO / "scripts/release", repo / "scripts/release")
         # `cargo metadata` needs the member crates to exist.
-        for crate in ("toge-core", "toged", "toge", "toge-slint"):
+        for crate in ("toge-core", "toged", "toge", "toge-ui"):
             (repo / crate / "src").mkdir(parents=True)
             (repo / crate / "src/lib.rs").touch()
             (repo / crate / "Cargo.toml").write_text(
@@ -194,6 +205,10 @@ class PackagingTest(unittest.TestCase):
         for path in INSTALLED:
             mode = (dest / path).stat().st_mode & 0o777
             self.assertEqual(mode, 0o755 if "/bin/" in path else 0o644, path)
+        self.assert_client_runs_under_both_names(dest / "usr/bin")
+        # Installing again over an existing link must still work.
+        run(PACKAGING / "install-files.sh", dest, self.bin)
+        self.assert_client_runs_under_both_names(dest / "usr/bin")
 
     def test_spec_lists_every_installed_file(self):
         files = (PACKAGING / "toge.spec").read_text().split("%files\n")[1]
@@ -211,19 +226,21 @@ class PackagingTest(unittest.TestCase):
         run("desktop-file-validate", PACKAGING / "toge.desktop")
 
     def test_appdir_dispatches_by_name(self):
-        for name in ("toge", "toged", "toge-slint"):
+        for name in ("toge", "toged", "toge-ui"):
             (self.bin / name).write_text(f'#!/bin/sh\necho {name} "$@"\n')
         run(PACKAGING / "appimage/build-appimage.sh", "--appdir-only", self.bin, self.root)
         appdir = self.root / "Toge.AppDir"
         for name in ("toge.desktop", "toge.svg", ".DirIcon"):
             self.assertTrue((appdir / name).is_file(), name)
         for argv0, expected in (
-            ("./toge-0.3.0-x86_64.AppImage", "toge-slint"),
+            ("./toge-0.3.0-x86_64.AppImage", "toge-ui"),
             ("/home/u/bin/toge", "toge"),
             ("toged", "toged"),
+            ("/home/u/bin/toge-slint", "toge-ui"),
         ):
             output = run(appdir / "AppRun", "a b", env={**os.environ, "ARGV0": argv0}).stdout
             self.assertEqual(output, f"{expected} a b\n")
+        self.assert_client_runs_under_both_names(appdir / "usr/bin")
 
     @needs("dpkg", "dpkg-deb", "dpkg-shlibdeps")
     def test_deb_builds_with_library_dependencies(self):
@@ -237,6 +254,7 @@ class PackagingTest(unittest.TestCase):
         expected = {f"{p}.gz" if p.endswith("toge.1") else p for p in INSTALLED}
         expected |= {"usr/share/doc/toge/copyright", "usr/share/doc/toge/changelog.gz"}
         self.assertEqual(self.files_below(self.root / "x"), expected)
+        self.assert_client_runs_under_both_names(self.root / "x/usr/bin")
 
     @needs("rpmbuild", "rpm", "desktop-file-validate")
     def test_rpm_packages_prebuilt_binaries(self):
@@ -248,6 +266,8 @@ class PackagingTest(unittest.TestCase):
         files = run("rpm", "-qpl", rpm).stdout.splitlines()
         listed = {path.lstrip("/").removesuffix(".gz") for path in files}
         self.assertLessEqual(INSTALLED, listed)
+        links = run("rpm", "-qp", "--qf", "[%{FILENAMES} %{FILELINKTOS}\\n]", rpm).stdout
+        self.assertIn("/usr/bin/toge-slint toge-ui\n", links)
         self.assertIn("libc.so.6", run("rpm", "-qp", "--requires", rpm).stdout)
 
     @unittest.skipUnless(os.environ.get("APPIMAGETOOL"), "APPIMAGETOOL is not set")

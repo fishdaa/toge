@@ -39,7 +39,7 @@ gzip -9nc "$root/CHANGELOG.md" >"$doc/changelog.gz"
 # glibc, but insists on running beside a debian/control file.
 mkdir "$work/debian"
 printf 'Source: toge\n\nPackage: toge\nArchitecture: any\n' >"$work/debian/control"
-shlibs="$(cd "$work" && dpkg-shlibdeps -O toge/usr/bin/toge toge/usr/bin/toged toge/usr/bin/toge-slint)"
+shlibs="$(cd "$work" && dpkg-shlibdeps -O toge/usr/bin/toge toge/usr/bin/toged toge/usr/bin/toge-ui)"
 shlibs="${shlibs#shlibs:Depends=}"
 [[ -n "$shlibs" ]] || { printf 'could not determine library dependencies\n' >&2; exit 1; }
 

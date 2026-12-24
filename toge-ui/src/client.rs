@@ -65,7 +65,7 @@ fn resolve_sibling_daemon_binary(current_exe: Option<&Path>) -> io::Result<PathB
     let bin_dir = current_exe.and_then(Path::parent).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
-            "Could not determine the installation directory for toge-slint.",
+            "Could not determine the installation directory for toge-ui.",
         )
     })?;
     let sibling = bin_dir.join("toged");
@@ -74,11 +74,11 @@ fn resolve_sibling_daemon_binary(current_exe: Option<&Path>) -> io::Result<PathB
     }
     Err(io::Error::new(
         io::ErrorKind::PermissionDenied,
-        "Refusing to grant capabilities without a bundled sibling toged executable next to toge-slint.",
+        "Refusing to grant capabilities without a bundled sibling toged executable next to toge-ui.",
     ))
 }
 
-/// Resolve the bundled sibling `toged` executable next to `toge-slint` for
+/// Resolve the bundled sibling `toged` executable next to `toge-ui` for
 /// privileged capability grants. Never falls back to `PATH` or symlinks.
 pub fn sibling_daemon_binary() -> io::Result<PathBuf> {
     let current = env::current_exe().ok();
@@ -86,7 +86,7 @@ pub fn sibling_daemon_binary() -> io::Result<PathBuf> {
 }
 
 /// Resolve the `toged` executable using the same lookup order as [`daemon_command`]:
-/// sibling binary next to `toge-slint` first, then `PATH`.
+/// sibling binary next to `toge-ui` first, then `PATH`.
 pub fn daemon_binary() -> io::Result<PathBuf> {
     let current = env::current_exe().ok();
     let path_var = env::var_os("PATH");
@@ -561,7 +561,7 @@ mod tests {
         std::fs::create_dir_all(&sibling_dir).unwrap();
         std::fs::create_dir_all(&path_dir).unwrap();
 
-        let fake_exe = sibling_dir.join("toge-slint");
+        let fake_exe = sibling_dir.join("toge-ui");
         let path_toged = path_dir.join("toged");
         std::fs::write(&path_toged, "").unwrap();
 
@@ -578,7 +578,7 @@ mod tests {
         // Missing in both locations reports NotFound.
         let empty = dir.path().join("empty");
         std::fs::create_dir_all(&empty).unwrap();
-        let err = resolve_daemon_binary(Some(&empty.join("toge-slint")), Some(empty.as_os_str()))
+        let err = resolve_daemon_binary(Some(&empty.join("toge-ui")), Some(empty.as_os_str()))
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
     }
@@ -618,7 +618,7 @@ mod tests {
         use std::os::unix::fs::{PermissionsExt, symlink};
         let app_dir = tempfile::tempdir().unwrap();
         let fake_path_dir = tempfile::tempdir().unwrap();
-        let exe = app_dir.path().join("toge-slint");
+        let exe = app_dir.path().join("toge-ui");
         std::fs::write(&exe, b"").unwrap();
         let shadowed = fake_path_dir.path().join("toged");
         std::fs::write(&shadowed, b"#!/bin/sh\n").unwrap();

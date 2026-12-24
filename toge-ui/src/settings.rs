@@ -78,7 +78,7 @@ fn desktop_exec_arg(arg: &str) -> String {
 
 fn autostart_desktop_entry(exe: Option<&Path>) -> String {
     let program = exe.map_or_else(
-        || "toge-slint".to_string(),
+        || "toge-ui".to_string(),
         |path| path.to_string_lossy().into_owned(),
     );
     let exec = format!("{} --background", desktop_exec_arg(&program));
@@ -397,10 +397,10 @@ mod tests {
 
     #[test]
     fn autostart_entry_quotes_executable_paths_with_spaces() {
-        let entry = autostart_desktop_entry(Some(Path::new("/opt/My Apps/toge-slint")));
-        assert!(entry.contains("Exec=\"/opt/My Apps/toge-slint\" --background"));
-        let plain = autostart_desktop_entry(Some(Path::new("/usr/local/bin/toge-slint")));
-        assert!(plain.contains("Exec=/usr/local/bin/toge-slint --background"));
+        let entry = autostart_desktop_entry(Some(Path::new("/opt/My Apps/toge-ui")));
+        assert!(entry.contains("Exec=\"/opt/My Apps/toge-ui\" --background"));
+        let plain = autostart_desktop_entry(Some(Path::new("/usr/local/bin/toge-ui")));
+        assert!(plain.contains("Exec=/usr/local/bin/toge-ui --background"));
     }
 
     #[test]

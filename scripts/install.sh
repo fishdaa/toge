@@ -222,7 +222,7 @@ if [ "$assume" != yes ] && [ -t 0 ]; then
   fi
 
   if [ "$autostart_explicit" != yes ]; then
-    printf '3. Start on login (toge-slint --background)? [Y/n]: '
+    printf '3. Start on login (toge-ui --background)? [Y/n]: '
     IFS= read -r answer || answer=
     case $answer in
       [nN]*) autostart=no ;;
@@ -255,7 +255,13 @@ script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 cleanup() { [ -z "${tmp:-}" ] || rm -rf "$tmp"; }
 trap cleanup EXIT HUP INT TERM
 
-if [ ! -x "$script_dir/toge-slint" ] || [ ! -x "$script_dir/toge" ] || [ ! -x "$script_dir/toged" ]; then
+# Releases through v0.4.1 ship the desktop client as toge-slint, and this script can
+# install any release with --version.
+ui_source() {
+  if [ -x "$script_dir/toge-ui" ]; then echo toge-ui; else echo toge-slint; fi
+}
+
+if [ ! -x "$script_dir/$(ui_source)" ] || [ ! -x "$script_dir/toge" ] || [ ! -x "$script_dir/toged" ]; then
   command -v curl >/dev/null 2>&1 || { echo 'curl is required for remote installation' >&2; exit 1; }
   command -v tar >/dev/null 2>&1 || { echo 'tar is required' >&2; exit 1; }
   arch=$(uname -m)
@@ -279,14 +285,17 @@ if [ ! -x "$script_dir/toge-slint" ] || [ ! -x "$script_dir/toge" ] || [ ! -x "$
 fi
 
 mkdir -p "$prefix/bin" "$data_home/icons/hicolor/scalable/apps" "$data_home/applications"
-for bin in toge toged toge-slint; do
+for bin in toge toged; do
   install -m 755 "$script_dir/$bin" "$prefix/bin/$bin"
 done
+install -m 755 "$script_dir/$(ui_source)" "$prefix/bin/toge-ui"
+# The former name keeps existing keybinds and scripts working.
+ln -sf toge-ui "$prefix/bin/toge-slint"
 install -m 644 "$script_dir/toge.svg" "$data_home/icons/hicolor/scalable/apps/toge.svg"
 install -m 644 "$script_dir/toge.desktop" "$data_home/applications/toge.desktop"
-slint_bin="$prefix/bin/toge-slint"
-slint_exec=$(desktop_exec_arg "$slint_bin")
-awk -v try_exec="$slint_bin" -v exec_val="$slint_exec" '
+ui_bin="$prefix/bin/toge-ui"
+ui_exec=$(desktop_exec_arg "$ui_bin")
+awk -v try_exec="$ui_bin" -v exec_val="$ui_exec" '
   /^TryExec=/ { print "TryExec=" try_exec; next }
   /^Exec=/ { print "Exec=" exec_val; next }
   { print }
@@ -311,7 +320,7 @@ fi
 
 if [ "$autostart" = yes ]; then
   mkdir -p "$config_home/autostart"
-  printf '[Desktop Entry]\nType=Application\nName=Toge\nComment=Start Toge hidden at login\nTryExec=%s\nExec=%s --background\nIcon=toge\nTerminal=false\nX-GNOME-Autostart-enabled=true\n' "$slint_bin" "$slint_exec" > "$config_home/autostart/toge.desktop"
+  printf '[Desktop Entry]\nType=Application\nName=Toge\nComment=Start Toge hidden at login\nTryExec=%s\nExec=%s --background\nIcon=toge\nTerminal=false\nX-GNOME-Autostart-enabled=true\n' "$ui_bin" "$ui_exec" > "$config_home/autostart/toge.desktop"
 else
   rm -f "$config_home/autostart/toge.desktop"
 fi

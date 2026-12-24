@@ -19,9 +19,9 @@ class InstallTest(unittest.TestCase):
         self.home.mkdir()
         self.bundle = self.root / 'release'
         self.bundle.mkdir()
-        for name in ('toge', 'toged', 'toge-slint'):
+        for name in ('toge', 'toged', 'toge-ui'):
             path = self.bundle / name
-            path.write_text('#!/bin/sh\nexit 0\n')
+            path.write_text(f'#!/bin/sh\necho {name} fixture\n')
             path.chmod(0o755)
         shutil.copy(REPO / 'scripts/install.sh', self.bundle / 'install.sh')
         shutil.copy(REPO / 'scripts/uninstall.sh', self.bundle / 'uninstall.sh')
@@ -50,15 +50,16 @@ class InstallTest(unittest.TestCase):
 
     def test_install_bundle_autostart_and_uninstall_preserves_user_data(self):
         self.run_script('install.sh', '--no-caps', '--yes')
-        for name in ('toge', 'toged', 'toge-slint'):
+        for name in ('toge', 'toged', 'toge-ui'):
             self.assertTrue((self.prefix / 'bin' / name).is_file())
+        self.assert_client_runs_under_both_names()
         self.assertTrue((self.data / 'icons/hicolor/scalable/apps/toge.svg').is_file())
         self.assertIn(
-            'Exec=' + str(self.prefix / 'bin/toge-slint'),
+            'Exec=' + str(self.prefix / 'bin/toge-ui'),
             (self.data / 'applications/toge.desktop').read_text(),
         )
         self.assertIn(
-            'Exec=' + str(self.prefix / 'bin/toge-slint') + ' --background',
+            'Exec=' + str(self.prefix / 'bin/toge-ui') + ' --background',
             (self.config / 'autostart/toge.desktop').read_text(),
         )
         cfg_text = (self.config / 'toge/config.toml').read_text()
@@ -73,6 +74,31 @@ class InstallTest(unittest.TestCase):
         self.run_script('uninstall.sh', '--purge')
         self.assertFalse((self.config / 'toge').exists())
         self.assertFalse((self.home / '.local/state/toge').exists())
+        self.assertEqual(list((self.prefix / 'bin').iterdir()), [])
+
+    def assert_client_runs_under_both_names(self):
+        client, link = self.prefix / 'bin/toge-ui', self.prefix / 'bin/toge-slint'
+        self.assertFalse(client.is_symlink())
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(os.readlink(link), 'toge-ui')
+        for path in (client, link):
+            result = subprocess.run([str(path), '--version'], capture_output=True, text=True, check=True)
+            self.assertEqual(result.stdout, 'toge-ui fixture\n')
+
+    def test_upgrade_replaces_the_former_binary_with_a_link(self):
+        (self.prefix / 'bin').mkdir(parents=True)
+        old = self.prefix / 'bin/toge-slint'
+        old.write_text('#!/bin/sh\necho old\n')
+        old.chmod(0o755)
+        self.run_script('install.sh', '--yes')
+        self.assert_client_runs_under_both_names()
+        self.run_script('install.sh', '--yes')
+        self.assert_client_runs_under_both_names()
+
+    def test_installs_older_bundle_with_the_former_binary_name(self):
+        (self.bundle / 'toge-ui').rename(self.bundle / 'toge-slint')
+        self.run_script('install.sh', '--yes')
+        self.assert_client_runs_under_both_names()
 
     def completion_files(self):
         return [
@@ -243,4 +269,4 @@ if __name__ == '__main__':
             self.assertIn('folders = ["node_modules"]', updated)
             self.assertFalse(autostart.exists())
             desktop = (root / "data" / "applications" / "toge.desktop").read_text()
-            self.assertIn(f'Exec="{prefix}/bin/toge-slint"', desktop)
+            self.assertIn(f'Exec="{prefix}/bin/toge-ui"', desktop)

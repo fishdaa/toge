@@ -494,7 +494,7 @@ mod tests {
     }
 
     /// Repaint throughput of `row_data` over fully loaded pages.
-    /// Run with: `cargo test -p toge-slint --release bench_row_data -- --ignored --nocapture`
+    /// Run with: `cargo test -p toge-ui --release bench_row_data -- --ignored --nocapture`
     #[test]
     #[ignore = "benchmark; run explicitly in release mode"]
     fn bench_row_data() {
