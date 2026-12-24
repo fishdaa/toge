@@ -4,8 +4,8 @@ use crate::diagnostics::{self, Snapshot};
 use crate::home::{self, Plan};
 use crate::instance::Request;
 use crate::{
-    AboutWindow, AppWindow, OptionsWindow, options_search, preferences, search_controls, settings,
-    shortcuts, worker,
+    AboutWindow, AdvancedSearchWindow, AppWindow, OptionsWindow, advanced_search, options_search,
+    preferences, search_controls, settings, shortcuts, worker,
 };
 use slint::ComponentHandle;
 use std::cell::RefCell;
@@ -32,6 +32,9 @@ struct App {
     next_id: u64,
     about: Option<AboutWindow>,
     options: Option<OptionsWindow>,
+    advanced_search: Option<AdvancedSearchWindow>,
+    /// The search window that the advanced search was opened from.
+    advanced_search_for: u64,
     shortcuts: Option<Rc<RefCell<shortcuts::Shortcuts>>>,
     preferences: Option<Rc<RefCell<preferences::UiState>>>,
 }
@@ -133,6 +136,7 @@ pub fn open() -> Result<AppWindow, slint::PlatformError> {
         app.next_id += 1;
         app.next_id
     });
+    ui.on_open_advanced_search(move || show_advanced_search(id));
     let weak = ui.as_weak();
     ui.on_dismiss_window(move || {
         let Some(ui) = weak.upgrade() else {
@@ -238,9 +242,18 @@ fn search(ui: &AppWindow, mailbox: &worker::Mailbox, text: &str, immediate: bool
 fn close(id: u64) {
     let entry = APP.with_borrow_mut(|app| {
         let index = app.windows.iter().position(|entry| entry.id == id)?;
-        Some(app.windows.remove(index))
+        let dialog = app
+            .advanced_search
+            .as_ref()
+            .filter(|_| app.advanced_search_for == id)
+            .map(slint::ComponentHandle::clone_strong);
+        Some((app.windows.remove(index), dialog))
     });
-    let Some(entry) = entry else { return };
+    let Some((entry, dialog)) = entry else { return };
+    // It has no window left to search in.
+    if let Some(dialog) = dialog {
+        let _ = dialog.hide();
+    }
     // Discards the daemon's copy of this window's results and stops its threads.
     entry.mailbox.close();
     // The component is still running its close handler; drop it afterwards.
@@ -255,6 +268,7 @@ pub fn shutdown() {
     let windows = APP.with_borrow_mut(|app| {
         app.about = None;
         app.options = None;
+        app.advanced_search = None;
         std::mem::take(&mut app.windows)
     });
     for entry in windows {
@@ -280,6 +294,61 @@ pub fn show_about() {
             },
         };
     let _ = about.show();
+}
+
+/// The advanced search, if it was opened before.
+pub fn advanced_search_window() -> Option<AdvancedSearchWindow> {
+    APP.with_borrow(|app| {
+        app.advanced_search
+            .as_ref()
+            .map(slint::ComponentHandle::clone_strong)
+    })
+}
+
+/// Open the advanced search for the search window `id`, as it was left.
+fn show_advanced_search(id: u64) {
+    APP.with_borrow_mut(|app| app.advanced_search_for = id);
+    let dialog = match advanced_search_window().map_or_else(create_advanced_search_window, Ok) {
+        Ok(dialog) => dialog,
+        Err(error) => {
+            eprintln!("Could not open the advanced search: {error}");
+            return;
+        }
+    };
+    dialog.window().set_minimized(false);
+    if let Err(error) = dialog.show() {
+        eprintln!("Could not show the advanced search: {error}");
+        return;
+    }
+    dialog.invoke_focus_first();
+}
+
+fn create_advanced_search_window() -> Result<AdvancedSearchWindow, slint::PlatformError> {
+    let dialog = AdvancedSearchWindow::new()?;
+    preferences::apply_theme(&dialog, preference_state().borrow().theme);
+    advanced_search::connect(&dialog, run_advanced_search);
+    APP.with_borrow_mut(|app| app.advanced_search = Some(dialog.clone_strong()));
+    Ok(dialog)
+}
+
+/// Close the advanced search and run `query` in the window it was opened from.
+fn run_advanced_search(query: &str) {
+    if let Some(dialog) = advanced_search_window() {
+        let _ = dialog.hide();
+    }
+    let target = APP.with_borrow(|app| {
+        app.windows
+            .iter()
+            .find(|entry| entry.id == app.advanced_search_for)
+            .map(|entry| entry.ui.clone_strong())
+    });
+    let Some(ui) = target else { return };
+    if let Err(error) = reveal(&ui) {
+        eprintln!("Could not show the search window: {error}");
+    }
+    ui.invoke_cancel_rename(false);
+    // Replaces the search just as a bookmark does.
+    ui.invoke_bookmark_apply(query.into());
 }
 
 fn preference_state() -> Rc<RefCell<preferences::UiState>> {
@@ -310,6 +379,9 @@ pub fn apply_theme_to_all(theme: preferences::Theme) {
         }
         if let Some(about) = &app.about {
             preferences::apply_theme(about, theme);
+        }
+        if let Some(dialog) = &app.advanced_search {
+            preferences::apply_theme(dialog, theme);
         }
     });
 }
@@ -1207,6 +1279,61 @@ mod tests {
     use super::*;
     use crate::filters::testing::Store;
     use slint::Model;
+
+    #[test]
+    fn the_advanced_search_searches_in_the_window_it_was_opened_from() {
+        crate::preview::headless_window(900, 580);
+        let _store = Store::new(&[]);
+        let window = |id| {
+            let ui = AppWindow::new().unwrap();
+            ui.set_rows(slint::ModelRc::new(crate::model::Results::default()));
+            ui.set_query_text("before".into());
+            ui.on_open_advanced_search(move || show_advanced_search(id));
+            let weak = ui.as_weak();
+            ui.on_bookmark_apply(move |query| weak.unwrap().set_query_text(query));
+            Entry {
+                id,
+                mailbox: Arc::default(),
+                controls: search_controls::connect(&ui),
+                ui,
+            }
+        };
+        APP.with_borrow_mut(|app| {
+            app.preferences = Some(Rc::default());
+            app.windows = vec![window(2), window(1)];
+        });
+        let texts = || -> Vec<_> {
+            search_windows()
+                .iter()
+                .map(|(ui, ..)| ui.get_query_text().to_string())
+                .collect()
+        };
+        search_windows()[1].0.invoke_open_advanced_search();
+        let ui = advanced_search_window().unwrap();
+        let mut form = advanced_search::blank();
+        form.all_words = "after".into();
+        ui.set_form(form.clone());
+        ui.invoke_cancel();
+        assert!(!ui.window().is_visible());
+        assert_eq!(texts(), ["before", "before"]);
+
+        // It comes back as it was left.
+        search_windows()[1].0.invoke_open_advanced_search();
+        assert!(ui.window().is_visible());
+        assert_eq!(ui.get_form(), form);
+        // Tests have one window for everything, so that the dialog closes shows
+        // in the visual test only.
+        ui.invoke_search();
+        assert_eq!(texts(), ["before", "after"]);
+
+        // It goes away with its window, but not with another one.
+        search_windows()[1].0.invoke_open_advanced_search();
+        close(2);
+        assert!(ui.window().is_visible());
+        close(1);
+        assert!(!ui.window().is_visible());
+        APP.with_borrow_mut(|app| *app = App::default());
+    }
 
     #[test]
     fn a_changed_filters_file_reaches_every_list_and_search_that_uses_it() {

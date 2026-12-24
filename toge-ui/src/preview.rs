@@ -20,7 +20,7 @@ mod raster;
 #[path = "preview/spreadsheet.rs"]
 mod spreadsheet;
 #[path = "preview/text.rs"]
-mod text;
+pub mod text;
 #[path = "preview/tools.rs"]
 mod tools;
 use cache::{Key, PreviewCache};

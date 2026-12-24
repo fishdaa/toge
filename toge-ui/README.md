@@ -86,8 +86,8 @@ With no GUI running, show, new-window, and toggle start one; hide has no effect;
 global shortcuts registered, without flashing a window on login (if a GUI instance is
 already running, `--background` leaves it unchanged).
 The commands can also be bound in a compositor (for example niri `spawn`). Ctrl+N
-opens a new window from inside the app, Ctrl+, opens Options, and Alt+P shows or
-hides the preview pane. Each window has its own query, results, selection and
+opens a new window from inside the app, Ctrl+, opens Options, Ctrl+Shift+F opens the
+advanced search, and Alt+P shows or hides the preview pane. Each window has its own query, results, selection and
 daemon session; table sort and column widths are shared. Toggle acts on the most
 recently opened window and keeps its query and results while hidden. Closing a
 window discards it; the GUI exits when no window, including hidden ones, remains, unless
@@ -131,10 +131,22 @@ The activity rail on the left edge holds, from the top:
   query and leaves other terms and quoted literals alone. Your own filters follow; choosing
   one puts it in the query or takes it out. Up, Down and Enter work too. **Save search…**
   makes a filter of the current search, and **Manage…** opens them in Options
+- **Advanced search** (Ctrl+Shift+F): opens a form that writes the query
 
 and, from the bottom: **Options** (Ctrl+,), **Query syntax help** (which also opens
 About), **Export results**, and **Preview** (Alt+P, remembered in
 `toge/slint-ui.toml`).
+
+The **advanced search** has fields for words and matching options, folder, type and
+extensions, size, date, content, and media metadata, which is folded away at first. The
+query appears below them as you type. Words are searched for as text, so `size:` or
+`rust:` in them is no filter; quotes keep words together, and `*` and `?` are wildcards.
+With **Regular expression**, the first field is one expression, and the next two hold one
+per word. Folders may start with `~`; a bare name such as `src` finds every folder of that
+name. Mistakes are shown next to their field and hold back the search. Enter or
+**Search** replaces the search in the window the dialog was opened from, Escape or
+**Cancel** leaves it alone, and **Reset** empties the form. It keeps what you entered until
+Toge exits.
 
 The search field has a switch for each search option: `Aa` match case (`case:`), `ab`
 whole words (`ww:`), `.*` regular expression (`regex:`), and `/` match the path
@@ -387,7 +399,7 @@ deadline.
   context menu. Letters, digits, `, . / ; - = [ ]`, F1–F12, and navigation and
   editing keys can be bound. Duplicate bindings in the same scope are rejected.
   Systemwide shortcuts, and in-app ones that also work while typing (focus search,
-  new window, open options, toggle preview), need Ctrl, Alt, Meta, or a function key.
+  advanced search, new window, open options, toggle preview), need Ctrl, Alt, Meta, or a function key.
 
   Systemwide shortcuts for showing, hiding, toggling, and opening a new search
   window use the desktop Global Shortcuts portal when available. The desktop can

@@ -11,6 +11,7 @@ export { Theme } from "theme.slint";
 export * from "types.slint";
 export { AccessWindow, AboutWindow } from "dialogs.slint";
 export { OptionsWindow } from "options.slint";
+export { AdvancedSearchWindow } from "advanced_search.slint";
 
 export component AppWindow inherits Window {
     title: "Toge";
@@ -193,6 +194,7 @@ export component AppWindow inherits Window {
     callback completions-dismissed();
     callback preview-visible-changed(bool);
     callback open-options();
+    callback open-advanced-search();
     callback dismiss-window();
     private property <bool> popover-open: root.help-open || root.bookmarks-open || root.export-open || root.filter-open;
     // The width chosen by dragging the divider. The pane shows as much of it as
@@ -420,6 +422,7 @@ export component AppWindow inherits Window {
             root.open-options();
             return true;
         }
+        if (action == "advanced-search") { root.close-overlays(); root.open-advanced-search(); return true; }
         if (action == "toggle-preview") { root.toggle-preview(); return true; }
         return false;
     }
@@ -648,6 +651,13 @@ export component AppWindow inherits Window {
                         root.filter-open = open;
                         if (open) { window-keys.focus(); } else { search.focus(); }
                     }
+                }
+                RailButton {
+                    tooltip: !root.popover-open;
+                    enabled: !root.rename-working;
+                    accessible-name: "Advanced search";
+                    icon: @image-url("icons/advanced-search.svg");
+                    clicked => { root.close-overlays(); root.open-advanced-search(); }
                 }
                 Rectangle { vertical-stretch: 1; }
                 RailButton {
@@ -1816,7 +1826,11 @@ export component AppWindow inherits Window {
                     }
                     Rectangle { height: 1px; background: Theme.divider; }
                     HorizontalLayout {
-                        alignment: end;
+                        alignment: end; spacing: 6px;
+                        TextButton {
+                            text: "Advanced search…"; accessible-name: "Build a search in a form";
+                            clicked => { root.close-popovers(); root.open-advanced-search(); }
+                        }
                         TextButton {
                             text: "About Toge"; accessible-name: "About Toge";
                             clicked => { root.close-popovers(); root.about(); }

@@ -16,6 +16,8 @@
 mod access;
 #[path = "../src/actions.rs"]
 mod actions;
+#[path = "../src/advanced_search.rs"]
+mod advanced_search;
 #[path = "../src/bookmarks.rs"]
 mod bookmarks;
 #[path = "../src/client.rs"]
@@ -504,7 +506,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     const SHORTCUTS_TAB: (f32, f32) = (80.0, 143.0);
     const RESET: (f32, f32) = (688.0, 44.0);
     const RECORD_FOCUS_SEARCH: (f32, f32) = (615.0, 138.0);
-    const RECORD_COPY: (f32, f32) = (615.0, 418.0);
+    const RECORD_COPY: (f32, f32) = (615.0, 458.0);
     // With the list scrolled to the end.
     const RECORD_TOGGLE: (f32, f32) = (615.0, 386.0);
     const COPY_TOGGLE_COMMAND: (f32, f32) = (665.0, 492.0);

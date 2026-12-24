@@ -37,7 +37,8 @@ const PRESETS: [Preset; 10] = [
 ];
 /// The order in which the popover lists them.
 const PRESET_ORDER: [usize; PRESETS.len()] = [0, 3, 7, 4, 9, 1, 2, 5, 6, 8];
-const CODE: &str = "ext:rs;ts;tsx;js;jsx;py;go;c;h;cpp;hpp;java;kt;sh;toml;yaml;yml;json;sql;md";
+pub const CODE: &str =
+    "ext:rs;ts;tsx;js;jsx;py;go;c;h;cpp;hpp;java;kt;sh;toml;yaml;yml;json;sql;md";
 
 fn tokens(raw: &str) -> Vec<&str> {
     words(raw).map(|range| &raw[range]).collect()
