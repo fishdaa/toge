@@ -40,6 +40,10 @@ fn usage() {
     println!("Search text may contain filters, for example:");
     println!("  fuzzy:reprot          Names close to a word, allowing typos and abbreviations");
     println!("  content:todo          Files containing a text (read after all other filters)");
+    println!("  width:>=1920          Images and videos by size; also height:, aspect:16:9");
+    println!("  orientation:portrait  Images and videos by shape; also landscape, square");
+    println!("  duration:>5m          Audio and video by length; also 3:30, <30s, 1m..10m");
+    println!("  artist:miles          Audio and video by tag; also album: and title:");
     println!("  dm:thisweek           Modified this week; also lastweek, thismonth, lastmonth");
     println!("  rc:last10mins         Changes seen by the daemon; also rc:today, rc:last1hour");
     println!("  runcount:>0           Opened from toge-ui before; sort with --sort run-count");

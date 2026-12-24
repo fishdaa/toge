@@ -540,3 +540,149 @@ fn activity_sort_keys_parse_in_both_directions() {
         assert_eq!(Query::parse(raw).unwrap().sort, sort, "{raw}");
     }
 }
+
+fn media(raw: &str) -> MediaFilter {
+    let query = Query::parse(raw).unwrap();
+    assert_eq!((query.media.len(), query.terms.len()), (1, 0), "{raw}");
+    assert!(query.filters_media() && query.reads_files());
+    query.media[0].clone()
+}
+
+#[test]
+fn media_numbers_take_values_comparisons_and_ranges() {
+    fn range(min: impl Into<Option<u64>>, max: impl Into<Option<u64>>) -> RangeFilter<u64> {
+        RangeFilter {
+            min: min.into(),
+            max: max.into(),
+        }
+    }
+    for (value, expected) in [
+        ("1920", range(1920, 1920)),
+        (">1000", range(1001, None)),
+        (">=1920", range(1920, None)),
+        ("<800", range(None, 799)),
+        ("<=1080", range(None, 1080)),
+        ("1000..2000", range(1000, 2000)),
+        ("1000-2000", range(1000, 2000)),
+    ] {
+        let test = media(&format!("width:{value}")).test;
+        assert_eq!(test, MediaTest::Width(expected.clone()), "{value}");
+        let test = media(&format!("Height:{value}")).test;
+        assert_eq!(test, MediaTest::Height(expected), "{value}");
+    }
+    for (value, expected) in [
+        ("90", range(90, 90)),
+        ("90s", range(90, 90)),
+        ("5M", range(300, 300)),
+        ("1h", range(3600, 3600)),
+        ("1h30m", range(5400, 5400)),
+        ("1h2m3s", range(3723, 3723)),
+        ("3:30", range(210, 210)),
+        ("1:02:03", range(3723, 3723)),
+        ("90:00", range(5400, 5400)),
+        (">5m", range(301, None)),
+        ("<=30s", range(None, 30)),
+        ("1m..10m", range(60, 600)),
+        ("1:00-1:30", range(60, 90)),
+    ] {
+        let test = media(&format!("duration:{value}")).test;
+        assert_eq!(test, MediaTest::Duration(expected), "{value}");
+    }
+    for (value, expected) in [
+        // Within one percent.
+        ("16:9", range(1_760_000, 1_795_554)),
+        ("1.5", range(1_485_000, 1_515_000)),
+        ("2.39:1", range(2_366_100, 2_413_900)),
+        (">1.5", range(1_500_001, None)),
+        ("<=1.0", range(None, 1_000_000)),
+        (">=4:3", range(1_333_333, None)),
+        ("1.3..1.8", range(1_300_000, 1_800_000)),
+        ("4:3..16:9", range(1_333_333, 1_777_777)),
+    ] {
+        let test = media(&format!("aspect:{value}")).test;
+        assert_eq!(test, MediaTest::Aspect(expected), "{value}");
+    }
+    let test = media("orientation:Portrait").test;
+    assert_eq!(test, MediaTest::Orientation(Orientation::Portrait));
+}
+
+#[test]
+fn media_filters_explain_values_they_do_not_understand() {
+    for raw in [
+        "width:",
+        "width:wide",
+        "width:>",
+        "width:-5",
+        "width:1.5",
+        "width:2000..1000",
+        "width:<0",
+        "width:99999999999999999999",
+        "!height:x",
+        "aspect:",
+        "aspect:0",
+        "aspect:16:0",
+        "aspect:0:9",
+        "aspect:16:9:1",
+        "aspect:inf",
+        "aspect:1e3",
+        "aspect:.",
+        "aspect:2..1",
+        "aspect:99999999",
+        "orientation:",
+        "orientation:up",
+        "duration:",
+        "duration:5x",
+        "duration:m",
+        "duration:30m1h",
+        "duration:5m30",
+        "duration:3:60",
+        "duration:1:2:3:4",
+        "duration:3:",
+        "duration:10m..1m",
+        "duration:99999999999999999h",
+        "duration:999999999999999999:00:00",
+        "artist:",
+        "!album:",
+        "title:\"open",
+    ] {
+        let error = Query::parse(raw).unwrap_err().0;
+        assert!(!error.is_empty(), "{raw}");
+        if !raw.contains('"') {
+            let name = raw.trim_start_matches('!').split(':').next().unwrap();
+            assert!(error.contains(name), "{raw}: {error}");
+        }
+    }
+    let long = "x".repeat(MAX_CONTENT_LEN + 1);
+    assert!(Query::parse(&format!("artist:{long}")).is_err());
+    let error = Query::parse("width:wide").unwrap_err().0;
+    assert_eq!(error, "invalid width: wide; try 1920, >=1080 or 1000..2000");
+}
+
+#[test]
+fn media_texts_can_be_quoted_and_negated() {
+    let artist = |text: &str| MediaTest::Artist(text.into());
+    assert_eq!(media("artist:\"Miles Davis\"").test, artist("Miles Davis"));
+    assert_eq!(media("artist:AC/DC").test, artist("AC/DC"));
+    let excluded = media("!Artist:\"Miles Davis\"");
+    assert_eq!(excluded.test, artist("Miles Davis"));
+    assert!(excluded.negated && !media("artist:foo").negated);
+    assert!(media("!width:>1920").negated);
+
+    // Only files have metadata, so folders pass a negated filter alone.
+    assert!(Query::parse("title:a !album:b").unwrap().require_file);
+    assert!(!Query::parse("!album:b").unwrap().require_file);
+    let several = Query::parse("width:>9 width:<99 report ext:png").unwrap();
+    assert_eq!(several.media.len(), 2);
+    assert_eq!(several.terms, [TextTerm::Substring("report".into())]);
+
+    // Quoted, it is only text.
+    for raw in ["\"artist:foo\"", "artist", ":artist", "\"!artist:foo\""] {
+        let query = Query::parse(raw).unwrap();
+        assert!(!query.filters_media(), "{raw}");
+        assert_eq!(query.terms.len(), 1, "{raw}");
+    }
+    let literal = Query::parse("!\"artist:foo\"").unwrap();
+    assert!(!literal.filters_media());
+    let text = TextTerm::Substring("artist:foo".into());
+    assert_eq!(literal.terms, [TextTerm::Not(Box::new(text))]);
+}

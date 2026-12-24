@@ -166,12 +166,22 @@ Both `toge` and `toge-ui` share the same Everything-inspired query syntax:
 | `rc:` | Live changes seen by the running daemon (`today`, `yesterday`, `thisweek`, `last5mins`, `last24hours`, `>2026-01-31`; alone: any) | `rc:last10mins` |
 | `runcount:` | How often you opened the item from `toge-ui` (`n`, `min..max`, `>=n`; alone: at least once) | `runcount:>=3` |
 | `content:` | Text inside files (up to 10 MB, binary files skipped); combine with other filters to search fewer files | `ext:rs content:todo` |
+| `width:` / `height:` | Image and video dimensions in pixels (`n`, `>n`, `<=n`, `min..max`) | `width:>=1920`, `height:<800` |
+| `aspect:` / `orientation:` | Width divided by height, as a ratio (within 1%) or a number; `landscape`, `portrait` or `square` | `aspect:16:9`, `aspect:>1.5`, `orientation:portrait` |
+| `duration:` | Length of audio and video (`90`, `5m`, `1h30m`, `3:30`, comparisons and ranges) | `duration:>5m`, `duration:1m..10m` |
+| `artist:` / `album:` / `title:` | Text in the tags of audio and video | `artist:"Miles Davis"`, `!album:live` |
 | `attrib:` | Attributes (`D` directory, `H` hidden) | `attrib:DH` |
 | `case:` / `ww:` | Match case / whole word | `case:Makefile`, `ww:test` |
 | `regex:` | Regular expression search | `regex:^main\.rs$` |
 | `sort:` | Sort order (`name`, `path`, `size`, `modified`, `ext`, `recent-change`, `run-count`, `-asc`/`-desc`) | `sort:modified-desc` |
 | Type macros | Built-in extension presets | `audio:`, `doc:`, `pic:`, `video:`, `zip:` |
 | Your own macros | Custom filters from `toge/filters.toml`, alone or with a term | `rust:`, `rust:parser` |
+
+Media filters (`width:` to `title:`) read the headers of PNG, JPEG, GIF, WebP, BMP, TIFF,
+SVG, MP3, FLAC, Ogg Vorbis, Opus, WAV, MP4/M4A/MOV, Matroska and WebM files while
+searching; nothing is added to the index. A `!` before one keeps everything it would
+leave out, including files of other types: `pic: !width:>1920`. More in
+[Media metadata](toged/README.md#media-metadata).
 
 #### Custom Filters
 

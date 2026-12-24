@@ -16,6 +16,16 @@ end
 complete -c toge -f
 complete -c toge -n __fish_is_first_token -a doctor -d 'Check the daemon, index, watcher, and desktop integration'
 
+# Media filters in the search text
+complete -c toge -a 'width:' -d 'Image or video width in pixels'
+complete -c toge -a 'height:' -d 'Image or video height in pixels'
+complete -c toge -a 'aspect:' -d 'Width compared with height, such as 16:9'
+complete -c toge -a 'orientation:landscape orientation:portrait orientation:square' -d 'Image or video orientation'
+complete -c toge -a 'duration:' -d 'Length of audio or video'
+complete -c toge -a 'artist:' -d 'Artist in audio or video tags'
+complete -c toge -a 'album:' -d 'Album in audio or video tags'
+complete -c toge -a 'title:' -d 'Title in audio or video tags'
+
 # Search
 complete -c toge -s r -o regex -l regex -x -d 'Regex search'
 complete -c toge -s i -o case -l case -d 'Match case'

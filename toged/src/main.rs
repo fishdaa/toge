@@ -80,7 +80,7 @@ impl Daemon {
         }
     }
 
-    /// Let `content:` searches read files below `roots`, as configured and as
+    /// Let searches read the contents and metadata of files below `roots`, as configured and as
     /// resolved. Without this they read none.
     fn with_roots(mut self, roots: &[PathBuf]) -> Self {
         let roots: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
@@ -150,7 +150,7 @@ struct IndexState {
 struct IndexLock {
     state: RwLock<IndexState>,
     count: AtomicUsize,
-    /// The directories `content:` searches may read below.
+    /// The directories searches may read files below.
     roots: Vec<PathBuf>,
 }
 
@@ -1087,7 +1087,7 @@ fn handle_query(
         Err(e) => return Response::Error(e),
     };
 
-    let (state, ids) = if query.filters_content() {
+    let (state, ids) = if query.reads_files() {
         match match_contents(
             index_lock,
             &query,
@@ -1199,7 +1199,7 @@ fn refresh_copy(
 }
 
 /// Match and sort `query`, returning the IDs with the shared index lock they
-/// are valid under. Does not apply `content:`, which [`match_contents`] adds.
+/// are valid under. Does not read files, which [`match_contents`] adds.
 fn prepare_query_ids<'a>(
     index_lock: &'a IndexLock,
     query: &Query,
@@ -1429,9 +1429,9 @@ fn stream_results(
         || query.date_accessed.is_some();
     // Sorted streams already hold only matches, and so do streams of
     // duplicates, which are only known once every match has been seen, and
-    // of contents, which are not read under the lock.
+    // of files that were read, which are not read under the lock.
     let sorted = request.order == StreamOrder::Sorted;
-    let matched = sorted || query.filters_duplicates() || query.filters_content();
+    let matched = sorted || query.filters_duplicates() || query.reads_files();
     let mut summary = StreamSummary {
         id: request.query.id,
         total_count: 0,
@@ -1444,7 +1444,7 @@ fn stream_results(
         // Index-order streams visit only trigram/extension candidates when
         // the query has a selective seed; posting lists are sorted, so order
         // holds. Otherwise every slot is scanned without an ID buffer.
-        let (state, ids) = if query.filters_content() {
+        let (state, ids) = if query.reads_files() {
             let matches = match_contents(
                 index_lock,
                 &query,
@@ -1671,11 +1671,11 @@ fn write_response(stream: &mut UnixStream, resp: &Response) -> io::Result<()> {
     Ok(())
 }
 
-/// Whether `req` is a single-response query that reads file contents.
+/// Whether `req` is a single-response query that reads files.
 fn scans_contents(req: &Request) -> bool {
-    // The text check spares other queries from being parsed twice.
-    matches!(req, Request::Query(q) if q.raw.to_ascii_lowercase().contains("content:")
-        && Query::parse(&q.raw).is_ok_and(|query| query.filters_content()))
+    // The text check spares most other queries from being parsed twice.
+    matches!(req, Request::Query(q) if q.raw.contains(':')
+        && Query::parse(&q.raw).is_ok_and(|query| query.reads_files()))
 }
 
 fn serve(
@@ -1724,7 +1724,7 @@ fn serve(
         let daemon = Arc::clone(daemon);
         // Sessions stay open until the client leaves, and streams wait on
         // their reader, so Quit shuts their sockets down to unblock them;
-        // `content:` scans may run for minutes. Other requests finish on
+        // Scans of files may run for minutes. Other requests finish on
         // their own.
         let interruptible = matches!(
             req,

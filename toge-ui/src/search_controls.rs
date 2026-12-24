@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
 use toge_core::filters::{self, CustomFilter, words};
-use toge_core::query::{Query, SearchMode};
+use toge_core::query::{Query, SearchMode, is_media_filter};
 
 struct Preset {
     label: &'static str,
@@ -494,14 +494,16 @@ fn pills(search: &Search, custom: &[CustomFilter]) -> Vec<Pill> {
             let token = &raw[range.clone()];
             let (name, value) = modifier(token)?;
             let value = value.replace('"', "");
+            let is_media = is_media_filter(name.strip_prefix('!').unwrap_or(&name));
             let filter = match name.as_str() {
                 "path" => !value.is_empty(),
                 "fuzzy" | "dupe" | "sizedupe" | "dm" | "dc" | "da" | "rc" | "runcount" | "size"
                 | "parent" | "infolder" | "nosubfolders" | "depth" | "parents" | "content"
                 | "attrib" => true,
-                _ => type_filter(&name),
+                _ => type_filter(&name) || is_media,
             };
-            if !filter || Query::parse(token).is_err() {
+            let parsed = filter.then(|| Query::parse(token).ok()).flatten()?;
+            if is_media && parsed.media.is_empty() {
                 return None;
             }
             // The only type filter is the chosen preset, which has a better name.
@@ -904,6 +906,25 @@ mod tests {
                 "content=to do",
             ]
         );
+        assert_eq!(
+            labels(
+                "width:>=1920 !Height:<800 aspect:16:9 orientation:portrait duration:3:30..1h artist:\"Miles Davis\" !artist:x album:a title:t"
+            ),
+            [
+                "width=>=1920",
+                "!height=<800",
+                "aspect=16:9",
+                "orientation=portrait",
+                "duration=3:30..1h",
+                "artist=Miles Davis",
+                "!artist=x",
+                "album=a",
+                "title=t",
+            ]
+        );
+        assert!(
+            labels("width:> aspect:16: !duration:5x artist: \"title:x\" !\"title:x\"").is_empty()
+        );
         // Filters still being typed do not count yet.
         assert!(labels("ext: size:> dm:tod rc:last5 runcount:> content: path:\"my d").is_empty());
     }
@@ -937,6 +958,9 @@ mod tests {
         );
         assert_eq!(remove_pill(raw, 3, &[]), raw);
         assert_eq!(remove_pill("  size:>1mb  ", 0, &[]), "");
+        let raw = "!artist:\"Miles Davis\" live width:>1920";
+        assert_eq!(remove_pill(raw, 0, &[]), "live width:>1920");
+        assert_eq!(remove_pill(raw, 1, &[]), "!artist:\"Miles Davis\" live");
         assert_eq!(
             remove_pill("café content:\"naïve café\" é", 0, &[]),
             "café é"
@@ -1264,5 +1288,11 @@ mod tests {
             );
             ui.invoke_filter_removed(0);
         }
+    }
+
+    #[test]
+    fn double_negated_media_token_is_not_a_media_pill() {
+        assert!(labels_with("!!width:1001", &[]).is_empty());
+        assert_eq!(labels_with("!width:1001", &[]), ["!width=1001"]);
     }
 }

@@ -795,3 +795,57 @@ fn custom_filters_and_macros_narrow_real_searches() {
 
     cleanup(&dir, &mut child);
 }
+
+/// A picture of this size, as far as its header tells.
+fn png(width: u32, height: u32) -> Vec<u8> {
+    let mut file = b"\x89PNG\r\n\x1A\n\0\0\0\x0DIHDR".to_vec();
+    file.extend(width.to_be_bytes());
+    file.extend(height.to_be_bytes());
+    file
+}
+
+#[test]
+fn media_filters_read_files_through_the_daemon() {
+    if !uds_available("media-search") {
+        return;
+    }
+    let (dir, state, cfg, root) = setup("media-search");
+    fs::write(root.join("wide.png"), png(1920, 1080)).unwrap();
+    fs::write(root.join("tall.png"), png(1080, 1920)).unwrap();
+    fs::write(root.join("broken.png"), "not a picture").unwrap();
+    let sock = socket_path("media-search");
+    let mut child = spawn_needled(&[
+        "--socket",
+        sock.to_str().unwrap(),
+        "--config",
+        cfg.to_str().unwrap(),
+        "--state-dir",
+        state.to_str().unwrap(),
+        "--clean",
+    ]);
+    assert!(wait_for_ready(&sock, 10_000), "daemon not ready");
+    let search = |args: &[&str]| {
+        let output = run_ndl(&sock, args);
+        assert!(output.status.success(), "{args:?}");
+        let mut names: Vec<_> = String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| line.rsplit('/').next().unwrap().to_string())
+            .collect();
+        names.sort();
+        names.join(" ")
+    };
+    assert_eq!(search(&["width:>1000"]), "tall.png wide.png");
+    assert_eq!(search(&["aspect:16:9"]), "wide.png");
+    assert_eq!(search(&["--stream", "orientation:portrait"]), "tall.png");
+    assert_eq!(search(&["pic:", "!width:>1000"]), "broken.png");
+    assert_eq!(
+        search(&["file:", "!orientation:portrait"]),
+        "broken.png foo.txt food.txt wide.png"
+    );
+    let output = run_ndl(&sock, &["width:wide"]);
+    assert!(!output.status.success());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("invalid width: wide"), "{error}");
+    cleanup(&dir, &mut child);
+}

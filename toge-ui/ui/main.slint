@@ -1789,6 +1789,10 @@ export component AppWindow inherits Window {
                     SyntaxHelpRow { syntax: "runcount:>0"; description: "Opened from Toge before (runcount:>=3)"; }
                     SyntaxHelpRow { syntax: "content:todo"; description: "Text inside files; add ext: or path: to search fewer"; }
                     SyntaxHelpRow { syntax: "size:>10mb"; description: "File size (<1kb, >10mb, 1mb..50mb)"; }
+                    SyntaxHelpRow { syntax: "width:>=1920"; description: "Image or video size in pixels (also height:)"; }
+                    SyntaxHelpRow { syntax: "aspect:16:9"; description: "Shape (aspect:>1.5, orientation:portrait)"; }
+                    SyntaxHelpRow { syntax: "duration:>5m"; description: "Audio or video length (3:30, <30s, 1m..10m)"; }
+                    SyntaxHelpRow { syntax: "artist:miles"; description: "Music tags (also album:, title:, !artist:)"; }
                     SyntaxHelpRow { syntax: "!exclude"; description: "Exclude matching terms"; }
                     SyntaxHelpRow { syntax: "\"exact\""; description: "Match an exact phrase with spaces"; }
                     SyntaxHelpRow { syntax: "ww:"; description: "Match whole words only"; }

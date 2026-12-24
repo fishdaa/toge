@@ -17,6 +17,7 @@ This guide describes the current checkout. JSON Lines output, `--no-wait`, and
 - optional ANSI highlighting for matches
 - status, save, and reindex commands
 - search inside files with `content:`
+- find images, music and videos by size, length and tags (`width:`, `duration:`, `artist:`)
 - a check for newer releases (`toge update --check`)
 - custom filters and their macros, shared with `toge-ui`
 - streamed results for large result sets (`--stream`)
@@ -41,6 +42,10 @@ Search options:
 Search text may contain filters, for example:
   fuzzy:reprot          Names close to a word, allowing typos and abbreviations
   content:todo          Files containing a text (read after all other filters)
+  width:>=1920          Images and videos by size; also height:, aspect:16:9
+  orientation:portrait  Images and videos by shape; also landscape, square
+  duration:>5m          Audio and video by length; also 3:30, <30s, 1m..10m
+  artist:miles          Audio and video by tag; also album: and title:
   dm:thisweek           Modified this week; also lastweek, thismonth, lastmonth
   rc:last10mins         Changes seen by the daemon; also rc:today, rc:last1hour
   runcount:>0           Opened from toge-ui before; sort with --sort run-count
@@ -159,6 +164,16 @@ a search, and `toge -- doctor` searches for the word.
 pass the inner quotes on, hence the outer ones. The daemon reads every file the other
 filters leave, so add `ext:`, `path:` or a name to keep it quick; Ctrl+C stops it. See
 [Content search](../toged/README.md#content-search) for the files it skips.
+
+### Searching media metadata
+
+`width:`, `height:`, `aspect:`, `orientation:`, `duration:`, `artist:`, `album:` and
+`title:` look at what images, audio and video files say about themselves, as in
+`toge 'width:>=3840' path:Pictures` or `toge 'artist:"Miles Davis"' '!album:live'`.
+Quote `>`, `<` and `!`, which mean something to the shell. A `!` keeps everything
+the filter would leave out, so add `pic:`, `audio:` or `video:` to list media only. The
+daemon reads the headers of the files that the other filters leave. See
+[Media metadata](../toged/README.md#media-metadata) for the formats it knows.
 
 ### Checking for updates
 

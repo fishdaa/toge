@@ -454,3 +454,254 @@ fn a_served_session_previews_and_pages_content_matches() {
         assert!(started.elapsed() < Duration::from_secs(5));
     });
 }
+
+fn png(width: u32, height: u32) -> Vec<u8> {
+    let mut file = b"\x89PNG\r\n\x1A\n\0\0\0\x0DIHDR".to_vec();
+    file.extend(width.to_be_bytes());
+    file.extend(height.to_be_bytes());
+    file
+}
+
+/// Silence, by `artist` if that is not empty.
+fn wav(seconds: u32, artist: &str) -> Vec<u8> {
+    let mut chunks = b"WAVEfmt \x10\0\0\0\x01\0\x01\0".to_vec();
+    chunks.extend(1000u32.to_le_bytes());
+    chunks.extend(1000u32.to_le_bytes());
+    chunks.extend([1, 0, 8, 0]);
+    if !artist.is_empty() {
+        let length = u32::try_from(artist.len()).unwrap();
+        chunks.extend(b"LIST");
+        chunks.extend((length + 12).to_le_bytes());
+        chunks.extend(b"INFOIART");
+        chunks.extend(length.to_le_bytes());
+        chunks.extend(artist.as_bytes());
+        chunks.resize(chunks.len().next_multiple_of(2), 0);
+    }
+    chunks.extend(b"data");
+    chunks.extend((seconds * 1000).to_le_bytes());
+    chunks.resize(
+        chunks.len() + usize::try_from(seconds * 1000).unwrap(),
+        0x80,
+    );
+    let mut file = b"RIFF".to_vec();
+    file.extend(u32::try_from(chunks.len()).unwrap().to_le_bytes());
+    file.extend(chunks);
+    file
+}
+
+#[test]
+fn media_filters_combine_with_the_index_contents_and_each_other() {
+    let files = Files::new(&[
+        ("wide.png", &png(1920, 1080)),
+        ("tall.PNG", &png(1080, 1920)),
+        ("small.png", &png(16, 16)),
+        ("cut.png", &png(1920, 1080)[..20]),
+        ("song.wav", &wav(90, "Miles Davis")),
+        ("other.wav", &wav(5, "")),
+        ("notes.txt", b"width artist"),
+        (
+            "logo.svg",
+            b"<svg width='64' height='32'><!-- needle --></svg>",
+        ),
+    ]);
+    files.index("folder.png", true, 0);
+    assert_eq!(files.query("width:>1000"), ["tall.PNG", "wide.png"]);
+    assert_eq!(files.query("width:1920 height:>=1080"), ["wide.png"]);
+    assert_eq!(files.query("aspect:16:9"), ["wide.png"]);
+    assert_eq!(files.query("orientation:portrait"), ["tall.PNG"]);
+    assert_eq!(files.query("width:<=64 !height:16"), ["logo.svg"]);
+    assert_eq!(files.query("duration:>1m"), ["song.wav"]);
+    assert_eq!(files.query("artist:\"miles davis\""), ["song.wav"]);
+    assert!(files.query("case: artist:miles").is_empty());
+    assert!(files.query("width:>0 folder:").is_empty());
+    assert!(files.query("width:>0 ext:txt").is_empty());
+    assert_eq!(files.query("width:>0 content:needle"), ["logo.svg"]);
+    assert_eq!(
+        files.query("width:>1000 sort:name-desc"),
+        ["wide.png", "tall.PNG"]
+    );
+    // Everything else, whether or not it is media.
+    assert_eq!(
+        files.query("!width:>0"),
+        [
+            "cut.png",
+            "folder.png",
+            "notes.txt",
+            "other.wav",
+            "song.wav"
+        ]
+    );
+    assert_eq!(files.query("!artist:miles ext:wav"), ["other.wav"]);
+    assert_eq!(files.query("!width:>0 content:artist"), ["notes.txt"]);
+    assert_eq!(files.query("!width:<100 !duration:<10 file:").len(), 5);
+}
+
+#[test]
+fn media_files_are_read_like_contents() {
+    use std::os::unix::fs::PermissionsExt;
+    // Unlike text, however large they are.
+    let mut large = png(100, 100);
+    large.resize(usize::try_from(MAX_FILE_SIZE).unwrap() + 1, 0);
+    let files = Files::new(&[
+        ("kept/a.png", &large),
+        ("sub/deep/b.png", &png(100, 100)),
+        ("secret.png", &png(100, 100)),
+        ("link.png", &png(100, 100)),
+        ("gone.png", &png(100, 100)),
+    ]);
+    assert_eq!(files.query("width:100").len(), 5);
+    let outside = tempfile::tempdir().unwrap();
+    fs::create_dir(outside.path().join("deep")).unwrap();
+    let target = outside.path().join("deep/b.png");
+    fs::write(&target, png(100, 100)).unwrap();
+    fs::remove_dir_all(files.path("sub")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), files.path("sub")).unwrap();
+    fs::remove_file(files.path("link.png")).unwrap();
+    std::os::unix::fs::symlink(&target, files.path("link.png")).unwrap();
+    fs::remove_file(files.path("gone.png")).unwrap();
+    // Only telling when run with capabilities, such as under `unshare -r`.
+    let none = fs::Permissions::from_mode(0o000);
+    fs::set_permissions(files.path("secret.png"), none).unwrap();
+    // The links do lead to pictures.
+    assert_eq!(fs::read(files.path("sub/deep/b.png")).unwrap().len(), 24);
+    let before = capabilities();
+    assert_eq!(files.query("width:100"), ["kept/a.png"]);
+    assert_eq!(capabilities(), before);
+}
+
+/// The tests of unreadable files prove most where the daemon could read them, as
+/// it can with the capabilities of a user namespace of its own.
+#[test]
+fn a_privileged_daemon_does_not_read_for_its_user_either() {
+    let unshare = || {
+        let mut command = std::process::Command::new("unshare");
+        command.arg("-r");
+        command
+    };
+    let allowed = unshare().arg("true").output();
+    if !allowed.is_ok_and(|output| output.status.success()) {
+        eprintln!("skipped: user namespaces are not available");
+        return;
+    }
+    let output = unshare()
+        .arg(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "content::tests::media_files_are_read_like_contents",
+            "content::tests::scans_do_not_use_the_daemons_capabilities",
+        ])
+        .output()
+        .unwrap();
+    let report = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{report}");
+    assert!(report.contains("2 passed"), "{report}");
+}
+
+#[test]
+fn unread_matches_follow_changes_during_a_scan() {
+    let pictures: Vec<String> = (0..BATCH_FILES + 5)
+        .map(|i| format!("{i:05}.png"))
+        .collect();
+    let picture = png(10, 10);
+    let mut contents: Vec<(&str, &[u8])> = vec![("a.txt", b""), ("b.txt", b"")];
+    contents.extend(pictures.iter().map(|name| (name.as_str(), &picture[..])));
+    contents.push(("z.txt", b""));
+    let files = Files::new(&contents);
+    let index = &files.daemon.index;
+    let query = Query::parse("!width:>10").unwrap();
+    let mut previews = Vec::new();
+    thread::scope(|scope| {
+        let matches = match_contents(index, &query, true, true, None, 4, &mut |index, ids| {
+            let names: Vec<_> = (ids.iter())
+                .map(|&id| index.entry(id).name().to_string())
+                .collect();
+            if previews.is_empty() {
+                scope.spawn(|| {
+                    // Moves z.txt, the last entry, into its place.
+                    let mut state = files.daemon.index.write();
+                    assert!(state.index.remove(files.path("a.txt").to_str().unwrap()));
+                });
+            }
+            previews.push(names);
+            Ok(())
+        })
+        .unwrap();
+        let index = &matches.state.index;
+        let mut found: Vec<_> = (matches.ids.iter())
+            .map(|&id| index.entry(id).name().to_string())
+            .collect();
+        found.sort();
+        let mut expected = pictures.clone();
+        expected.extend(["b.txt".into(), "z.txt".into()]);
+        assert_eq!(found, expected);
+    });
+    assert_eq!(previews[0], ["a.txt", "b.txt", "z.txt"]);
+    assert_eq!(previews.len(), 3);
+    assert_eq!(previews[1][..2], ["z.txt", "b.txt"]);
+    assert_eq!(previews[1].len(), 4);
+}
+
+#[test]
+fn sessions_and_streams_answer_media_filters() {
+    let files = Files::new(&[
+        ("b.png", &png(300, 200)),
+        ("a.png", &png(400, 200)),
+        ("c.png", &png(100, 200)),
+        ("d.txt", b""),
+    ]);
+    assert_eq!(files.open("width:>=300").state().total_count, 2);
+    assert_eq!(files.open("!width:>=300").state().total_count, 2);
+    for (raw, order, expected) in [
+        ("width:>=300", StreamOrder::Index, ["b.png", "a.png"]),
+        ("width:>=300", StreamOrder::Sorted, ["a.png", "b.png"]),
+        ("!width:>=300", StreamOrder::Index, ["c.png", "d.txt"]),
+    ] {
+        let request = StreamQueryRequest {
+            query: request(raw),
+            order,
+        };
+        let (mut client, mut server) = UnixStream::pair().unwrap();
+        let mut paths = Vec::new();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                let _ = crate::read_request(&mut server);
+                stream_results(&mut server, &request, &files.daemon.index, true).unwrap();
+            });
+            stream_query(&mut client, &request, |rows| {
+                paths.extend(rows.iter().map(|row| row.path.clone()));
+                Ok(())
+            })
+            .unwrap();
+        });
+        assert_eq!(files.names(paths), expected, "{raw}");
+    }
+    let (client, server) = UnixStream::pair().unwrap();
+    drop(client);
+    assert!(matches!(
+        handle_query(
+            &files.daemon.index,
+            &request("width:>1"),
+            true,
+            Some(&server)
+        ),
+        Response::Error(_)
+    ));
+}
+
+#[test]
+fn negated_media_filters_keep_extension_eligibility_with_content_and_other_media() {
+    let svg_needle = br#"<svg width="1001" height="1000"><!-- needle --></svg>"#;
+    let files = Files::new(&[
+        ("a.txt", svg_needle),
+        ("b.svg", svg_needle),
+        ("c.mp3", svg_needle),
+    ]);
+    assert_eq!(files.query("content:needle"), ["a.txt", "b.svg", "c.mp3"]);
+    assert_eq!(files.query("width:>1000"), ["b.svg"]);
+    assert_eq!(files.query("!width:>1000"), ["a.txt", "c.mp3"]);
+    assert_eq!(
+        files.query("!width:>1000 content:needle"),
+        ["a.txt", "c.mp3"]
+    );
+    assert_eq!(files.query("!width:>1000 !artist:foo"), ["a.txt", "c.mp3"]);
+}

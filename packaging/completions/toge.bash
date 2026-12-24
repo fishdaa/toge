@@ -55,6 +55,18 @@ _toge() {
         return
     fi
 
+    # Media filters. A colon ends a word here, so values are words of their own.
+    if [[ $cur == [a-z]* && $prev != : ]]; then
+        mapfile -t COMPREPLY < <(compgen -W 'width: height: aspect: orientation:
+            duration: artist: album: title:' -- "$cur")
+        ((${#COMPREPLY[@]})) && compopt -o nospace
+        return
+    fi
+    if [[ $prev == : && ${COMP_WORDS[COMP_CWORD - 2]} == orientation ]]; then
+        mapfile -t COMPREPLY < <(compgen -W 'landscape portrait square' -- "$cur")
+        return
+    fi
+
     if [[ $cur == -* ]]; then
         local flags='regex case ww whole-word match-path diacritics offset
             max-results path filter size dm date-modified dc date-created ext extension

@@ -2,7 +2,9 @@
 //! sidebar's pages, switching between Dark and Light, the live updates card in its
 //! states, the index health dot, and the shortcut hints, which make way in narrow
 //! windows. It also uses the run history card, the query syntax help, and searches
-//! for recent changes and opened files. It creates custom filters, uses them in the
+//! for recent changes and opened files. It types media filters with the help of
+//! suggestions and removes their pills; the stand-in picks files by type only, as
+//! there are none to read. It creates custom filters, uses them in the
 //! main window, and sets the home search. It also draws the About and live updates approval windows. The software
 //! renderer draws the real UI without a window, against a small daemon stand-in.
 //!
@@ -994,6 +996,84 @@ fn activity_search(theme: &'static str) -> Vec<Step> {
     ]
 }
 
+/// Media filters: suggested while typing, shown as pills, removed, and explained.
+fn media_search(theme: &'static str) -> Vec<Step> {
+    let pills = |stage: &Stage| -> Vec<String> {
+        let pills = stage.app.get_filter_pills();
+        (pills
+            .iter()
+            .map(|pill| format!("{}={}", pill.name, pill.value)))
+        .collect()
+    };
+    vec![
+        step(300, |stage| {
+            offscreen::activate(MAIN, OPTIONS_SIZE);
+            stage.app.invoke_focus_search();
+            type_text(stage.app.window(), "ori");
+        }),
+        step(600, |stage| {
+            assert_eq!(stage.app.get_completions().row_count(), 1);
+            key(stage.app.window(), Key::Tab);
+            assert_eq!(stage.app.get_query_text(), "orientation:");
+        }),
+        step(700, move |stage| {
+            assert_eq!(stage.app.get_completions().row_count(), 3);
+            key(stage.app.window(), Key::Tab);
+            stage.save(&format!("media-completion-{theme}"));
+        }),
+        step(600, move |stage| {
+            key(stage.app.window(), Key::Return);
+            assert_eq!(stage.app.get_query_text(), "orientation:landscape");
+            assert_eq!(pills(stage), ["orientation=landscape"]);
+            type_text(stage.app.window(), " width:>=1920");
+        }),
+        step(900, |stage| {
+            // The picture and the video.
+            assert_eq!(worker::results(&stage.app).total(), 2);
+            type_text(stage.app.window(), " !artist:\"Miles Davis\" duration:>");
+        }),
+        step(700, |stage| {
+            stage.app.invoke_completions_dismissed();
+            type_text(stage.app.window(), "5m");
+        }),
+        step(900, move |stage| {
+            assert_eq!(
+                pills(stage),
+                [
+                    "orientation=landscape",
+                    "width=>=1920",
+                    "!artist=Miles Davis",
+                    "duration=>5m"
+                ]
+            );
+            assert_eq!(worker::results(&stage.app).total(), 1);
+            stage.save(&format!("media-pills-{theme}"));
+            stage.app.invoke_filter_removed(2);
+        }),
+        step(900, move |stage| {
+            assert_eq!(
+                stage.app.get_query_text(),
+                "orientation:landscape width:>=1920 duration:>5m"
+            );
+            assert_eq!(pills(stage).len(), 3);
+            stage.save(&format!("media-pill-removed-{theme}"));
+            stage.app.invoke_clear_search();
+        }),
+        step(300, |stage| {
+            click(stage.app.window(), HELP.0, HELP.1);
+            assert!(stage.app.get_help_open());
+        }),
+        step(500, |stage| {
+            scroll_at(stage.app.window(), (250.0, 400.0), -260.0);
+        }),
+        step(900, move |stage| {
+            stage.save(&format!("media-help-{theme}"));
+            key(stage.app.window(), Key::Escape);
+            offscreen::activate(OPTIONS, OPTIONS_SIZE);
+        }),
+    ]
+}
+
 fn steps() -> Vec<Step> {
     use preferences::Theme::{Dark, Light};
     let mut steps = status_bar();
@@ -1003,6 +1083,7 @@ fn steps() -> Vec<Step> {
     steps.extend(home_search());
     steps.extend(many_filters());
     steps.extend(activity_search("dark"));
+    steps.extend(media_search("dark"));
     steps.extend(pages("dark"));
     steps.extend([
         step(900, |stage| {
@@ -1022,6 +1103,7 @@ fn steps() -> Vec<Step> {
     ]);
     steps.extend(pages("light"));
     steps.extend(activity_search("light"));
+    steps.extend(media_search("light"));
     steps.push(step(700, |stage| {
         stage.other_windows("light");
         offscreen::record(false);
