@@ -6,7 +6,7 @@ use crate::{
     Daemon, IndexLock, IndexState, NeedsMetadata, apply_metadata, discover_roots,
     index_created_path, index_excludes, is_ignored_path, is_within_roots, missing_query_dates,
     missing_sort_date, parse_query, prepare_query_ids, refresh_copy, refresh_metadata,
-    remove_deleted_path, sort_params,
+    remove_deleted_path, restore_changes, sort_params,
 };
 use std::io;
 use std::os::unix::net::UnixStream;
@@ -68,6 +68,7 @@ pub(crate) struct Session {
     epoch: u64,
     revision: u64,
     metadata_revision: u64,
+    activity_revision: u64,
     generation: u64,
     built_at: Instant,
     build_cost: Duration,
@@ -91,6 +92,10 @@ fn query_sort(key: SortKey, ascending: bool) -> Sort {
         (SortKey::Accessed, false) => Sort::AccessedDesc,
         (SortKey::Extension, true) => Sort::ExtensionAsc,
         (SortKey::Extension, false) => Sort::ExtensionDesc,
+        (SortKey::RecentChange, true) => Sort::RecentChangeAsc,
+        (SortKey::RecentChange, false) => Sort::RecentChangeDesc,
+        (SortKey::RunCount, true) => Sort::RunCountAsc,
+        (SortKey::RunCount, false) => Sort::RunCountDesc,
     }
 }
 
@@ -129,6 +134,7 @@ impl Session {
             epoch: 0,
             revision: 0,
             metadata_revision: 0,
+            activity_revision: 0,
             generation: 0,
             built_at: Instant::now(),
             build_cost: Duration::ZERO,
@@ -185,6 +191,8 @@ impl Session {
         let epoch = index.epoch();
         let revision = index.revision();
         let metadata_revision = index.metadata_revision();
+        let activity_revision = index.activity_revision();
+        let activity_matters = query.filters_activity();
         let metadata_matters = dates || query.size.is_some() || query.duplicate_sizes;
         // Which matches are duplicates is unknown until all are found.
         let previewable = !query.filters_duplicates();
@@ -201,7 +209,7 @@ impl Session {
             if dates && missing_query_dates(&entry, &query) {
                 refresh_copy(index, id, &mut entry, &mut pending);
             }
-            if matcher.matches(index.view(&entry)) {
+            if matcher.matches(index.view(id, &entry)) {
                 ids.push(id);
                 if previewable
                     && ids.len() <= SESSION_PREVIEW_ROWS
@@ -248,6 +256,7 @@ impl Session {
             index.epoch() == epoch
                 && index.revision() == revision
                 && (!metadata_matters || index.metadata_revision() == metadata_revision)
+                && (!activity_matters || index.activity_revision() == activity_revision)
         };
         if let Some(needs) = needs
             && unchanged(&state.index)
@@ -275,6 +284,7 @@ impl Session {
             epoch: state.index.epoch(),
             revision: state.index.revision(),
             metadata_revision: state.index.metadata_revision(),
+            activity_revision: state.index.activity_revision(),
             generation: 1,
             built_at: Instant::now(),
             build_cost: started.elapsed(),
@@ -320,6 +330,7 @@ impl Session {
             return state;
         }
         let started = Instant::now();
+        self.move_change_window();
         let mut query = self.query.clone();
         if let Some((key, ascending)) = self.sort {
             query.sort = query_sort(key, ascending);
@@ -334,6 +345,7 @@ impl Session {
         self.epoch = index.epoch();
         self.revision = index.revision();
         self.metadata_revision = index.metadata_revision();
+        self.activity_revision = index.activity_revision();
         self.generation += 1;
         self.built_at = Instant::now();
         self.build_cost = started.elapsed();
@@ -349,6 +361,7 @@ impl Session {
         progress: &mut dyn FnMut(&Index, &[u32]) -> io::Result<()>,
     ) -> io::Result<RwLockReadGuard<'a, IndexState>> {
         let started = Instant::now();
+        self.move_change_window();
         let mut query = self.query.clone();
         if let Some((key, ascending)) = self.sort {
             query.sort = query_sort(key, ascending);
@@ -359,6 +372,7 @@ impl Session {
             ids,
             revision,
             metadata_revision,
+            activity_revision,
         } = match_contents(
             index_lock,
             &query,
@@ -374,6 +388,7 @@ impl Session {
         // Changes made during the scan are left for the next refresh.
         self.revision = revision;
         self.metadata_revision = metadata_revision;
+        self.activity_revision = activity_revision;
         self.generation += 1;
         self.built_at = Instant::now();
         self.build_cost = started.elapsed();
@@ -423,6 +438,34 @@ impl Session {
                 key,
                 SortKey::Size | SortKey::Modified | SortKey::Created | SortKey::Accessed
             )
+    }
+
+    /// Whether a live change or an opened file can alter which rows match or
+    /// their order.
+    fn depends_on_activity(&self) -> bool {
+        let (key, _) = self.sort.unwrap_or_else(|| sort_params(self.query.sort));
+        self.query.filters_activity() || matches!(key, SortKey::RecentChange | SortKey::RunCount)
+    }
+
+    /// `rc:last5mins` and the like are relative to now, which moves on while the
+    /// session is open.
+    fn move_change_window(&mut self) {
+        if self.query.recent_change.is_some()
+            && let Ok(query) = Query::parse(&self.query.raw)
+        {
+            self.query.recent_change = query.recent_change;
+        }
+    }
+
+    /// Whether time alone has moved a result out of the `rc:` period.
+    fn has_expired_changes(&mut self, index: &Index) -> bool {
+        self.move_change_window();
+        let Some(min) = (self.query.recent_change.as_ref()).and_then(|range| range.min) else {
+            return false;
+        };
+        self.ids
+            .iter()
+            .any(|&id| index.recent_change(id).is_some_and(|time| time < min))
     }
 
     fn recount(&mut self, index: &Index) {
@@ -516,7 +559,7 @@ impl Session {
                             refresh_copy(index, id, &mut entry, &mut pending);
                         }
                         SessionRow {
-                            path: index.view(&entry).path(),
+                            path: index.view(id, &entry).path(),
                             is_dir: entry.is_dir,
                             size: entry.size,
                             modified_unix: entry.modified,
@@ -560,7 +603,10 @@ impl Session {
                 let due = self.built_at.elapsed() >= pause;
                 let metadata_changed = self.metadata_revision != index.metadata_revision();
                 let stale = self.revision != index.revision()
-                    || (metadata_changed && self.depends_on_metadata());
+                    || (metadata_changed && self.depends_on_metadata())
+                    || (self.activity_revision != index.activity_revision()
+                        && self.depends_on_activity())
+                    || (valid && due && self.has_expired_changes(index));
                 if !valid || (stale && due) {
                     drop(state);
                     self.build(index_lock, index_size);
@@ -596,9 +642,12 @@ fn reconcile_path(index: &mut Index, path: &str, env: &SessionEnv) {
     if is_ignored_path(path, env.state_dir, env.config_dir, is_dir) {
         return;
     }
+    // The watcher may have seen the change first.
+    let changes = index.changes_under(path);
     remove_deleted_path(index, path, &env.roots);
     if metadata.is_some() && !excluded_under_roots(Path::new(path), &env.roots, &env.excludes) {
         index_created_path(index, path, is_dir, env.config);
+        restore_changes(index, path, &changes);
     }
 }
 

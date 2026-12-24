@@ -6,6 +6,7 @@ pub mod ipc;
 pub mod matcher;
 pub mod opts;
 pub mod query;
+pub mod run_history;
 pub mod sort;
 pub mod sys;
 pub mod walker;

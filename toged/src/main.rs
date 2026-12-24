@@ -24,6 +24,7 @@ use toge_core::ipc::{
 };
 use toge_core::matcher::{QueryMatcher, candidate_ids, match_query};
 use toge_core::query::Query;
+use toge_core::run_history::{self, RunHistory};
 use toge_core::sort::{OrderCache, SortKey};
 use toge_core::sys::inotify::{is_watch_limit_error, read_max_user_watches};
 use toge_core::sys::{FanotifyWatcher, FsWatcher, InotifyWatcher, WatchEvent};
@@ -43,9 +44,12 @@ use content::match_contents;
 /// sessions and saves read it concurrently, and only changes to it (watcher
 /// events, reconciliation, metadata refreshes) take it exclusively. Status
 /// fields have their own mutex, so a status poll never waits for a slow query
-/// or an index write. Lock order: index, then the order cache, then status.
+/// or an index write. Lock order: run history, index, then the order cache, then
+/// status.
 struct Daemon {
     index: IndexLock,
+    /// Which files were opened how often. The index holds a copy of the counts.
+    runs: Mutex<RunHistory>,
     status: Mutex<StatusState>,
 }
 
@@ -63,6 +67,7 @@ impl Daemon {
     fn new(index: Index, status: DaemonStatus, status_message: impl Into<String>) -> Self {
         Self {
             index: IndexLock::new(index),
+            runs: Mutex::default(),
             status: Mutex::new(StatusState {
                 status,
                 status_message: status_message.into(),
@@ -80,6 +85,31 @@ impl Daemon {
         let roots: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
         self.index.roots = with_resolved(&roots);
         self
+    }
+
+    /// Start with the run history kept in `state_dir`.
+    fn with_run_history(mut self, state_dir: &Path) -> Self {
+        let runs =
+            RunHistory::load(&state_dir.join(run_history::FILE_NAME)).unwrap_or_else(|error| {
+                eprintln!("Could not read the run history: {error}");
+                RunHistory::default()
+            });
+        self.index.write().index.set_run_counts(runs.counts());
+        self.runs = Mutex::new(runs);
+        self
+    }
+
+    /// Change the run history, save it in `state_dir`, and let searches see it.
+    fn update_runs(
+        &self,
+        state_dir: &Path,
+        change: impl FnOnce(&mut RunHistory),
+    ) -> io::Result<()> {
+        let mut runs = self.runs.lock().unwrap();
+        change(&mut runs);
+        self.index.write().index.set_run_counts(runs.counts());
+        ensure_private_dir(state_dir)?;
+        runs.save(&state_dir.join(run_history::FILE_NAME))
     }
 
     fn status(&self) -> MutexGuard<'_, StatusState> {
@@ -640,6 +670,21 @@ fn remove_deleted_path(index: &mut Index, path: &str, roots: &[PathBuf]) {
     }
 }
 
+/// Remember a live change to `path`, if it is indexed.
+fn record_change(index: &mut Index, path: &str, time: i64) {
+    if let Some(id) = index.id_by_path(path) {
+        index.record_change(id, time);
+    }
+}
+
+/// Put back `changes`, taken with [`Index::changes_under`] before their entries
+/// were removed, for the entries now at and below `path`.
+fn restore_changes(index: &mut Index, path: &str, changes: &[(String, i64)]) {
+    for (rest, time) in changes {
+        record_change(index, &format!("{path}{rest}"), *time);
+    }
+}
+
 #[cfg(test)]
 fn mark_watcher_unavailable(daemon: &Daemon, detail: &str) {
     mark_watcher_unavailable_locked(&mut daemon.status(), detail);
@@ -973,6 +1018,22 @@ fn handle_request(
             st.status_message = format!("Indexed {} entries", daemon.index.count());
             Response::Ok
         }
+        Request::RecordRun { paths } => {
+            let now = current_unix_time();
+            let recorded = daemon.update_runs(state_dir, |runs| {
+                for path in paths.iter().filter(|path| path.starts_with('/')) {
+                    runs.record(path, now);
+                }
+            });
+            match recorded {
+                Ok(()) => Response::Ok,
+                Err(e) => Response::Error(format!("could not save the run history: {e}")),
+            }
+        }
+        Request::ClearRunHistory => match daemon.update_runs(state_dir, RunHistory::clear) {
+            Ok(()) => Response::Ok,
+            Err(e) => Response::Error(format!("could not clear the run history: {e}")),
+        },
         Request::Status => {
             let st = daemon.status();
             Response::Status(status_response(&st, daemon.index.count()))
@@ -1155,11 +1216,13 @@ fn prepare_query_ids<'a>(
         let epoch = state.index.epoch();
         let revision = state.index.revision();
         let metadata_revision = state.index.metadata_revision();
+        let activity_revision = state.index.activity_revision();
         let metadata_matters = needs_all_metadata || query.size.is_some() || query.duplicate_sizes;
         state = refresh_metadata(index_lock, state, Some(&ids), &needs);
         if state.index.epoch() != epoch
             || state.index.revision() != revision
             || (metadata_matters && state.index.metadata_revision() != metadata_revision)
+            || (query.filters_activity() && state.index.activity_revision() != activity_revision)
         {
             ids = match_query(&state.index, query);
         }
@@ -1430,7 +1493,7 @@ fn stream_results(
                 if !matched && needs_dates && missing_query_dates(&entry, &query) {
                     refresh_copy(index, id, &mut entry, &mut pending);
                 }
-                if !matched && !matcher.matches(index.view(&entry)) {
+                if !matched && !matcher.matches(index.view(id, &entry)) {
                     continue;
                 }
                 if !matched && index_size && !entry.is_dir && entry.size == 0 {
@@ -1440,13 +1503,13 @@ fn stream_results(
                 summary.total_count += 1;
                 summary.total_size = summary
                     .total_size
-                    .saturating_add(index.view(&entry).summed_size());
+                    .saturating_add(index.view(id, &entry).summed_size());
                 if ordinal < request.query.offset
                     || summary.returned_count >= request.query.max_results
                 {
                     continue;
                 }
-                rows.push(result_row(index.view(&entry), highlighter.as_ref()));
+                rows.push(result_row(index.view(id, &entry), highlighter.as_ref()));
                 summary.returned_count += 1;
                 if rows.len() == STREAM_BATCH_SIZE {
                     break;
@@ -1550,6 +1613,10 @@ fn sort_params(sort: toge_core::query::Sort) -> (SortKey, bool) {
         toge_core::query::Sort::AccessedDesc => (SortKey::Accessed, false),
         toge_core::query::Sort::ExtensionAsc => (SortKey::Extension, true),
         toge_core::query::Sort::ExtensionDesc => (SortKey::Extension, false),
+        toge_core::query::Sort::RecentChangeAsc => (SortKey::RecentChange, true),
+        toge_core::query::Sort::RecentChangeDesc => (SortKey::RecentChange, false),
+        toge_core::query::Sort::RunCountAsc => (SortKey::RunCount, true),
+        toge_core::query::Sort::RunCountDesc => (SortKey::RunCount, false),
     }
 }
 
@@ -1739,7 +1806,11 @@ fn main() {
         DaemonStatus::LoadingIndex,
         "Checking for cached index",
     );
-    let daemon = Arc::new(daemon.with_roots(&discover_roots(&config)));
+    let daemon = Arc::new(
+        daemon
+            .with_roots(&discover_roots(&config))
+            .with_run_history(&state_dir),
+    );
 
     let socket = socket_path.unwrap_or_else(|| state_dir.join("toged.sock"));
 
@@ -1991,6 +2062,7 @@ fn apply_change(
     roots: &[PathBuf],
     log: &mut Vec<String>,
 ) -> bool {
+    let now = current_unix_time();
     match change {
         IndexChange::Create {
             path,
@@ -2002,7 +2074,13 @@ fn apply_change(
                 path,
                 if *is_dir { " (dir)" } else { "" }
             ));
+            let known = index.count();
             index_created_path_with(index, path, *is_dir, *metadata, config);
+            record_change(index, path, now);
+            // What a new folder already holds has no events of its own.
+            for id in known..index.count() {
+                index.record_change(entry_id(id), now);
+            }
         }
         IndexChange::Delete { path } => {
             log.push(format!("delete {path}"));
@@ -2015,12 +2093,17 @@ fn apply_change(
                 let is_dir = index.entry(id).is_dir;
                 let (size, modified, created, accessed) = *metadata;
                 index.insert_with_metadata(path, is_dir, size, modified, created, accessed);
+                index.record_change(id, now);
             }
         }
         IndexChange::Move { from, to } => {
             log.push(format!("move {from} -> {to}"));
+            // Only the moved item itself changed; what it holds keeps its times.
+            let changes = index.changes_under(from);
             remove_deleted_path(index, from, roots);
             index_created_path(index, to, Path::new(to).is_dir(), config);
+            restore_changes(index, to, &changes);
+            record_change(index, to, now);
         }
         IndexChange::Overflow => {
             eprintln!("filesystem watcher queue overflow — some events may have been lost");

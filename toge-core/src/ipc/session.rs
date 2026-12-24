@@ -96,6 +96,8 @@ fn sort_key_to_u8(key: SortKey) -> u8 {
         SortKey::Created => 4,
         SortKey::Accessed => 5,
         SortKey::Extension => 6,
+        SortKey::RecentChange => 7,
+        SortKey::RunCount => 8,
     }
 }
 
@@ -108,6 +110,8 @@ fn sort_key_from_u8(value: u8) -> Option<SortKey> {
         4 => SortKey::Created,
         5 => SortKey::Accessed,
         6 => SortKey::Extension,
+        7 => SortKey::RecentChange,
+        8 => SortKey::RunCount,
         _ => return None,
     })
 }
@@ -509,6 +513,12 @@ mod tests {
             SessionRequest::Resort { sort: None },
             SessionRequest::Resort {
                 sort: Some((SortKey::Modified, false)),
+            },
+            SessionRequest::Resort {
+                sort: Some((SortKey::RecentChange, false)),
+            },
+            SessionRequest::Resort {
+                sort: Some((SortKey::RunCount, true)),
             },
             SessionRequest::Locate {
                 path: "/tmp/日本.txt".into(),

@@ -234,6 +234,8 @@ fn highlight_path_marks_multiple_terms() {
         date_modified: None,
         date_created: None,
         date_accessed: None,
+        recent_change: None,
+        run_count: None,
         attributes: None,
         content: Vec::new(),
         offset: 0,
@@ -269,6 +271,8 @@ fn highlight_path_leaves_non_matching_name_unchanged() {
         date_modified: None,
         date_created: None,
         date_accessed: None,
+        recent_change: None,
+        run_count: None,
         attributes: None,
         content: Vec::new(),
         offset: 0,
@@ -1168,4 +1172,130 @@ fn highlight_path_marks_regex_matches_and_path_filters() {
     assert_eq!(highlight(r"regex:\d+"), "/tmp/a*12*.txt");
     assert_eq!(highlight("path:tmp"), "/*tmp*/a12.txt");
     assert_eq!(highlight("tmp"), "/tmp/a12.txt");
+}
+
+/// An index with `paths` served by a ready daemon that keeps state in `state_dir`.
+fn daemon_with(paths: &[(&str, bool)], state_dir: &Path) -> Daemon {
+    let mut index = Index::new();
+    for (path, is_dir) in paths {
+        index.insert(path, *is_dir);
+    }
+    Daemon::new(index, DaemonStatus::Ready, "").with_run_history(state_dir)
+}
+
+fn changed(daemon: &Daemon, raw: &str) -> Vec<String> {
+    let mut paths = query_paths(&daemon.index, raw).unwrap().0;
+    paths.sort();
+    paths
+}
+
+#[test]
+fn live_events_record_recent_changes() {
+    let root = visible_tempdir();
+    let state = visible_tempdir();
+    let path = |name: &str| root.path().join(name).to_str().unwrap().to_owned();
+    let paths = |names: &[&str]| names.iter().map(|name| path(name)).collect::<Vec<_>>();
+    fs::create_dir_all(root.path().join("dir")).unwrap();
+    for name in ["dir/edited", "dir/quiet", "same", "gone"] {
+        fs::write(root.path().join(name), b"1").unwrap();
+    }
+    let config = Config {
+        roots: vec![root.path().to_path_buf()],
+        ..Config::default_config()
+    };
+    let daemon = Daemon::new(Index::new(), DaemonStatus::Ready, "").with_run_history(state.path());
+    let (index, _) = build_index(&config, &daemon);
+    replace_index(&daemon, index);
+    // The initial scan is not a change.
+    assert!(changed(&daemon, "rc:").is_empty());
+
+    let metadata = |name: &str| metadata_snapshot(&path(name));
+    let apply = |changes: &[IndexChange]| {
+        apply_changes(&daemon, changes, &config, &config.roots);
+    };
+    fs::create_dir(root.path().join("made")).unwrap();
+    fs::write(root.path().join("made/inside"), b"1").unwrap();
+    fs::remove_file(root.path().join("gone")).unwrap();
+    apply(&[
+        IndexChange::Create {
+            path: path("made"),
+            is_dir: true,
+            metadata: metadata("made"),
+        },
+        IndexChange::Modify {
+            path: path("dir/edited"),
+            metadata: metadata("dir/edited"),
+        },
+        IndexChange::Modify {
+            path: path("not-indexed"),
+            metadata: metadata("not-indexed"),
+        },
+        IndexChange::Modify {
+            path: path("gone"),
+            metadata: (0, 0, 0, 0),
+        },
+        IndexChange::Delete { path: path("gone") },
+    ]);
+    let expected = paths(&["dir/edited", "made", "made/inside"]);
+    for raw in ["rc:", "rc:today", "rc:last5mins"] {
+        assert_eq!(changed(&daemon, raw), expected, "{raw}");
+    }
+    assert!(changed(&daemon, "rc:yesterday").is_empty());
+
+    // Moving a folder changes the folder; its contents keep their times.
+    fs::rename(root.path().join("dir"), root.path().join("moved")).unwrap();
+    apply(&[IndexChange::Move {
+        from: path("dir"),
+        to: path("moved"),
+    }]);
+    let expected = paths(&["made", "made/inside", "moved", "moved/edited"]);
+    assert_eq!(changed(&daemon, "rc:"), expected);
+
+    // A rebuilt index still knows them.
+    let (index, _) = build_index(&config, &daemon);
+    replace_index(&daemon, index);
+    assert_eq!(changed(&daemon, "rc:"), expected);
+}
+
+#[test]
+fn recorded_runs_are_searchable_persistent_and_clearable() {
+    use toge_core::run_history::FILE_NAME;
+    let state = visible_tempdir();
+    let entries = [("/r/a", false), ("/r/b", false), ("/r/dir", true)];
+    let daemon = daemon_with(&entries, state.path());
+    let config = Config::default_config();
+    let request = |daemon: &Daemon, request: Request| {
+        handle_request(request, state.path(), &config, daemon, None)
+    };
+    let record = |paths: &[&str]| Request::RecordRun {
+        paths: paths.iter().map(ToString::to_string).collect(),
+    };
+    assert_eq!(
+        request(
+            &daemon,
+            record(&["/r/b", "/r/dir", "relative", "/r/unindexed"])
+        ),
+        Response::Ok
+    );
+    assert_eq!(request(&daemon, record(&["/r/b"])), Response::Ok);
+    let ranked = |daemon: &Daemon, raw: &str| query_paths(&daemon.index, raw).unwrap().0;
+    let raw = "runcount:>0 sort:run-count-desc";
+    assert_eq!(ranked(&daemon, raw), ["/r/b", "/r/dir"]);
+    assert_eq!(ranked(&daemon, "runcount:>=2"), ["/r/b"]);
+    assert_eq!(ranked(&daemon, "runcount:0"), ["/r/a"]);
+    let file = state.path().join(FILE_NAME);
+    let mode = fs::metadata(&file).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+
+    // A restarted daemon reads the same counts, also for an index built later.
+    let restarted = daemon_with(&[], state.path());
+    let mut index = Index::new();
+    index.insert("/r/unindexed", false);
+    index.insert("/r/b", false);
+    replace_index(&restarted, index);
+    assert_eq!(ranked(&restarted, raw), ["/r/b", "/r/unindexed"]);
+
+    assert_eq!(request(&restarted, Request::ClearRunHistory), Response::Ok);
+    assert!(ranked(&restarted, raw).is_empty());
+    assert_eq!(fs::read_to_string(&file).unwrap(), "");
 }

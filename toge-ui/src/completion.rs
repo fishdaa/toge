@@ -65,6 +65,29 @@ const FILTERS: &[Filter] = &[
     filter("dc", "Date created", DATES),
     filter("da", "Date accessed", DATES),
     filter(
+        "rc",
+        "Recently changed",
+        &[
+            ("today", "Since midnight"),
+            ("last5mins", "In the last 5 minutes"),
+            ("last10mins", "In the last 10 minutes"),
+            ("last1hour", "In the last hour"),
+            ("last24hours", "In the last 24 hours"),
+            ("yesterday", "The day before"),
+            ("thisweek", "This week"),
+        ],
+    ),
+    filter(
+        "runcount",
+        "Times opened from Toge",
+        &[
+            (">0", "Opened before"),
+            (">=3", "Opened 3 times or more"),
+            (">=10", "Opened 10 times or more"),
+            ("0", "Never opened"),
+        ],
+    ),
+    filter(
         "size",
         "File size",
         &[
@@ -91,6 +114,8 @@ const FILTERS: &[Filter] = &[
             ("extension-asc", "File extension"),
             ("created-desc", "Recently created"),
             ("accessed-desc", "Recently opened"),
+            ("recent-change-desc", "Recently changed"),
+            ("run-count-desc", "Most opened"),
         ],
     ),
     filter("path", "Text anywhere in the path", &[]),
@@ -292,6 +317,8 @@ mod tests {
         assert_eq!(labels("pa"), ["path:", "parent:"]);
         assert_eq!(labels("report fi"), ["file:"]);
         assert_eq!(labels("con"), ["content:"]);
+        assert_eq!(labels("rc"), ["rc:"]);
+        assert_eq!(labels("ru"), ["runcount:"]);
         assert!(labels("report ").is_empty());
         assert!(labels("fishing").is_empty());
     }
@@ -303,6 +330,12 @@ mod tests {
         assert_eq!(labels("dm:to"), ["dm:today"]);
         assert_eq!(labels("dm:this"), ["dm:thisweek", "dm:thismonth"]);
         assert_eq!(labels("dm:last"), ["dm:lastweek", "dm:lastmonth"]);
+        assert_eq!(labels("rc:last1"), ["rc:last10mins", "rc:last1hour"]);
+        assert_eq!(labels("runcount:>="), ["runcount:>=3", "runcount:>=10"]);
+        assert_eq!(
+            labels("sort:r"),
+            ["sort:recent-change-desc", "sort:run-count-desc"]
+        );
         assert!(labels("content:").is_empty());
         assert!(labels("dm:today").is_empty());
         assert_eq!(
@@ -325,8 +358,9 @@ mod tests {
             }
         }
         for name in [
-            "ext", "dm", "size", "sort", "path", "parent", "depth", "attrib", "folder", "file",
-            "case", "ww", "regex", "content", "audio", "doc", "pic", "video", "zip",
+            "ext", "dm", "rc", "runcount", "size", "sort", "path", "parent", "depth", "attrib",
+            "folder", "file", "case", "ww", "regex", "content", "audio", "doc", "pic", "video",
+            "zip",
         ] {
             assert!(labels(name).contains(&format!("{name}:")), "{name}");
         }

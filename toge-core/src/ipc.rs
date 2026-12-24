@@ -5,6 +5,8 @@ pub mod session;
 pub const MAX_IPC_MESSAGE_SIZE: usize = 256 * 1024 * 1024;
 pub const MAX_RESPONSE_PATHS: usize = 1_000_000;
 pub const MAX_STATUS_LOG_ENTRIES: usize = 10_000;
+/// Largest number of paths one [`Request::RecordRun`] may name.
+pub const MAX_RECORDED_RUNS: usize = 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Request {
@@ -24,6 +26,13 @@ pub enum Request {
     Flush,
     Reindex,
     Quit,
+    /// Count one run (opening) of each path. Daemons from before run history
+    /// answer with an "unknown request type" error.
+    RecordRun {
+        paths: Vec<String>,
+    },
+    /// Forget all run counts.
+    ClearRunHistory,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -315,6 +324,14 @@ impl Request {
             Request::Flush => buf.push(3),
             Request::Reindex => buf.push(4),
             Request::Quit => buf.push(5),
+            Request::RecordRun { paths } => {
+                buf.push(10);
+                push_usize(&mut buf, paths.len());
+                for path in paths {
+                    push_string(&mut buf, path);
+                }
+            }
+            Request::ClearRunHistory => buf.push(11),
         }
         buf
     }
@@ -384,6 +401,21 @@ impl Request {
             3 => Ok(Request::Flush),
             4 => Ok(Request::Reindex),
             5 => Ok(Request::Quit),
+            10 => {
+                let count = take_usize(bytes, &mut off).ok_or("missing path count")?;
+                if count > MAX_RECORDED_RUNS {
+                    return Err("too many paths to record".into());
+                }
+                let mut paths = Vec::with_capacity(count);
+                for _ in 0..count {
+                    paths.push(take_string(bytes, &mut off).ok_or("missing run path")?);
+                }
+                if off != bytes.len() {
+                    return Err("trailing run bytes".into());
+                }
+                Ok(Request::RecordRun { paths })
+            }
+            11 => Ok(Request::ClearRunHistory),
             _ => Err("unknown request type".into()),
         }
     }

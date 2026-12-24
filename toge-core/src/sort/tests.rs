@@ -189,3 +189,25 @@ fn small_match_sets_skip_a_stale_cache_but_sort_identically() {
     assert_eq!(all, expected);
     assert_eq!(cache.name.as_ref().unwrap().epoch, idx.epoch());
 }
+
+#[test]
+fn activity_orders_put_untouched_entries_at_the_quiet_end() {
+    let mut idx = Index::new();
+    for name in ["a", "b", "c", "d"] {
+        idx.insert(&format!("/r/{name}"), false);
+    }
+    idx.record_change(1, 200);
+    idx.record_change(3, 100);
+    idx.set_run_counts([("/r/c", 9), ("/r/a", 2)]);
+    let mut cache = OrderCache::default();
+    for (key, ascending, expected) in [
+        (SortKey::RecentChange, false, [1, 3, 0, 2]),
+        (SortKey::RecentChange, true, [0, 2, 3, 1]),
+        (SortKey::RunCount, false, [2, 0, 1, 3]),
+        (SortKey::RunCount, true, [1, 3, 0, 2]),
+    ] {
+        let mut ids = vec![0, 1, 2, 3];
+        cache.sort(&idx, &mut ids, key, ascending);
+        assert_eq!(ids, expected, "{key:?} ascending: {ascending}");
+    }
+}

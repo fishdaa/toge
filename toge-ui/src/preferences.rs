@@ -112,6 +112,8 @@ pub struct UiState {
     pub theme: Theme,
     /// Dismiss the search window after opening a result, like a launcher.
     pub hide_on_open: bool,
+    /// Count opened files and folders, for `runcount:`.
+    pub run_history_enabled: bool,
 }
 
 impl Default for UiState {
@@ -123,6 +125,7 @@ impl Default for UiState {
             preview_width: None,
             theme: Theme::System,
             hide_on_open: false,
+            run_history_enabled: true,
         }
     }
 }
@@ -150,6 +153,7 @@ impl UiState {
             mut preview_width,
             mut theme,
             mut hide_on_open,
+            mut run_history_enabled,
             ..
         } = Self::default();
         for line in text.lines() {
@@ -188,6 +192,11 @@ impl UiState {
                         hide_on_open = hide;
                     }
                 }
+                "run_history_enabled" => {
+                    if let Ok(enabled) = value.parse::<bool>() {
+                        run_history_enabled = enabled;
+                    }
+                }
                 _ => {}
             }
         }
@@ -202,6 +211,7 @@ impl UiState {
             preview_width,
             theme,
             hide_on_open,
+            run_history_enabled,
         })
     }
 
@@ -233,6 +243,7 @@ impl UiState {
         }
         let _ = writeln!(text, "theme = \"{}\"", self.theme.as_str());
         let _ = writeln!(text, "hide_on_open = {}", self.hide_on_open);
+        let _ = writeln!(text, "run_history_enabled = {}", self.run_history_enabled);
         let parent = path
             .parent()
             .ok_or_else(|| io::Error::other("Missing settings directory"))?;
@@ -435,6 +446,7 @@ mod tests {
             preview_width: Some(412.0),
             theme: Theme::System,
             hide_on_open: false,
+            run_history_enabled: true,
         };
         hidden.save(&path).unwrap();
         assert_eq!(UiState::load(&path).unwrap(), hidden);
@@ -506,6 +518,7 @@ mod tests {
                 preview_width: None,
                 theme,
                 hide_on_open: false,
+                run_history_enabled: true,
             };
             state.save(&path).unwrap();
             assert_eq!(UiState::load(&path).unwrap(), state);
@@ -644,5 +657,23 @@ mod tests {
         let loaded = UiState::load(&path).unwrap();
         assert!(!loaded.hide_on_open);
         assert_eq!(loaded.theme, Theme::Dark);
+    }
+
+    #[test]
+    fn run_history_is_on_unless_turned_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("slint-ui.toml");
+        assert!(UiState::load(&path).unwrap().run_history_enabled);
+        let state = UiState {
+            run_history_enabled: false,
+            ..UiState::default()
+        };
+        state.save(&path).unwrap();
+        assert_eq!(UiState::load(&path).unwrap(), state);
+        // Settings from before this preference, and damaged ones, keep it on.
+        for text in ["hide_on_open = true\n", "run_history_enabled = perhaps\n"] {
+            std::fs::write(&path, text).unwrap();
+            assert!(UiState::load(&path).unwrap().run_history_enabled, "{text}");
+        }
     }
 }

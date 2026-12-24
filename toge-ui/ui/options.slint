@@ -42,6 +42,9 @@ export component OptionsWindow inherits Window {
     // General
     in-out property <int> theme-index: 0;
     in-out property <bool> hide-on-open: false;
+    in-out property <bool> run-history-enabled: true;
+    in property <bool> clearing-run-history: false;
+    in property <string> run-history-message: "";
     in-out property <bool> autostart-enabled: false;
     in-out property <bool> index-size: true;
     in property <string> live-updates-status: "Checking…";
@@ -75,6 +78,8 @@ export component OptionsWindow inherits Window {
 
     callback theme-changed(int);
     callback toggle-hide-on-open(bool);
+    callback toggle-run-history(bool);
+    callback clear-run-history();
     callback toggle-autostart(bool);
     callback toggle-index-size(bool);
     callback enable-live-updates();
@@ -202,6 +207,30 @@ export component OptionsWindow inherits Window {
                                     toggled => { root.toggle-hide-on-open(self.checked); }
                                 }
                                 HintText { text: "Use Toge as a quick launcher: open it with a shortcut, pick a result, and it gets out of the way. Without a tray icon the window closes instead."; }
+                            }
+                            Card {
+                                title: "Run history";
+                                CheckBox {
+                                    text: "Count the files and folders you open";
+                                    checked <=> root.run-history-enabled;
+                                    toggled => { root.toggle-run-history(self.checked); }
+                                }
+                                HintText { text: "Search with runcount:>0 to find what you opened before, or runcount:>=3 for favorites."; }
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    Button {
+                                        text: root.clearing-run-history ? "Clearing…" : "Clear run history";
+                                        enabled: !root.clearing-run-history;
+                                        clicked => { root.clear-run-history(); }
+                                    }
+                                    Text {
+                                        horizontal-stretch: 1;
+                                        text: root.run-history-message;
+                                        font-size: 12px;
+                                        color: Theme.text-secondary;
+                                        vertical-alignment: center;
+                                    }
+                                }
                             }
                             Card {
                                 title: "Startup & indexing";

@@ -134,7 +134,8 @@ pub fn launch(command: &mut Command) -> io::Result<()> {
     Ok(())
 }
 
-fn open_with(path: &Path) -> io::Result<String> {
+/// Whether the item was opened, and what to tell the user.
+fn open_with(path: &Path) -> io::Result<(bool, String)> {
     use crate::portal::Choice;
     use std::os::unix::fs::OpenOptionsExt;
     const O_NONBLOCK: i32 = 0o4000;
@@ -144,13 +145,14 @@ fn open_with(path: &Path) -> io::Result<String> {
         .custom_flags(O_NONBLOCK)
         .open(path)?;
     match crate::portal::choose_app(&file) {
-        Ok(Choice::Opened) => Ok("Opened with the chosen app".into()),
-        Ok(Choice::Cancelled) => Ok("Open with… cancelled".into()),
+        Ok(Choice::Opened) => Ok((true, "Opened with the chosen app".into())),
+        Ok(Choice::Cancelled) => Ok((false, "Open with… cancelled".into())),
         Ok(Choice::Failed) => Err(io::Error::other("The desktop could not open this item.")),
         Err(error) => {
             eprintln!("Application chooser unavailable: {error}");
             launch(Command::new("xdg-open").arg(path))?;
-            Ok("This desktop has no app chooser — opened with the default app".into())
+            let message = "This desktop has no app chooser — opened with the default app";
+            Ok((true, message.into()))
         }
     }
 }
@@ -180,7 +182,9 @@ pub fn delete_permanently(path: &Path) -> io::Result<()> {
     }
 }
 
-fn file_action(action: &str, paths: &[PathBuf]) -> io::Result<String> {
+/// Adds the files and folders that were opened to `opened`, also when a later one
+/// fails.
+fn file_action(action: &str, paths: &[PathBuf], opened: &mut Vec<PathBuf>) -> io::Result<String> {
     let count = paths.len();
     match action {
         "copy" | "cut" => {
@@ -213,11 +217,18 @@ fn file_action(action: &str, paths: &[PathBuf]) -> io::Result<String> {
             for target in distinct_targets(paths, action == "parent") {
                 launch(Command::new("xdg-open").arg(target))
                     .map_err(|_| io::Error::other("Could not open this location."))?;
+                opened.push(target.to_path_buf());
             }
             Ok("Opened".into())
         }
         "open-with" => match paths {
-            [path] => open_with(path),
+            [path] => {
+                let (chosen, message) = open_with(path)?;
+                if chosen {
+                    opened.push(path.clone());
+                }
+                Ok(message)
+            }
             _ => Err(io::Error::other("Select one item for Open with…")),
         },
         "terminal" => {
@@ -665,8 +676,10 @@ fn perform_action(
         return;
     }
     let weak = ui.as_weak();
+    let remember = crate::windows::run_history_enabled();
     std::thread::spawn(move || {
-        let result = file_action(action.as_str(), &paths);
+        let mut runs = Vec::new();
+        let result = file_action(action.as_str(), &paths, &mut runs);
         let _ = weak.upgrade_in_event_loop(move |ui| {
             let opened = action == "open" && result.is_ok();
             let message: slint::SharedString = match result {
@@ -683,6 +696,13 @@ fn perform_action(
                 ui.invoke_dismiss_window();
             }
         });
+        // Afterwards, so that a slow daemon does not delay anything.
+        if remember
+            && !runs.is_empty()
+            && let Err(error) = crate::client::record_run(&crate::client::socket_path(), &runs)
+        {
+            eprintln!("Could not update the run history: {error}");
+        }
     });
 }
 
@@ -940,8 +960,8 @@ mod tests {
         let paths: Vec<_> = (0..6)
             .map(|n| PathBuf::from(format!("/no/{n}/f")))
             .collect();
-        assert!(file_action("open-with", &paths).is_err());
-        assert!(file_action("terminal", &paths).is_err());
+        assert!(file_action("open-with", &paths, &mut Vec::new()).is_err());
+        assert!(file_action("terminal", &paths, &mut Vec::new()).is_err());
     }
     #[test]
     fn delete_summary_caps_long_ranges() {

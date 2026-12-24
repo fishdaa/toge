@@ -47,6 +47,11 @@ pub struct Query {
     pub date_modified: Option<RangeFilter<i64>>,
     pub date_created: Option<RangeFilter<i64>>,
     pub date_accessed: Option<RangeFilter<i64>>,
+    /// `rc:` keeps entries with a live change observed in this period, or at
+    /// any time if it is open on both ends.
+    pub recent_change: Option<RangeFilter<i64>>,
+    /// `runcount:` compares how often entries were opened.
+    pub run_count: Option<RangeFilter<u64>>,
     pub attributes: Option<AttributeFilter>,
     /// `content:` texts, all of which a file must contain. The index holds no
     /// file contents, so [`crate::matcher`] ignores this field: callers read
@@ -99,6 +104,10 @@ pub enum Sort {
     AccessedDesc,
     ExtensionAsc,
     ExtensionDesc,
+    RecentChangeAsc,
+    RecentChangeDesc,
+    RunCountAsc,
+    RunCountDesc,
 }
 
 impl Default for Query {
@@ -123,6 +132,8 @@ impl Default for Query {
             date_modified: None,
             date_created: None,
             date_accessed: None,
+            recent_change: None,
+            run_count: None,
             attributes: None,
             content: Vec::new(),
             offset: 0,
@@ -158,6 +169,12 @@ impl Query {
     /// See [`crate::matcher::retain_duplicates`].
     pub fn filters_duplicates(&self) -> bool {
         self.duplicate_names || self.duplicate_sizes
+    }
+
+    /// Whether matches depend on live changes or run counts (`rc:`,
+    /// `runcount:`), which change without the entries themselves changing.
+    pub fn filters_activity(&self) -> bool {
+        self.recent_change.is_some() || self.run_count.is_some()
     }
 
     /// Whether matches depend on what files contain (`content:`), which the
@@ -280,6 +297,8 @@ fn is_function(name: &str) -> bool {
             | "dm"
             | "dc"
             | "da"
+            | "rc"
+            | "runcount"
             | "attrib"
             | "child"
             | "depth"
@@ -361,11 +380,22 @@ fn apply_function(query: &mut Query, name: &str, value: &str) -> Result<(), Pars
             }
             query.parent_filter = Some(value.to_string());
         }
-        "depth" | "parents" => query.depth = Some(parse_depth(value)?),
+        "depth" | "parents" => query.depth = Some(parse_count("depth", value)?),
         "size" => query.size = Some(parse_size(value)?),
         "dm" => query.date_modified = Some(parse_date(value)?),
         "dc" => query.date_created = Some(parse_date(value)?),
         "da" => query.date_accessed = Some(parse_date(value)?),
+        "rc" => query.recent_change = Some(parse_recent_change(value, unix_now())?),
+        "runcount" => {
+            query.run_count = Some(if value.trim().is_empty() {
+                RangeFilter {
+                    min: Some(1),
+                    max: None,
+                }
+            } else {
+                parse_count("runcount", value)?
+            });
+        }
         "attrib" => query.attributes = Some(parse_attributes(value)?),
         "sort" => query.sort = parse_sort(value)?,
         "content" => {
@@ -406,6 +436,10 @@ fn parse_sort(value: &str) -> Result<Sort, ParseError> {
         "accessed-desc" | "date-accessed-desc" => Ok(Sort::AccessedDesc),
         "extension" | "ext" | "extension-asc" | "ext-asc" => Ok(Sort::ExtensionAsc),
         "extension-desc" | "ext-desc" => Ok(Sort::ExtensionDesc),
+        "recent-change" | "rc" | "recent-change-asc" | "rc-asc" => Ok(Sort::RecentChangeAsc),
+        "recent-change-desc" | "rc-desc" => Ok(Sort::RecentChangeDesc),
+        "run-count" | "runcount" | "run-count-asc" | "runcount-asc" => Ok(Sort::RunCountAsc),
+        "run-count-desc" | "runcount-desc" => Ok(Sort::RunCountDesc),
         other => Err(ParseError(format!("unknown sort: {other}"))),
     }
 }
@@ -570,21 +604,81 @@ fn parse_size_value(s: &str) -> Result<u64, ParseError> {
         .map_err(|_| ParseError(format!("invalid size: {s}")))
 }
 
-fn parse_date(value: &str) -> Result<RangeFilter<i64>, ParseError> {
-    let trimmed = value.trim();
-    let now = std::time::SystemTime::now()
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
-        .cast_signed();
-    let (start, end) = match date_keyword(&trimmed.to_lowercase(), now) {
-        Some(range) => range,
-        None => parse_explicit_date(trimmed)?,
-    };
+        .cast_signed()
+}
+
+fn parse_date(value: &str) -> Result<RangeFilter<i64>, ParseError> {
+    let (start, end) = parse_period(value.trim(), unix_now())?;
     Ok(RangeFilter {
         min: Some(start),
         max: Some(end),
     })
+}
+
+/// The first and last second of a named period or an explicit day.
+fn parse_period(value: &str, now: i64) -> Result<(i64, i64), ParseError> {
+    match date_keyword(&value.to_lowercase(), now) {
+        Some(range) => Ok(range),
+        None => parse_explicit_date(value),
+    }
+}
+
+/// The value of `rc:` at time `now`: a period, `last` with a number of minutes,
+/// hours, days or weeks, a comparison with a period, or nothing for any time.
+fn parse_recent_change(value: &str, now: i64) -> Result<RangeFilter<i64>, ParseError> {
+    let value = value.trim();
+    let range = |min, max| Ok(RangeFilter { min, max });
+    if value.is_empty() {
+        return range(None, None);
+    }
+    if let Some(rest) = value.strip_prefix(">=") {
+        return range(Some(parse_period(rest.trim(), now)?.0), None);
+    }
+    if let Some(rest) = value.strip_prefix("<=") {
+        return range(None, Some(parse_period(rest.trim(), now)?.1));
+    }
+    if let Some(rest) = value.strip_prefix('>') {
+        return range(Some(parse_period(rest.trim(), now)?.1 + 1), None);
+    }
+    if let Some(rest) = value.strip_prefix('<') {
+        return range(None, Some(parse_period(rest.trim(), now)?.0 - 1));
+    }
+    if let Some(seconds) = relative_window(&value.to_lowercase()) {
+        // Open-ended, so an open search also shows changes still to come.
+        return range(Some(now.saturating_sub(seconds)), None);
+    }
+    let (start, end) = parse_period(value, now).map_err(|_| {
+        ParseError(format!(
+            "invalid rc: period: {value}; try today, last10mins, last24hours or >2026-01-31"
+        ))
+    })?;
+    range(Some(start), Some(end))
+}
+
+/// Seconds in a window such as `last5mins` or `lasthour`. `lastweek` is not one:
+/// it names the previous calendar week.
+fn relative_window(keyword: &str) -> Option<i64> {
+    let rest = keyword.strip_prefix("last")?;
+    let unit_at = rest.find(|ch: char| !ch.is_ascii_digit())?;
+    let (count, unit) = rest.split_at(unit_at);
+    let seconds = match unit {
+        "min" | "mins" | "minute" | "minutes" => 60,
+        "hour" | "hours" => 3600,
+        "day" | "days" => 86400,
+        "week" | "weeks" if !count.is_empty() => 7 * 86400,
+        _ => return None,
+    };
+    let count: i64 = if count.is_empty() {
+        1
+    } else {
+        count.parse().ok()?
+    };
+    count.checked_mul(seconds)
 }
 
 /// The first and last second of the period `keyword` names at time `now`. Days
@@ -687,10 +781,11 @@ fn is_leap_year(year: i32) -> bool {
     (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
 }
 
-fn parse_depth(value: &str) -> Result<RangeFilter<u64>, ParseError> {
+/// A whole number, a range or a comparison, for the filter `name`.
+fn parse_count(name: &str, value: &str) -> Result<RangeFilter<u64>, ParseError> {
     let number = |text: &str| {
         text.parse::<u64>()
-            .map_err(|_| ParseError(format!("invalid depth: {value}")))
+            .map_err(|_| ParseError(format!("invalid {name}: {value}")))
     };
     let value = value.trim();
     let (min, max) =
@@ -705,7 +800,7 @@ fn parse_depth(value: &str) -> Result<RangeFilter<u64>, ParseError> {
                 Some(
                     number(rest)?
                         .checked_add(1)
-                        .ok_or_else(|| ParseError("depth is too large".into()))?,
+                        .ok_or_else(|| ParseError(format!("{name} is too large")))?,
                 ),
                 None,
             )
@@ -715,7 +810,7 @@ fn parse_depth(value: &str) -> Result<RangeFilter<u64>, ParseError> {
                 Some(
                     number(rest)?
                         .checked_sub(1)
-                        .ok_or_else(|| ParseError("depth cannot be less than zero".into()))?,
+                        .ok_or_else(|| ParseError(format!("{name} cannot be less than zero")))?,
                 ),
             )
         } else {
@@ -723,7 +818,7 @@ fn parse_depth(value: &str) -> Result<RangeFilter<u64>, ParseError> {
             (Some(count), Some(count))
         };
     if matches!((min, max), (Some(min), Some(max)) if min > max) {
-        return Err(ParseError("depth range is reversed".into()));
+        return Err(ParseError(format!("{name} range is reversed")));
     }
     Ok(RangeFilter { min, max })
 }

@@ -696,3 +696,96 @@ fn incremental_folder_sizes_equal_a_fresh_computation() {
         }
     }
 }
+
+/// Checks changes and run counts against what they should be by path.
+fn assert_activity(index: &Index, changes: &[(&str, i64)], runs: &[(&str, u32)]) {
+    for (id, entry) in index.iter().enumerate() {
+        let path = entry.path();
+        let change = changes.iter().find(|(p, _)| *p == path).map(|(_, t)| *t);
+        let count = runs.iter().find(|(p, _)| *p == path).map_or(0, |(_, c)| *c);
+        assert_eq!(entry.recent_change(), change, "{path}");
+        assert_eq!(index.recent_change(entry_id(id)), change, "{path}");
+        assert_eq!(entry.run_count(), count, "{path}");
+    }
+    assert_eq!(index.changed_ids().len(), changes.len());
+    assert_eq!(index.run_ids().len(), runs.len());
+}
+
+#[test]
+fn activity_follows_entries_through_swap_removal() {
+    let mut index = Index::new();
+    for name in ["a", "b", "c", "d"] {
+        index.insert(&format!("/r/{name}"), false);
+    }
+    // Nothing is allocated until something happens.
+    assert_eq!(index.recent_changes.capacity(), 0);
+    assert_eq!(index.run_counts.capacity(), 0);
+    let revision = index.activity_revision();
+    index.record_change(1, 100);
+    index.record_change(3, 300);
+    index.record_change(99, 900);
+    index.set_run_counts([("/r/a", 5), ("/r/d", 2), ("/r/later", 7), ("/r/b", 0)]);
+    assert!(index.activity_revision() > revision);
+    assert_activity(
+        &index,
+        &[("/r/b", 100), ("/r/d", 300)],
+        &[("/r/a", 5), ("/r/d", 2)],
+    );
+    // The last entry, d, moves into the freed slot.
+    index.remove("/r/b");
+    assert_eq!(index.id_by_path("/r/d"), Some(1));
+    assert_activity(&index, &[("/r/d", 300)], &[("/r/a", 5), ("/r/d", 2)]);
+    // An entry without activity moves into the slot of one that had some.
+    index.remove("/r/a");
+    index.remove("/r/d");
+    assert_activity(&index, &[], &[]);
+    // The change is forgotten with its entry, but runs belong to the path.
+    index.insert("/r/d", false);
+    index.insert("/r/later", false);
+    assert_activity(&index, &[], &[("/r/d", 2), ("/r/later", 7)]);
+    index.set_run_counts([]);
+    assert_activity(&index, &[], &[]);
+}
+
+#[test]
+fn a_replacement_index_keeps_the_activity() {
+    let mut old = Index::new();
+    for path in ["/r/gone", "/r/kept", "/r/newer"] {
+        let id = old.insert(path, false).unwrap();
+        old.record_change(id, 50);
+    }
+    old.set_run_counts([("/r/kept", 3), ("/r/gone", 1)]);
+    let mut new = Index::new();
+    for path in ["/r/newer", "/r/other", "/r/kept"] {
+        new.insert(path, false);
+    }
+    new.record_change(0, 60);
+    new.succeed(&old);
+    assert!(new.activity_revision() > old.activity_revision());
+    assert_activity(
+        &new,
+        &[("/r/kept", 50), ("/r/newer", 60)],
+        &[("/r/kept", 3)],
+    );
+}
+
+#[test]
+fn changes_under_a_folder_are_listed_relative_to_it() {
+    let mut index = Index::new();
+    for (path, is_dir) in [
+        ("/r/dir", true),
+        ("/r/dir/sub/file", false),
+        ("/r/dir/quiet", false),
+        ("/r/dir-two", false),
+    ] {
+        index.insert(path, is_dir);
+    }
+    for (id, time) in [(0, 1), (1, 2), (3, 3)] {
+        index.record_change(id, time);
+    }
+    let mut changes = index.changes_under("/r/dir");
+    changes.sort();
+    assert_eq!(changes, [(String::new(), 1), ("/sub/file".into(), 2)]);
+    assert_eq!(index.changes_under("/r/dir-two"), [(String::new(), 3)]);
+    assert!(index.changes_under("/r/dir/quiet").is_empty());
+}

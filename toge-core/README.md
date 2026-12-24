@@ -94,6 +94,20 @@ a size that was not indexed; the daemon rejects `sizedupe:` when size indexing i
 `2025-01-31` or one of `today`, `yesterday`, `thisweek`, `lastweek`, `thismonth` and
 `lastmonth`. Weeks start on Monday, and days begin at midnight UTC.
 
+`rc:` keeps entries with a live change recorded in the index
+(`Index::record_change`). `toged` records files and folders it sees being created,
+modified, or renamed; nothing is read from disk, and the record starts empty with
+each daemon. Alone it means any recorded change. It takes the same names as `dm:`,
+windows up to now such as `last5mins`, `last1hour`, `last24hours`, or `last3days`, and
+comparisons with a day: `rc:>2025-01-31` starts on the first of February, `>=` includes
+the day itself.
+
+`runcount:` compares how often entries were opened (`Index::set_run_counts`) with a
+count, a range such as `2..5`, or a comparison such as `>=3`. Alone it means at least
+once, and `runcount:0` finds entries never opened. `run_history::RunHistory` keeps the
+counts in a file, up to 5,000 paths. `sort:recent-change-desc` and `sort:run-count-desc`
+list the latest changes and the most opened entries first.
+
 `content:text` keeps files containing the text; quote it when it has spaces, as in
 `content:"exact phrase"`. It is taken literally, ignores letter case unless `case:` is
 set, and may be repeated to require several texts, each up to 1,024 bytes. The index

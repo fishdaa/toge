@@ -6,6 +6,11 @@ The format is based on Keep a Changelog and the project follows Semantic Version
 
 ## [Unreleased]
 
+### Added
+
+- **Recent changes (`rc:`):** `rc:`, `rc:today`, `rc:last10mins`, `rc:>2026-01-31` and similar find files and folders that the running daemon saw being created, modified, or renamed, without scanning the disk. `sort:recent-change-desc` (or `toge --sort recent-change`) lists the latest first.
+- **Run history (`runcount:`):** Files and folders opened from `toge-ui` are counted in `run-history.tsv` in the state directory. `runcount:>0`, `runcount:>=3` and `sort:run-count-desc` (or `toge --sort run-count`) use the counts in both clients. Options → General can turn counting off and clear the history.
+
 ## [0.4.2] - 2026-12-24
 
 ### Changed

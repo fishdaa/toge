@@ -12,6 +12,10 @@ pub enum SortKey {
     Created,
     Accessed,
     Extension,
+    /// Last observed live change; entries without one count as oldest.
+    RecentChange,
+    /// How often the entry was opened.
+    RunCount,
 }
 
 pub fn sort_ids(index: &Index, ids: &mut [u32], key: SortKey, ascending: bool) {
@@ -71,6 +75,26 @@ pub fn sort_ids(index: &Index, ids: &mut [u32], key: SortKey, ascending: bool) {
                 .map(|&id| (id, index.entry(id).created))
                 .collect();
             cached.sort_by(|a, b| cmp_i64(a.1, b.1, ascending));
+            for (i, &(id, _)) in cached.iter().enumerate() {
+                ids[i] = id;
+            }
+        }
+        SortKey::RecentChange => {
+            let mut cached: Vec<(u32, i64)> = ids
+                .iter()
+                .map(|&id| (id, index.recent_change(id).unwrap_or(i64::MIN)))
+                .collect();
+            cached.sort_by(|a, b| cmp_i64(a.1, b.1, ascending));
+            for (i, &(id, _)) in cached.iter().enumerate() {
+                ids[i] = id;
+            }
+        }
+        SortKey::RunCount => {
+            let mut cached: Vec<(u32, u64)> = ids
+                .iter()
+                .map(|&id| (id, u64::from(index.run_count(id))))
+                .collect();
+            cached.sort_by(|a, b| cmp_u64(a.1, b.1, ascending));
             for (i, &(id, _)) in cached.iter().enumerate() {
                 ids[i] = id;
             }

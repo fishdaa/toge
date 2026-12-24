@@ -62,7 +62,8 @@ results.
 .TP
 .BR \-sort " \fIkey\fR"
 Sort by
-.BR name ", " path ", " size ", " modified ", or " ext ,
+.BR name ", " path ", " size ", " modified ", " ext ,
+.BR recent\-change ", or " run\-count ,
 optionally followed by
 .BR \-asc " or " \-desc .
 Without a suffix the order is descending unless
@@ -168,6 +169,13 @@ Filter by location.
 .BR size:>100mb ", " dm:today
 Filter by size or modification date.
 .TP
+.BR rc: ", " rc:today ", " rc:last10mins
+Changed while the running daemon watched, at any time or in a period.
+.TP
+.BR runcount:>0 ", " runcount:0
+Filter by how often an item was opened from
+.BR toge\-ui .
+.TP
 .B fuzzy:reprot
 Names close to a word, allowing typos and abbreviations.
 .TP
@@ -213,7 +221,7 @@ Daemon configuration (default
 .IR ~/.config/toge/config.toml ).
 .TP
 .I $XDG_STATE_HOME/toge/
-Index and daemon socket (default
+Index, run history, and daemon socket (default
 .IR ~/.local/state/toge/ ).
 .SH EXAMPLES
 .nf

@@ -389,10 +389,18 @@ fn is_lowercase_ascii(text: &str) -> bool {
         .all(|byte| byte.is_ascii() && !byte.is_ascii_uppercase())
 }
 
-/// Sorted (index-order) IDs that may match, taken from the extension and
-/// trigram indexes, or `None` when the query has no selective seed and every
-/// entry must be scanned. Candidates still need the full matcher.
+/// Sorted (index-order) IDs that may match, taken from the observed changes, the
+/// run counts, or the extension and trigram indexes, or `None` when the query has
+/// no selective seed and every entry must be scanned. Candidates still need the
+/// full matcher.
 pub fn candidate_ids(index: &Index, query: &Query) -> Option<Vec<u32>> {
+    // Few entries have run counts or changes, so checking those is enough.
+    if (query.run_count.as_ref()).is_some_and(|runs| runs.min.is_some_and(|min| min > 0)) {
+        return Some(index.run_ids());
+    }
+    if query.recent_change.is_some() {
+        return Some(index.changed_ids());
+    }
     // Every positive substring term must appear in the name, so all of their
     // trigrams are intersected: a rare term prunes what a common one leaves.
     // Trigrams are indexed on `name.to_lowercase()`, which is context-sensitive
@@ -500,6 +508,18 @@ fn entry_matches(entry: EntryRef<'_>, query: &Query, compiled: &CompiledTerms) -
     }
     if let Some(da) = &query.date_accessed
         && !in_range(entry.accessed, da)
+    {
+        return false;
+    }
+    if let Some(changed) = &query.recent_change
+        && !entry
+            .recent_change()
+            .is_some_and(|time| in_range(time, changed))
+    {
+        return false;
+    }
+    if let Some(runs) = &query.run_count
+        && !in_range(u64::from(entry.run_count()), runs)
     {
         return false;
     }

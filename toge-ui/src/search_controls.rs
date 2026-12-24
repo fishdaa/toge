@@ -215,8 +215,9 @@ fn pills(raw: &str) -> Vec<Pill> {
             let value = value.replace('"', "");
             let filter = match name.as_str() {
                 "path" => !value.is_empty(),
-                "fuzzy" | "dupe" | "sizedupe" | "dm" | "dc" | "da" | "size" | "parent"
-                | "infolder" | "nosubfolders" | "depth" | "parents" | "content" | "attrib" => true,
+                "fuzzy" | "dupe" | "sizedupe" | "dm" | "dc" | "da" | "rc" | "runcount" | "size"
+                | "parent" | "infolder" | "nosubfolders" | "depth" | "parents" | "content"
+                | "attrib" => true,
                 _ => type_filter(&name),
             };
             if !filter || Query::parse(token).is_err() {
@@ -474,7 +475,7 @@ mod tests {
         assert_eq!(
             labels(
                 "ext:pdf;docx dm:thisweek dc:2026-01-02 da:today size:>10mb path:\"my dir\" \
-                 parent:/srv depth:2 fuzzy:reprot dupe: sizedupe: content:\"to do\" report"
+                 rc: rc:last5mins runcount:>=3 parent:/srv depth:2 fuzzy:reprot dupe: sizedupe: content:\"to do\" report"
             ),
             [
                 "ext=pdf;docx",
@@ -483,6 +484,9 @@ mod tests {
                 "da=today",
                 "size=>10mb",
                 "path=my dir",
+                "rc=",
+                "rc=last5mins",
+                "runcount=>=3",
                 "parent=/srv",
                 "depth=2",
                 "fuzzy=reprot",
@@ -492,7 +496,7 @@ mod tests {
             ]
         );
         // Filters still being typed do not count yet.
-        assert!(labels("ext: size:> dm:tod content: path:\"my d").is_empty());
+        assert!(labels("ext: size:> dm:tod rc:last5 runcount:> content: path:\"my d").is_empty());
     }
 
     #[test]

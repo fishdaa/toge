@@ -37,10 +37,11 @@ pub(crate) struct ContentMatches<'a> {
     /// The lock `ids` are valid under.
     pub state: RwLockReadGuard<'a, IndexState>,
     pub ids: Vec<u32>,
-    /// The index's revision and metadata revision when the candidates were
-    /// chosen: later changes are not reflected in `ids`.
+    /// The index's revision, metadata revision and activity revision when the
+    /// candidates were chosen: later changes are not reflected in `ids`.
     pub revision: u64,
     pub metadata_revision: u64,
+    pub activity_revision: u64,
 }
 
 /// Run a query that has `content:` filters, returning its matches in index order
@@ -64,6 +65,7 @@ pub(crate) fn match_contents<'a>(
         let (state, ids) = prepare_query_ids(index_lock, query, index_size, false);
         let revision = state.index.revision();
         let metadata_revision = state.index.metadata_revision();
+        let activity_revision = state.index.activity_revision();
         let mut epoch = state.index.epoch();
         let mut count = state.index.count();
         drop(state);
@@ -118,6 +120,7 @@ pub(crate) fn match_contents<'a>(
             ids,
             revision,
             metadata_revision,
+            activity_revision,
         });
     }
 }

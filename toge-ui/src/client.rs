@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use toge_core::ipc::session::{
     SessionClient, SessionOpen, SessionRequest, SessionResponse, SessionRow,
 };
-use toge_core::ipc::{MAX_IPC_MESSAGE_SIZE, Request, Response, StatusResponse};
+use toge_core::ipc::{MAX_IPC_MESSAGE_SIZE, MAX_RECORDED_RUNS, Request, Response, StatusResponse};
 
 pub fn socket_path() -> PathBuf {
     env::var_os("TOGE_SOCKET").map_or_else(|| default_state_dir().join("toged.sock"), PathBuf::from)
@@ -271,8 +271,45 @@ pub fn status_with_pid(sock: &Path) -> io::Result<(StatusResponse, Option<u32>)>
 
 /// Ask the running daemon to rebuild its index from disk.
 pub fn reindex(sock: &Path) -> io::Result<()> {
-    let mut stream = connect(sock, REINDEX_TIMEOUT)?;
-    send_request(&mut stream, &Request::Reindex)?;
+    request_ok(sock, REINDEX_TIMEOUT, &Request::Reindex)
+}
+
+/// Count one opening of each of `paths`.
+pub fn record_run(sock: &Path, paths: &[PathBuf]) -> io::Result<()> {
+    for paths in paths.chunks(MAX_RECORDED_RUNS) {
+        let paths = paths
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect();
+        run_history_request(sock, &Request::RecordRun { paths })?;
+    }
+    Ok(())
+}
+
+/// Forget which files were opened.
+pub fn clear_run_history(sock: &Path) -> io::Result<()> {
+    run_history_request(sock, &Request::ClearRunHistory)
+}
+
+fn run_history_request(sock: &Path, request: &Request) -> io::Result<()> {
+    request_ok(sock, STATUS_TIMEOUT, request).map_err(|error| {
+        if unknown_request(&error) {
+            // A daemon from before run history, still running after an update.
+            io::Error::other("The running toged is too old for run history. Restart it.")
+        } else {
+            error
+        }
+    })
+}
+
+/// Whether the daemon answered that it does not know the request.
+fn unknown_request(error: &io::Error) -> bool {
+    error.to_string() == "unknown request type"
+}
+
+fn request_ok(sock: &Path, timeout: Duration, request: &Request) -> io::Result<()> {
+    let mut stream = connect(sock, timeout)?;
+    send_request(&mut stream, request)?;
     match read_response(&mut stream)? {
         Response::Ok => Ok(()),
         Response::Error(error) => Err(io::Error::other(error)),
@@ -302,20 +339,19 @@ pub fn open_session(
     register: impl Fn(&UnixStream) -> io::Result<()>,
     mut preview: impl FnMut(Vec<SessionRow>) -> io::Result<()>,
 ) -> io::Result<(SessionClient<UnixStream>, Vec<SessionRow>)> {
-    let unsupported = |error: &io::Error| error.to_string() == "unknown request type";
     let connection = connect(sock, QUERY_TIMEOUT)?;
     register(&connection)?;
     let opened = SessionClient::open_with_page(connection, open.clone(), rows, &mut preview);
     match opened {
         // A daemon from before inline first pages, still running after an update.
-        Err(error) if unsupported(&error) => {}
+        Err(error) if unknown_request(&error) => {}
         opened => return opened.map_err(response_error),
     }
     let connection = connect(sock, QUERY_TIMEOUT)?;
     register(&connection)?;
     let mut session = SessionClient::open_with_preview(connection, open.clone(), preview).map_err(
         |error| {
-            if unsupported(&error) {
+            if unknown_request(&error) {
                 io::Error::other(
                     "Daemon does not support progressive result sessions. Restart or rebuild toged.",
                 )
@@ -378,6 +414,44 @@ mod tests {
         let error = read_response(&mut reader).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         assert!(error.to_string().contains("Daemon response timed out"));
+    }
+
+    #[test]
+    fn runs_are_recorded_in_bounded_requests_and_old_daemons_are_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = thread::spawn(move || {
+            let mut received = Vec::new();
+            for (number, stream) in listener.incoming().take(3).enumerate() {
+                let mut stream = stream.unwrap();
+                let bytes = read_frame(&mut stream, MAX_IPC_MESSAGE_SIZE)
+                    .unwrap()
+                    .unwrap();
+                received.push(Request::decode(&bytes).unwrap());
+                let response = if number < 2 {
+                    Response::Ok
+                } else {
+                    Response::Error("unknown request type".into())
+                };
+                write_frame(&mut stream, &response.encode()).unwrap();
+            }
+            received
+        });
+        let paths = vec![PathBuf::from("/tmp/a"); MAX_RECORDED_RUNS + 1];
+        record_run(&path, &paths).unwrap();
+        let error = clear_run_history(&path).unwrap_err();
+        assert!(error.to_string().contains("too old"), "{error}");
+        let counts: Vec<_> = server
+            .join()
+            .unwrap()
+            .iter()
+            .map(|request| match request {
+                Request::RecordRun { paths } => paths.len(),
+                _ => 0,
+            })
+            .collect();
+        assert_eq!(counts, [MAX_RECORDED_RUNS, 1, 0]);
     }
 
     #[test]

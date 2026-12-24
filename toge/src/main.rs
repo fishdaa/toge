@@ -39,6 +39,8 @@ fn usage() {
     println!("  fuzzy:reprot          Names close to a word, allowing typos and abbreviations");
     println!("  content:todo          Files containing a text (read after all other filters)");
     println!("  dm:thisweek           Modified this week; also lastweek, thismonth, lastmonth");
+    println!("  rc:last10mins         Changes seen by the daemon; also rc:today, rc:last1hour");
+    println!("  runcount:>0           Opened from toge-ui before; sort with --sort run-count");
     println!("  dupe:                 Matches that share their name with another match");
     println!("  sizedupe:             Files that share their size with another match");
     println!();

@@ -114,6 +114,21 @@ when all files have been read. Closing the connection stops the scan. An open se
 reads the files again after index changes, but at most every ten seconds and with
 pauses of 20 times the last scan's duration; removed files leave its results at once.
 
+## Recent changes and run history
+
+Entries the watcher sees being created, modified, or renamed get a time, which `rc:` and
+`sort:recent-change-desc` search and sort by. The times are kept in memory only: they
+cost nothing until something changes, and are gone when the daemon stops. A renamed
+folder counts as changed, the items in it do not. Changes found by a scan, such as those
+made while the daemon was not running, have no time.
+
+`Request::RecordRun` counts one opening of each path it names (up to 1,024), and
+`Request::ClearRunHistory` forgets all counts. They are kept in `run-history.tsv` in the
+state directory, readable only by you, for up to 5,000 paths; the least opened and oldest
+make room for new ones. `toge-ui` records what it opens, and `runcount:` and
+`sort:run-count-desc` work in every client. Older daemons answer these requests with
+`unknown request type`.
+
 ## Streaming results
 
 The daemon accepts `Request::StreamQuery` on one connection and emits bounded

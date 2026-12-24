@@ -115,6 +115,12 @@ return focus to the search input. Pressing `Escape` dismisses any open overlay
 pressing `Escape` a second time when the search field is empty hides/dismisses
 the window.
 
+Files and folders you open from Toge are counted, so that `runcount:>0` finds them again,
+also with the `toge` command. `sort:run-count-desc` puts the most opened first; like any
+`sort:`, it gives way to a column order chosen in the table. Turn counting off or clear
+the counts in Options → General. `rc:last10mins` lists what changed on disk while
+the daemon was watching.
+
 The activity rail on the left edge holds, from the top:
 
 - **Search**: focuses the search field
