@@ -687,3 +687,21 @@ fn sessions_and_streams_answer_media_filters() {
         Response::Error(_)
     ));
 }
+
+#[test]
+fn negated_media_filters_keep_extension_eligibility_with_content_and_other_media() {
+    let svg_needle = br#"<svg width="1001" height="1000"><!-- needle --></svg>"#;
+    let files = Files::new(&[
+        ("a.txt", svg_needle),
+        ("b.svg", svg_needle),
+        ("c.mp3", svg_needle),
+    ]);
+    assert_eq!(files.query("content:needle"), ["a.txt", "b.svg", "c.mp3"]);
+    assert_eq!(files.query("width:>1000"), ["b.svg"]);
+    assert_eq!(files.query("!width:>1000"), ["a.txt", "c.mp3"]);
+    assert_eq!(
+        files.query("!width:>1000 content:needle"),
+        ["a.txt", "c.mp3"]
+    );
+    assert_eq!(files.query("!width:>1000 !artist:foo"), ["a.txt", "c.mp3"]);
+}

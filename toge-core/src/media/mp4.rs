@@ -82,11 +82,18 @@ pub(super) fn read<R: Read + Seek>(
     Some(())
 }
 
+fn within(body: &Range<u64>, needed: u64) -> Option<u64> {
+    (body.start.checked_add(needed)? <= body.end).then_some(body.start)
+}
+
 fn duration<R: Read + Seek>(source: &mut Source<R>, movie: &Range<u64>) -> Option<(u64, u64)> {
-    let header = find(source, movie, *b"mvhd")?.start;
+    let body = find(source, movie, *b"mvhd")?;
+    let header = within(&body, 1)?;
     let (rate, count) = if source.u8(header)? == 1 {
+        within(&body, 32)?;
         (source.u32_be(header + 20)?, source.u64_be(header + 24)?)
     } else {
+        within(&body, 20)?;
         let count = source.u32_be(header + 16)?;
         // All ones stand for an unknown duration.
         let count = if count == u32::MAX { 0 } else { count.into() };
@@ -97,10 +104,13 @@ fn duration<R: Read + Seek>(source: &mut Source<R>, movie: &Range<u64>) -> Optio
     }
     // Files made in fragments tell it elsewhere, if at all.
     let extends = find(source, movie, *b"mvex")?;
-    let header = find(source, &extends, *b"mehd")?.start;
+    let body = find(source, &extends, *b"mehd")?;
+    let header = within(&body, 1)?;
     let count = if source.u8(header)? == 1 {
+        within(&body, 12)?;
         source.u64_be(header + 4)?
     } else {
+        within(&body, 8)?;
         source.u32_be(header + 4)?.into()
     };
     Some((count, rate.into()))
@@ -109,13 +119,16 @@ fn duration<R: Read + Seek>(source: &mut Source<R>, movie: &Range<u64>) -> Optio
 /// Width and height of a video track, as shown.
 fn track_size<R: Read + Seek>(source: &mut Source<R>, track: &Range<u64>) -> Option<(u64, u64)> {
     let media = find(source, track, *b"mdia")?;
-    let handler = find(source, &media, *b"hdlr")?.start;
+    let handler = within(&find(source, &media, *b"hdlr")?, 12)?;
     // Subtitle tracks have a size too.
     if &source.array::<4>(handler + 8)? != b"vide" {
         return None;
     }
-    let header = find(source, track, *b"tkhd")?.start;
-    let matrix = header + if source.u8(header)? == 1 { 52 } else { 40 };
+    let body = find(source, track, *b"tkhd")?;
+    let header = within(&body, 1)?;
+    let offset = if source.u8(header)? == 1 { 52 } else { 40 };
+    within(&body, offset + 44)?;
+    let matrix = header + offset;
     let (a, b) = (source.u32_be(matrix)?, source.u32_be(matrix + 4)?);
     // Rounded from 16.16 fixed point.
     let size = |value: u32| (u64::from(value) + 0x8000) >> 16;

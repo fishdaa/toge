@@ -93,6 +93,15 @@ impl Fields {
         }
     }
 
+    #[must_use]
+    pub fn intersect(self, other: Self) -> Self {
+        Self {
+            dimensions: self.dimensions && other.dimensions,
+            duration: self.duration && other.duration,
+            tags: self.tags && other.tags,
+        }
+    }
+
     fn overlap(self, other: Self) -> bool {
         (self.dimensions && other.dimensions)
             || (self.duration && other.duration)
@@ -128,6 +137,21 @@ enum Tag {
 }
 
 impl MediaInfo {
+    /// Drop fields that the file extension does not support.
+    pub fn mask(&mut self, allowed: Fields) {
+        if !allowed.dimensions {
+            self.dimensions = None;
+        }
+        if !allowed.duration {
+            self.duration_ms = None;
+        }
+        if !allowed.tags {
+            self.artist.clear();
+            self.album.clear();
+            self.title.clear();
+        }
+    }
+
     fn set_dimensions(&mut self, width: u64, height: u64) {
         if let (Ok(width @ 1..), Ok(height @ 1..)) = (u32::try_from(width), u32::try_from(height)) {
             self.dimensions = Some((width, height));

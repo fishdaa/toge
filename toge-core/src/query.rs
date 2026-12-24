@@ -531,11 +531,17 @@ fn parse_media_test(name: &str, value: &str) -> Result<MediaTest, ParseError> {
         "width" => MediaTest::Width(pixels()?),
         "height" => MediaTest::Height(pixels()?),
         "aspect" => {
+            let trimmed = value.trim();
             let mut range = parse_range(name, value, |text| {
                 parse_ratio(text.trim()).ok_or_else(|| invalid("16:9, 1.5, >1 or 1.3..1.8"))
             })?;
             // Few files have the exact ratio: 1366x768 passes for 16:9.
-            if let (Some(min), Some(max)) = (range.min, range.max)
+            // Explicit ranges (such as `1..1` or `1-1`) stay exact.
+            let explicit_range = trimmed.contains("..")
+                || trimmed.starts_with(['>', '<', '='])
+                || trimmed.contains('-');
+            if !explicit_range
+                && let (Some(min), Some(max)) = (range.min, range.max)
                 && min == max
             {
                 range = RangeFilter {

@@ -430,3 +430,38 @@ fn the_index_only_leaves_files_that_can_match() {
     assert_eq!(Fields::of_extension("é"), Fields::NONE);
     assert_eq!(Fields::of_extension("longer"), Fields::NONE);
 }
+
+#[test]
+fn explicit_equal_aspect_range_is_exact_and_truncated_mp4_boxes_do_not_bleed() {
+    let svg = MediaInfo {
+        dimensions: Some((1001, 1000)),
+        ..Default::default()
+    };
+    assert!(MediaMatcher::new(&Query::parse("aspect:1").unwrap()).matches(&svg));
+    assert!(!MediaMatcher::new(&Query::parse("aspect:1..1").unwrap()).matches(&svg));
+    assert!(!MediaMatcher::new(&Query::parse("aspect:1-1").unwrap()).matches(&svg));
+
+    // An empty `mvhd` followed by a `free` box containing plausible timescale/duration bytes
+    // must not yield a fabricated duration.
+    let mut mp4 = Vec::new();
+    let ftyp = b"isom    isom";
+    mp4.extend_from_slice(&(8 + u32::try_from(ftyp.len()).unwrap()).to_be_bytes());
+    mp4.extend_from_slice(b"ftyp");
+    mp4.extend_from_slice(ftyp);
+
+    let mut free_body = vec![0u8; 20];
+    free_body[12..16].copy_from_slice(&1000u32.to_be_bytes());
+    free_body[16..20].copy_from_slice(&5000u32.to_be_bytes());
+    let mvhd_size = 8u32; // empty body
+    let free_size = 8 + u32::try_from(free_body.len()).unwrap();
+    mp4.extend_from_slice(&(8 + mvhd_size + free_size).to_be_bytes());
+    mp4.extend_from_slice(b"moov");
+    mp4.extend_from_slice(&mvhd_size.to_be_bytes());
+    mp4.extend_from_slice(b"mvhd");
+    mp4.extend_from_slice(&free_size.to_be_bytes());
+    mp4.extend_from_slice(b"free");
+    mp4.extend_from_slice(&free_body);
+
+    let info = read(std::io::Cursor::new(mp4), Fields::VIDEO);
+    assert_eq!(info.duration_ms, None);
+}

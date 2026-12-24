@@ -51,21 +51,33 @@ impl FileMatcher {
 
     /// Whether an entry that passed all other filters matches, if its type tells.
     fn decide_unread(&self, extension: &str, is_dir: bool) -> Option<bool> {
+        let media = (self.media.as_ref())
+            .map_or(Some(true), |media| media.decide_unread(extension, is_dir));
+        if media == Some(false) {
+            return Some(false);
+        }
         if self.content.is_some() {
             return None;
         }
-        (self.media.as_ref()).map_or(Some(true), |media| media.decide_unread(extension, is_dir))
+        media
     }
 
     /// Whether the file at `path` matches. One that cannot be read holds neither
     /// text nor metadata. `buffer` is reused between files.
     fn matches(&self, roots: &[PathBuf], path: &Path, buffer: &mut Vec<u8>) -> bool {
+        let ext = path.extension().and_then(|ext| ext.to_str()).unwrap_or("");
         self.media.as_ref().is_none_or(|matcher| {
-            let info = open_regular(roots, path, u64::MAX)
+            if let Some(decided) = matcher.decide_unread(ext, false) {
+                return decided;
+            }
+            let allowed = media::Fields::of_extension(ext);
+            let wanted = matcher.wanted().intersect(allowed);
+            let mut info = open_regular(roots, path, u64::MAX)
                 .ok()
                 .flatten()
-                .map(|file| media::read(file, matcher.wanted()))
+                .map(|file| media::read(file, wanted))
                 .unwrap_or_default();
+            info.mask(allowed);
             matcher.matches(&info)
         }) && self.content.as_ref().is_none_or(|matcher| {
             read_text(roots, path, buffer).unwrap_or(false) && matcher.matches(buffer)

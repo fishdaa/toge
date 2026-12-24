@@ -494,14 +494,16 @@ fn pills(search: &Search, custom: &[CustomFilter]) -> Vec<Pill> {
             let token = &raw[range.clone()];
             let (name, value) = modifier(token)?;
             let value = value.replace('"', "");
+            let is_media = is_media_filter(name.strip_prefix('!').unwrap_or(&name));
             let filter = match name.as_str() {
                 "path" => !value.is_empty(),
                 "fuzzy" | "dupe" | "sizedupe" | "dm" | "dc" | "da" | "rc" | "runcount" | "size"
                 | "parent" | "infolder" | "nosubfolders" | "depth" | "parents" | "content"
                 | "attrib" => true,
-                _ => type_filter(&name) || is_media_filter(name.trim_start_matches('!')),
+                _ => type_filter(&name) || is_media,
             };
-            if !filter || Query::parse(token).is_err() {
+            let parsed = filter.then(|| Query::parse(token).ok()).flatten()?;
+            if is_media && parsed.media.is_empty() {
                 return None;
             }
             // The only type filter is the chosen preset, which has a better name.
@@ -1286,5 +1288,11 @@ mod tests {
             );
             ui.invoke_filter_removed(0);
         }
+    }
+
+    #[test]
+    fn double_negated_media_token_is_not_a_media_pill() {
+        assert!(labels_with("!!width:1001", &[]).is_empty());
+        assert_eq!(labels_with("!width:1001", &[]), ["!width=1001"]);
     }
 }
