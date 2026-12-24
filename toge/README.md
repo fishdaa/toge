@@ -48,7 +48,7 @@ Search text may contain filters, for example:
   artist:miles          Audio and video by tag; also album: and title:
   dm:thisweek           Modified this week; also lastweek, thismonth, lastmonth
   rc:last10mins         Changes seen by the daemon; also rc:today, rc:last1hour
-  runcount:>0           Opened from toge-ui before; sort with --sort run-count
+  runcount:>0           Opened from Toge before; sort with --sort run-count
   dupe:                 Matches that share their name with another match
   sizedupe:             Files that share their size with another match
   rust:parser           Your own filter with the macro rust, and a term
@@ -63,6 +63,7 @@ Info:
   -status               Daemon status
   -save-db              Force daemon to save index
   -reindex              Force daemon to rebuild index
+  -record-run <path>    Count a file or folder as opened (repeatable)
   doctor [--json]       Check the daemon, index, watcher, config and desktop portal
                         (search for the word itself with: toge -- doctor)
   update --check [--json]
@@ -144,6 +145,14 @@ itself, the daemon runs in its own process group.
 
 Any sort request (`-sort`, `-s`, `/o…`, or an inline `sort:` modifier) makes
 `--stream` emit results in sorted order instead of index order.
+
+### Run history from launchers
+
+`toge -record-run <path>` counts a file or folder as opened, so that `runcount:` finds it
+and `--sort run-count` ranks it. It is meant for launchers that list results with `toge`
+and open them on their own, such as the Noctalia plugin. Nothing is counted while run
+history is turned off in Options → General of `toge-ui`. The command does not start the
+daemon, and exits with code 1 when the daemon does not answer.
 
 ### Diagnostics
 

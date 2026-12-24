@@ -849,3 +849,59 @@ fn media_filters_read_files_through_the_daemon() {
     assert!(error.contains("invalid width: wide"), "{error}");
     cleanup(&dir, &mut child);
 }
+
+#[test]
+fn launchers_can_count_what_they_open() {
+    if !uds_available("record-run") {
+        return;
+    }
+    let (dir, state, cfg, root) = setup("record-run");
+    let sock = socket_path("record-run");
+    let preferences = dir.join("config/toge/slint-ui.toml");
+    fs::create_dir_all(preferences.parent().unwrap()).unwrap();
+    let (file, other) = (root.join("foo.txt"), root.join("food.txt"));
+    let (file, other) = (file.to_str().unwrap(), other.to_str().unwrap());
+    let toge = |args: &[&str]| {
+        Command::new(ndl_binary())
+            .env("TOGE_SOCKET", &sock)
+            .env("XDG_CONFIG_HOME", dir.join("config"))
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    let output = toge(&["--record-run", file]);
+    assert_eq!(output.status.code(), Some(1), "no daemon to count it");
+    assert!(!output.stderr.is_empty());
+    assert!(!sock.exists(), "a daemon was started");
+
+    let mut child = spawn_needled(&[
+        "--socket",
+        sock.to_str().unwrap(),
+        "--config",
+        cfg.to_str().unwrap(),
+        "--state-dir",
+        state.to_str().unwrap(),
+        "--clean",
+    ]);
+    assert!(wait_for_ready(&sock, 10_000), "daemon not ready");
+    let counted = |query: &str| {
+        let output = toge(&["-get-result-count", query]);
+        String::from_utf8(output.stdout).unwrap().trim().to_string()
+    };
+    assert!(toge(&["--record-run", file]).status.success());
+    assert!(
+        toge(&["-record-run", file, "-record-run", other])
+            .status
+            .success()
+    );
+    assert_eq!(counted("runcount:2"), "1");
+    assert_eq!(counted("runcount:1"), "1");
+
+    // Turned off in the desktop client: that is no error, and nothing is kept.
+    fs::write(&preferences, "run_history_enabled = false\n").unwrap();
+    assert!(toge(&["--record-run", file]).status.success());
+    assert_eq!(counted("runcount:2"), "1");
+    assert_eq!(counted("runcount:3"), "0");
+    cleanup(&dir, &mut child);
+}

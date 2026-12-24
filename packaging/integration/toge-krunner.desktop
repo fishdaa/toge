@@ -1,0 +1,16 @@
+[Desktop Entry]
+Type=Service
+Name=Toge
+Comment=Find files and folders in the Toge index
+Icon=toge
+X-KDE-ServiceTypes=Plasma/Runner
+X-KDE-PluginInfo-Name=toge
+X-KDE-PluginInfo-License=Apache-2.0
+X-KDE-PluginInfo-Website=https://github.com/fishdaa/toge
+X-KDE-PluginInfo-EnabledByDefault=true
+X-Plasma-API=DBus
+X-Plasma-DBusRunner-Service=io.github.fishdaa.Toge.SearchProvider
+X-Plasma-DBusRunner-Path=/krunner
+X-Plasma-Request-Actions-Once=true
+X-Plasma-Runner-Syntaxes=:q:,ext:pdf :q:
+X-Plasma-Runner-Syntax-Descriptions=Finds files and folders whose name contains :q:,Finds PDF files whose name contains :q:. Other Toge filters work too.

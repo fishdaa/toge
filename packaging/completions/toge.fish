@@ -69,5 +69,6 @@ complete -c toge -o hide-empty-search-results -l hide-empty-search-results -d 'P
 complete -c toge -o status -l status -d 'Show daemon status'
 complete -c toge -o save-db -l save-db -d 'Force the daemon to save its index'
 complete -c toge -o reindex -l reindex -d 'Force the daemon to rebuild its index'
+complete -c toge -o record-run -l record-run -r -F -d 'Count a file or folder as opened'
 complete -c toge -s h -o help -l help -d 'Show help'
 complete -c toge -s v -o version -l version -d 'Show version'

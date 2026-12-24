@@ -6,7 +6,7 @@ use ksni::blocking::{Handle, TrayMethods};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Action {
     Window(Request),
     About,
@@ -62,10 +62,10 @@ impl ksni::Tray for Tray {
     }
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
         MENU.iter()
-            .map(|entry| match *entry {
+            .map(|entry| match entry.clone() {
                 Some((label, action)) => ksni::menu::StandardItem {
                     label: label.into(),
-                    activate: Box::new(move |_: &mut Self| dispatch(action)),
+                    activate: Box::new(move |_: &mut Self| dispatch(action.clone())),
                     ..Default::default()
                 }
                 .into(),
@@ -95,7 +95,7 @@ impl ksni::Tray for Tray {
 /// Called on the tray thread; window work happens on the Slint event loop.
 fn dispatch(action: Action) {
     let _ = slint::invoke_from_event_loop(move || match action {
-        Action::Window(request) => windows::handle(request),
+        Action::Window(request) => windows::handle(&request),
         Action::About => windows::show_about(),
         Action::Options => windows::show_options(),
         Action::Quit => {
@@ -134,7 +134,11 @@ mod tests {
 
     #[test]
     fn menu_offers_window_requests_about_options_and_quit() {
-        let actions: Vec<_> = MENU.iter().flatten().map(|(_, action)| *action).collect();
+        let actions: Vec<_> = MENU
+            .iter()
+            .flatten()
+            .map(|(_, action)| action.clone())
+            .collect();
         assert_eq!(
             actions,
             [

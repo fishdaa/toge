@@ -7,8 +7,9 @@ beside the binary archives. Beta and nightly releases carry the archives only.
 
 | Path | Purpose |
 | --- | --- |
-| `install-files.sh` | Installs binaries, the `toge-slint` compatibility symlink to `toge-ui`, desktop entry, icon, completions, and man page below a destination root. Every package uses it, so the layout is defined once. |
+| `install-files.sh` | Installs binaries, the `toge-slint` compatibility symlink to `toge-ui`, desktop entry, icon, completions, man page, and desktop integration below a destination root. Every package uses it, so the layout is defined once. |
 | `completions/`, `man/` | Shell completions and `toge(1)`, also shipped in the release archive and installed by `scripts/install.sh` |
+| `integration/` | D-Bus service, GNOME Shell and KRunner search provider descriptors, and the Dolphin service menu, also shipped in the release archive |
 | `toge.spec` | RPM spec; builds from the tagged source, or packages existing binaries `--with prebuilt` |
 | `rpm/build-rpm.sh` | Builds an `.rpm` from release binaries |
 | `deb/build-deb.sh` | Builds a `.deb` from release binaries |

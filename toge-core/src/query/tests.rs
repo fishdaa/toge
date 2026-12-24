@@ -686,3 +686,31 @@ fn media_texts_can_be_quoted_and_negated() {
     let text = TextTerm::Substring("artist:foo".into());
     assert_eq!(literal.terms, [TextTerm::Not(Box::new(text))]);
 }
+
+#[test]
+fn under_takes_full_folders_that_add_up() {
+    let under = |raw: &str| Query::parse(raw).unwrap().under;
+    assert_eq!(under("under:/home/me"), ["/home/me"]);
+    assert_eq!(
+        under("under:\"/a b/size:>1 !x|y*\""),
+        ["/a b/size:>1 !x|y*"]
+    );
+    assert_eq!(under("UNDER://a/.//b/"), ["/a/b"]);
+    assert_eq!(under("under:/"), ["/"]);
+    for raw in [
+        "under:",
+        "under:docs",
+        "under:./a",
+        "under:~/a",
+        "under:/a/../b",
+    ] {
+        let error = Query::parse(raw).unwrap_err().to_string();
+        assert!(error.contains("full path"), "{raw}: {error}");
+    }
+    // Nothing that follows replaces or widens it, and it changes nothing else.
+    let query = Query::parse("under:/a path:b under:/c parent:/d nopath: nocase:").unwrap();
+    assert_eq!(query.under, ["/a", "/c"]);
+    assert_eq!(query.path_filter.as_deref(), Some("b"));
+    let query = Query::parse("under:/a report").unwrap();
+    assert!(!query.match_path && !query.match_case && query.path_filter.is_none());
+}

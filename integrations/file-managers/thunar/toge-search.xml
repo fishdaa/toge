@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Copy the <action> element into ~/.config/Thunar/uca.xml. Thunar quotes %f itself. -->
+<actions>
+<action>
+	<icon>toge</icon>
+	<name>Search in Toge…</name>
+	<unique-id>toge-search-in-folder</unique-id>
+	<command>toge-ui --in-folder %f</command>
+	<description>Search in this folder and its subfolders</description>
+	<range>1</range>
+	<patterns>*</patterns>
+	<directories/>
+</action>
+</actions>

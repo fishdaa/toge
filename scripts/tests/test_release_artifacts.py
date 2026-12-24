@@ -11,6 +11,11 @@ import unittest
 REPO = pathlib.Path(__file__).resolve().parents[2]
 
 
+INTEGRATION = tuple(
+    f"integration/{path.name}" for path in sorted((REPO / "packaging/integration").iterdir())
+)
+
+
 class ReleaseArtifactsTest(unittest.TestCase):
     def test_archive_contains_slint_and_matching_tools_for_each_architecture(self):
         for architecture in ("linux-x86_64", "linux-aarch64"):
@@ -36,7 +41,7 @@ class ReleaseArtifactsTest(unittest.TestCase):
                 (root / "packaging").mkdir()
                 for name in ("toge.desktop", "toge.svg"):
                     (root / "packaging" / name).write_text(name)
-                for name in ("completions/toge.bash", "completions/_toge", "completions/toge.fish", "man/toge.1"):
+                for name in ("completions/toge.bash", "completions/_toge", "completions/toge.fish", "man/toge.1", *INTEGRATION):
                     (root / "packaging" / name).parent.mkdir(exist_ok=True)
                     (root / "packaging" / name).write_text(name)
                 subprocess.run(
@@ -46,7 +51,7 @@ class ReleaseArtifactsTest(unittest.TestCase):
                 stem = f"toge-v0.2.0-{architecture}"
                 archive = root / "dist" / f"{stem}.tar.gz"
                 with tarfile.open(archive) as packaged:
-                    expected = {"toge", "toged", "toge-ui", "README.md", "README-slint.md", "CHANGELOG.md", "LICENSE", "install.sh", "uninstall.sh", "toge.desktop", "toge.svg", "toge.bash", "_toge", "toge.fish", "toge.1"}
+                    expected = {"toge", "toged", "toge-ui", "README.md", "README-slint.md", "CHANGELOG.md", "LICENSE", "install.sh", "uninstall.sh", "toge.desktop", "toge.svg", "toge.bash", "_toge", "toge.fish", "toge.1", *(name.split("/")[1] for name in INTEGRATION)}
                     members = {pathlib.PurePosixPath(m.name).name: m for m in packaged.getmembers() if m.isfile()}
                     self.assertEqual(set(members), expected)
                     (link,) = [m for m in packaged.getmembers() if m.name == f"{stem}/toge-slint"]
@@ -54,7 +59,7 @@ class ReleaseArtifactsTest(unittest.TestCase):
                     self.assertEqual(link.linkname, "toge-ui")
                     # install.sh looks these up by path relative to itself.
                     paths = {m.name for m in packaged.getmembers()}
-                    for name in ("completions/toge.bash", "completions/_toge", "completions/toge.fish", "man/toge.1"):
+                    for name in ("completions/toge.bash", "completions/_toge", "completions/toge.fish", "man/toge.1", *INTEGRATION):
                         self.assertIn(f"{stem}/{name}", paths)
                     for name in ("toge", "toged", "toge-ui"):
                         self.assertTrue(members[name].mode & 0o111)

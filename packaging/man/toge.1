@@ -143,6 +143,12 @@ Force the daemon to save its index.
 .B \-reindex
 Force the daemon to rebuild its index.
 .TP
+.BR \-record\-run " \fIpath\fR"
+Count a file or folder as opened, for launchers that open results themselves.
+Repeatable.
+Does nothing while run history is turned off in
+.BR toge\-ui .
+.TP
 .BR \-h ", " \-help
 Show a short help text.
 .TP
@@ -170,6 +176,10 @@ Filter by extension or type.
 .BR path:src ", " parent:/home/u ", " depth:2..4
 Filter by location.
 .TP
+.B under:/home/u/docs
+Everything in a folder and its subfolders.
+Takes the full path of the folder and always matches case.
+.TP
 .BR size:>100mb ", " dm:today
 Filter by size or modification date.
 .TP
@@ -177,8 +187,7 @@ Filter by size or modification date.
 Changed while the running daemon watched, at any time or in a period.
 .TP
 .BR runcount:>0 ", " runcount:0
-Filter by how often an item was opened from
-.BR toge\-ui .
+Filter by how often an item was opened from Toge.
 .TP
 .B content:todo
 Files containing a text.

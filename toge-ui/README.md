@@ -79,7 +79,17 @@ toge-ui --new-window   # open another search window
 toge-ui --toggle       # hide the current window, or show it again
 toge-ui --hide         # hide the current window
 toge-ui --background   # start in the tray/background without opening a window
+toge-ui --query "ext:pdf report"             # search for a text
+toge-ui --in-folder ~/Documents              # search in a folder and its subfolders
+toge-ui --in-folder . --query todo --new-window
 ```
+
+`--query` replaces the search of the current window, or starts Toge with it, and takes
+the text as it is, also when it starts with a dash. `--in-folder` searches for
+`under:"/home/you/Documents"`, after following links in the path: only what is in that folder
+or its subfolders is found, and filters in `--query` can narrow that but not widen it. Folders with a quotation mark (`"`) in their path are refused,
+because the query syntax cannot express them. Wrong options end with status 2. On Wayland
+the compositor decides whether a window that is already open gets the focus.
 
 With no GUI running, show, new-window, and toggle start one; hide has no effect;
 `--background` starts `toged` and keeps `toge-ui` running hidden in the tray with
@@ -100,6 +110,47 @@ Window, About Toge, Options… and Quit. While the icon is registered, closing t
 the GUI running in the tray, and Quit exits. Without a StatusNotifierItem host, or if the
 host goes away while no window is open, the GUI exits as before.
 
+## Desktop search
+
+GNOME Shell and KRunner ask Toge for results over D-Bus, at the name
+`io.github.fishdaa.Toge.SearchProvider`. The desktop starts `toge-ui --search-provider` for
+that; it opens no window, needs no running Toge, and exits after 90 seconds without a
+search. The packages and `scripts/install.sh` install its files:
+
+| File in `/usr/share` | For |
+| --- | --- |
+| `dbus-1/services/io.github.fishdaa.Toge.SearchProvider.service` | D-Bus, to start the program |
+| `gnome-shell/search-providers/io.github.fishdaa.Toge.search-provider.ini` | GNOME Shell |
+| `krunner/dbusplugins/toge-krunner.desktop` | KRunner |
+
+- A search needs two characters or more and lists up to 20 results: names that start with the
+  text first. Searches over 4 KiB find nothing. All query syntax and your custom filters work, for example `ext:pdf report`.
+- Opening a result starts its default app and counts for `runcount:`, unless counting is off.
+- In KRunner, a result also has **Open containing folder** and **Search in Toge**, which
+  opens the search that found it. In
+  GNOME, activating the Toge icon beside the results opens the search in Toge.
+- `toged` is started if needed, but only once there is an index: open Toge first to
+  choose the folders. A search gives up after 1.5 seconds, for example while the index loads.
+- Turn it off in GNOME under Settings → Search, or in KDE under System Settings → Plasma
+  Search.
+- GNOME Shell only reads system folders. After `install.sh` with a prefix in your home folder,
+  copy the `.ini` file to `/usr/local/share/gnome-shell/search-providers/` (the installer prints
+  the command) and log in again.
+
+To see what the desktop gets, without installing anything:
+
+```bash
+toge-ui --search-provider &
+gdbus call --session --dest io.github.fishdaa.Toge.SearchProvider \
+  --object-path /io/github/fishdaa/Toge/SearchProvider \
+  --method org.gnome.Shell.SearchProvider2.GetInitialResultSet "['report']"
+```
+
+“Search in Toge” in file managers is described in
+[file manager menus](../integrations/file-managers/README.md).
+
+## Build
+
 Build requires Rust and Linux development
 libraries for Winit rendering (including fontconfig and xkbcommon).
 Use the repository's pinned Rust toolchain; Slint 1.17.1 requires Rust 1.92
@@ -115,7 +166,7 @@ return focus to the search input. Pressing `Escape` dismisses any open overlay
 pressing `Escape` a second time when the search field is empty hides/dismisses
 the window.
 
-Files and folders you open from Toge are counted, so that `runcount:>0` finds them again,
+Files and folders you open from Toge, the desktop search or the Noctalia plugin are counted, so that `runcount:>0` finds them again,
 also with the `toge` command. `sort:run-count-desc` puts the most opened first; like any
 `sort:`, it gives way to a column order chosen in the table. Turn counting off or clear
 the counts in Options → General. `rc:last10mins` lists what changed on disk while

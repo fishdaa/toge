@@ -3,8 +3,8 @@
 **Fast local file search for Linux, built as a daemon-backed Rust workspace.**
 
 Toge is an open source project for indexing local files and searching them through
-a CLI, a Slint desktop client, or a Noctalia launcher plugin. All clients query
-the same local daemon. The aim is immediate search with lightweight clients that
+a CLI, a Slint desktop client, the search of GNOME Shell and KDE Plasma, or a
+Noctalia launcher plugin. All clients query the same local daemon. The aim is immediate search with lightweight clients that
 work well interactively and in shell scripts and automation.
 
 ## Why Toge
@@ -43,8 +43,8 @@ Repository layout:
 ├── toged/         # daemon binary sources
 ├── toge/          # CLI binary sources
 ├── toge-ui/       # desktop GUI sources
-├── integrations/ # Noctalia launcher plugin
-├── packaging/    # distribution packages, shell completions, and man page
+├── integrations/ # Noctalia launcher plugin and file manager menus
+├── packaging/    # distribution packages, desktop search files, completions, and man page
 ├── scripts/      # installer, dev launcher, benchmarks, and release helpers
 ├── docs/         # contributor and agent guides
 └── .github/      # CI, release, and repo automation
@@ -59,6 +59,8 @@ The runtime model is:
 3. `toge` sends search requests over a Unix domain socket and prints results
 4. `toge-ui` keeps results in daemon sessions and fetches visible pages
 5. The Noctalia plugin invokes `toge` for JSON results and daemon status
+6. GNOME Shell and KRunner start `toge-ui --search-provider` over D-Bus, which asks
+   `toged` and exits when idle
 
 Each crate's README documents its part of this flow: [toge-core](toge-core/README.md), [toged](toged/README.md), [toge](toge/README.md), and [toge-ui](toge-ui/README.md).
 See the [Noctalia integration guide](integrations/noctalia/toge/README.md) for
@@ -88,7 +90,7 @@ Install the latest Linux release with:
 curl -fsSL https://raw.githubusercontent.com/fishdaa/toge/main/scripts/install.sh | sh
 ```
 
-Or download the archive for your architecture from [GitHub Releases](https://github.com/fishdaa/toge/releases), extract it, and run `./install.sh`. The installer places the CLI, daemon, desktop client, app icon, and desktop entry in your user directories, and writes `~/.config/toge/config.toml` (preserving an existing config unless you confirm overwrite or pass `--roots`/`--index-size`). When run in a terminal without `--yes`, it prompts for directories to index, watcher mode (`inotify` or `fanotify`), login autostart (`toge-ui --background`), and size indexing. Non-interactive flags include `--roots <comma-paths>`, `--watcher <inotify|fanotify>`, `--index-size`, `--no-autostart`, `--no-caps`, `--no-completions`, `--no-man`, and `--yes`. Run `./uninstall.sh` to remove the application files.
+Or download the archive for your architecture from [GitHub Releases](https://github.com/fishdaa/toge/releases), extract it, and run `./install.sh`. The installer places the CLI, daemon, desktop client, app icon, and desktop entry in your user directories, and writes `~/.config/toge/config.toml` (preserving an existing config unless you confirm overwrite or pass `--roots`/`--index-size`). From v0.4.3, it also adds the files for [desktop search and Dolphin](#desktop-integration). When run in a terminal without `--yes`, it prompts for directories to index, watcher mode (`inotify` or `fanotify`), login autostart (`toge-ui --background`), and size indexing. Non-interactive flags include `--roots <comma-paths>`, `--watcher <inotify|fanotify>`, `--index-size`, `--no-autostart`, `--no-caps`, `--no-completions`, `--no-man`, and `--yes`. Run `./uninstall.sh` to remove the application files.
 
 From `v0.3.0`, the installer also adds bash, zsh, and fish completions and the
 `toge(1)` man page. bash (with the bash-completion package) and fish find them on
@@ -130,6 +132,21 @@ WebKit. See [the Slint guide](toge-ui/README.md) for system dependencies,
 keyboard controls, live-update setup, and current limitations. Release assets
 also include SHA-256 checksum files.
 
+### Desktop Integration
+
+The packages and `install.sh` also connect Toge to the desktop:
+
+- **GNOME Shell:** results in the Activities overview. GNOME reads these from system
+  folders only, so after `install.sh` in your home folder run the command it prints.
+- **KDE Plasma:** results in KRunner and the application launcher, and **Search in Toge**
+  in Dolphin's menu for folders.
+- **GNOME Files and Thunar:** see [file manager menus](integrations/file-managers/README.md).
+- **Noctalia:** see the [launcher plugin](integrations/noctalia/toge/README.md).
+
+Your own shortcuts and scripts can start a search with `toge-ui --query "ext:pdf report"`
+or `toge-ui --in-folder ~/Documents`. The AppImage installs no files, so it has none of
+the entries above. Details are in [the Slint guide](toge-ui/README.md#desktop-search).
+
 ### Live Updates (Hybrid Watcher)
 
 `toged` provides live filesystem updates out of the box using a hybrid watcher:
@@ -160,12 +177,13 @@ Both `toge` and `toge-ui` share the same Everything-inspired query syntax:
 | `ext:` | Filter by semicolon-separated extensions | `ext:pdf;docx` |
 | `file:` / `folder:` | Restrict to files or directories only | `folder: downloads` |
 | `path:` / `parent:` | Match path substring or direct parent folder | `path:src`, `parent:/home/u` |
+| `under:` | Everything in a folder and its subfolders; takes its full path, always case-sensitive | `under:/home/u/docs` |
 | `depth:` | Filter by directory depth (`n`, `min..max`, `>=n`) | `depth:2..4` |
 | `size:` | Filter by size (`>10mb`, `1kb..5mb`, `<=512b`) | `size:>100mb` |
 | `dm:` / `dc:` / `da:` | Date modified / created / accessed | `dm:today`, `dm:2026-01..2026-12` |
 | `dm:` periods | `today`, `yesterday`, `thisweek`, `lastweek`, `thismonth`, `lastmonth` (UTC; weeks start on Monday; also for `dc:` / `da:`) | `dm:lastweek`, `dm:thismonth` |
 | `rc:` | Live changes seen by the running daemon (`today`, `yesterday`, `thisweek`, `last5mins`, `last24hours`, `>2026-01-31`; alone: any) | `rc:last10mins` |
-| `runcount:` | How often you opened the item from `toge-ui` (`n`, `min..max`, `>=n`; alone: at least once) | `runcount:>=3` |
+| `runcount:` | How often you opened the item from `toge-ui`, the desktop search or the Noctalia plugin (`n`, `min..max`, `>=n`; alone: at least once) | `runcount:>=3` |
 | `content:` | Text inside files (up to 10 MB, binary files skipped); combine with other filters to search fewer files | `ext:rs content:todo` |
 | `width:` / `height:` | Image and video dimensions in pixels (`n`, `>n`, `<=n`, `min..max`) | `width:>=1920`, `height:<800` |
 | `aspect:` / `orientation:` | Width divided by height, as a ratio (within 1%) or a number; `landscape`, `portrait` or `square` | `aspect:16:9`, `aspect:>1.5`, `orientation:portrait` |

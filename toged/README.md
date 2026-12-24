@@ -152,8 +152,8 @@ made while the daemon was not running, have no time.
 `Request::RecordRun` counts one opening of each path it names (up to 1,024), and
 `Request::ClearRunHistory` forgets all counts. They are kept in `run-history.tsv` in the
 state directory, readable only by you, for up to 5,000 paths; the least opened and oldest
-make room for new ones. `toge-ui` records what it opens, and `runcount:` and
-`sort:run-count-desc` work in every client. Older daemons answer these requests with
+make room for new ones. `toge-ui`, the desktop search and the Noctalia plugin record what
+they open, and `runcount:` and `sort:run-count-desc` work in every client. Older daemons answer these requests with
 `unknown request type`.
 
 ## Streaming results

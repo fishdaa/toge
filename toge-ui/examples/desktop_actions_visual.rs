@@ -454,7 +454,7 @@ impl Scene {
             }
             19 => {
                 assert!(!app.window().is_visible());
-                windows::handle(instance::Request::Toggle);
+                windows::handle(&instance::Request::Toggle);
                 assert!(app.window().is_visible());
             }
             _ => return false,

@@ -1,4 +1,5 @@
 //! Everything-compatible query parser.
+use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SearchMode {
@@ -45,6 +46,11 @@ pub struct Query {
     pub ext: Option<Vec<String>>,
     pub path_filter: Option<String>,
     pub parent_filter: Option<String>,
+    /// `under:` folders, all of which an entry must be below, at any depth. Full
+    /// paths without `.`, `..` or a slash at the end, compared as they are: letter
+    /// case always counts. Several narrow each other, so that text added to a query
+    /// cannot widen it.
+    pub under: Vec<String>,
     pub depth: Option<RangeFilter<u64>>,
     pub size: Option<RangeFilter<u64>>,
     pub date_modified: Option<RangeFilter<i64>>,
@@ -167,6 +173,7 @@ impl Default for Query {
             ext: None,
             path_filter: None,
             parent_filter: None,
+            under: Vec::new(),
             depth: None,
             size: None,
             date_modified: None,
@@ -383,6 +390,7 @@ fn is_function(name: &str) -> bool {
             | "parent"
             | "infolder"
             | "nosubfolders"
+            | "under"
             | "size"
             | "dm"
             | "dc"
@@ -470,6 +478,7 @@ fn apply_function(query: &mut Query, name: &str, value: &str, now: i64) -> Resul
             }
             query.parent_filter = Some(value.to_string());
         }
+        "under" => query.under.push(parse_full_folder(name, value)?),
         "depth" | "parents" => query.depth = Some(parse_count("depth", value)?),
         "size" => query.size = Some(parse_size(value)?),
         "dm" => query.date_modified = Some(parse_date(value, now)?),
@@ -496,6 +505,18 @@ fn apply_function(query: &mut Query, name: &str, value: &str, now: i64) -> Resul
         _ => return Err(ParseError(format!("unsupported search filter: {name}:"))),
     }
     Ok(())
+}
+
+/// The full path of a folder, in the spelling of the index.
+fn parse_full_folder(name: &str, value: &str) -> Result<String, ParseError> {
+    let path = Path::new(value);
+    if !path.has_root() || path.components().any(|part| part == Component::ParentDir) {
+        return Err(ParseError(format!(
+            "{name}: requires the full path of a folder, such as {name}:/home"
+        )));
+    }
+    let path: PathBuf = path.components().collect();
+    Ok(path.to_string_lossy().into_owned())
 }
 
 /// Text that the filter `name` looks for as it is.

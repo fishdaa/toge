@@ -45,6 +45,8 @@ right file:
 - exporting results to a location picked in the desktop's own file chooser (XDG
   `FileChooser` portal)
 - a faster keyboard-only flow: summon, search, act, dismiss
+- results in the GNOME Shell overview and KRunner, and “Search in Toge” in file
+  managers
 - consistent behavior across KDE, GNOME, Sway, Hyprland, and niri
 
 ### 5. Packaging, CI, and docs

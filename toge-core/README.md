@@ -65,7 +65,11 @@ For the broader project overview, see the repository root [README.md](../README.
 
 `parent:/path` (also `infolder:` or `nosubfolders:`) matches entries directly in
 that folder, excluding descendants. Quote paths containing spaces, for example
-`parent:"/home/user/My Files"`. `depth:` (also `parents:`) counts parent directory
+`parent:"/home/user/My Files"`. `under:/path` matches everything below that folder, at
+any depth. It takes a full path and compares whole path components from the root on,
+always with letter case, so `under:/home/me/docs` finds nothing in `/home/me/Docs`,
+`/home/me/docs2` or `/backup/home/me/docs`. Several `under:` filters narrow each other,
+and neither they nor a `path:` can widen an earlier one. `depth:` (also `parents:`) counts parent directory
 components below `/`: `/file.txt` has depth 0 and `/home/user/file.txt` has depth 2.
 It accepts a count, ranges such as `2..4`, and comparisons such as `>=2`.
 `attrib:D` selects directories and `attrib:H` selects names beginning with a dot;

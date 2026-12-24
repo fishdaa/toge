@@ -34,6 +34,8 @@ pub struct NdlOptions {
     pub status: bool,
     pub save_db: bool,
     pub reindex: bool,
+    /// Files and folders to count as opened.
+    pub record_runs: Vec<String>,
     pub get_result_count: bool,
     pub get_total_size: bool,
     pub no_result_error: bool,
@@ -82,6 +84,7 @@ impl Default for NdlOptions {
             status: false,
             save_db: false,
             reindex: false,
+            record_runs: Vec::new(),
             get_result_count: false,
             get_total_size: false,
             no_result_error: false,
@@ -193,6 +196,9 @@ impl NdlOptions {
                 "status" => opts.status = true,
                 "save-db" => opts.save_db = true,
                 "reindex" => opts.reindex = true,
+                "record-run" => opts
+                    .record_runs
+                    .push(iter.next().ok_or("missing path to record")?),
                 "get-result-count" => opts.get_result_count = true,
                 "get-total-size" => opts.get_total_size = true,
                 "no-result-error" => opts.no_result_error = true,

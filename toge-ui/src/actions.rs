@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 const FILE_CLIPBOARD_TYPE: &str = "x-special/gnome-copied-files";
 
-fn file_uri(path: &Path) -> io::Result<String> {
+pub fn file_uri(path: &Path) -> io::Result<String> {
     let path = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -114,6 +114,17 @@ fn trash_with(path: &Path, program: &Path) -> io::Result<()> {
 /// Start a program that may keep running, such as a viewer or a terminal. An
 /// error means that it could not start or failed right away.
 pub fn launch(command: &mut Command) -> io::Result<()> {
+    if let Some(mut child) = start(command)? {
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
+    Ok(())
+}
+
+/// [`launch`], returning the program if it is still running. The caller has to wait
+/// for it at some time.
+pub fn start(command: &mut Command) -> io::Result<Option<std::process::Child>> {
     use std::os::unix::process::CommandExt;
     const EARLY: Duration = Duration::from_secs(1);
     let mut child = command
@@ -124,16 +135,12 @@ pub fn launch(command: &mut Command) -> io::Result<()> {
     let deadline = Instant::now() + EARLY;
     loop {
         match child.try_wait()? {
-            Some(status) if status.success() => return Ok(()),
+            Some(status) if status.success() => return Ok(None),
             Some(status) => return Err(io::Error::other(format!("it stopped with {status}"))),
-            None if Instant::now() >= deadline => break,
+            None if Instant::now() >= deadline => return Ok(Some(child)),
             None => std::thread::sleep(Duration::from_millis(15)),
         }
     }
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
-    Ok(())
 }
 
 /// Whether the item was opened, and what to tell the user.

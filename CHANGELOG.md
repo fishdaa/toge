@@ -16,6 +16,20 @@ The format is based on Keep a Changelog and the project follows Semantic Version
 - **Home search:** Options → General chooses what the window lists while the search is empty: everything (as before), nothing until you type, or a search of your own, each in its own sort order if you like.
 - **Thumbnail grid:** A button in the activity rail shows the results as thumbnails in three sizes (**S**, **M**, **L**) instead of a list, for pictures, videos and the first page of PDFs; other files and folders show their icon. The arrow keys, Home, End, PageUp and PageDown move through the grid, and opening, the context menu, renaming, sorting and the preview pane work as in the list. Only the tiles in view are drawn and decoded, in the background and with a cache of up to 32 MiB per window, so large result lists open at once. The choice is remembered.
 - **Shift+click:** Highlights the range from the current item to the clicked one, in the list and in the grid.
+- **Search from the desktop:** Toge's results appear in the GNOME Shell overview and in KRunner. The desktop starts `toge-ui --search-provider` over D-Bus when you search and it exits 90 seconds after the last one. Searches use the same syntax and custom filters as Toge, put names that start with the text first, and count what you open unless run history is off. In KRunner, each result also has **Open containing folder** and **Search in Toge**.
+- **Search below a folder (`under:`):** `under:/home/me/docs` finds everything in that folder and its subfolders, and nothing in `/home/me/Docs`, `/home/me/docs2` or `/backup/home/me/docs`, which `path:` also matches. It takes a full path, and filters added to it cannot widen the search. A custom filter with the macro `under` needs a new macro name.
+- **Start `toge-ui` with a search:** `--query <text>` searches for a text and `--in-folder <folder>` searches in a folder and its subfolders. Both can be combined, also with `--new-window`; a running Toge shows the search in its current window.
+- **“Search in Toge” for folders:** A context menu entry in Dolphin, installed by the packages and `install.sh`, plus files and instructions for GNOME Files and Thunar in `integrations/file-managers/`.
+- **`toge -record-run <path>`:** Lets launchers count what they open, for `runcount:`.
+- **Noctalia plugin 0.2.0:** A default sort order in the settings, an **Open in Toge** row below the results, and **Recent changes** and **Most opened** rows while the search is empty. Files opened from the launcher are counted. The plugin now needs plugin API 26.
+
+### Changed
+
+- **Unknown `toge-ui` options:** The usage error is now written to stderr with exit status 2.
+
+### Fixed
+
+- **Noctalia plugin:** Rebuilding the index and activating a status row keep the launcher in the plugin.
 
 ## [0.4.2] - 2026-12-24
 

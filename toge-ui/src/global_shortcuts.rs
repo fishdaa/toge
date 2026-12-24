@@ -379,7 +379,7 @@ fn listen_activated(
                 "global-new-window" => Request::NewWindow,
                 _ => continue,
             };
-            let _ = slint::invoke_from_event_loop(move || windows::handle(request));
+            let _ = slint::invoke_from_event_loop(move || windows::handle(&request));
         }
     });
     Ok(())

@@ -12,8 +12,8 @@ explains how to work within them.
 | `toge-core/` | Index, query parsing, matching, sorting, config, IPC types, watchers | Print, own a process lifecycle, or depend on another workspace crate |
 | `toged/` | Daemon lifecycle, index persistence, watching, serving requests | Contain query semantics or presentation |
 | `toge/` | CLI output, exit codes, starting the daemon | Read the index directly or reimplement matching |
-| `toge-ui/` | Desktop UI, previews, file actions, tray, global shortcuts | Block the UI thread on IPC, file, or D-Bus work |
-| `integrations/` | Launcher plugins that call the `toge` CLI | Use the IPC protocol directly |
+| `toge-ui/` | Desktop UI, previews, file actions, tray, global shortcuts, desktop search provider | Block the UI thread on IPC, file, or D-Bus work |
+| `integrations/` | Launcher plugins that call the `toge` CLI, and file manager menus that start `toge-ui` | Use the IPC protocol directly |
 | `packaging/`, `scripts/` | Distribution metadata, installer, release helpers | – |
 
 Where a change belongs:

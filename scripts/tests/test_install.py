@@ -29,6 +29,7 @@ class InstallTest(unittest.TestCase):
         shutil.copy(REPO / 'packaging/toge.svg', self.bundle / 'toge.svg')
         shutil.copytree(REPO / 'packaging/completions', self.bundle / 'completions')
         shutil.copytree(REPO / 'packaging/man', self.bundle / 'man')
+        shutil.copytree(REPO / 'packaging/integration', self.bundle / 'integration')
         self.env = {'HOME': str(self.home), 'PATH': '/usr/bin:/bin'}
         self.prefix = self.root / 'prefix'
         self.data = self.root / 'data'
@@ -134,6 +135,53 @@ class InstallTest(unittest.TestCase):
         self.run_script('install.sh', '--yes')
         self.assertTrue((self.prefix / 'bin/toge').is_file())
         self.assertFalse(self.completion_files()[0].exists())
+
+    def integration_files(self):
+        """Service, Dolphin menu, KRunner plugin and GNOME search provider."""
+        return [
+            self.data / 'dbus-1/services/io.github.fishdaa.Toge.SearchProvider.service',
+            self.data / 'kio/servicemenus/toge-search.desktop',
+            self.data / 'krunner/dbusplugins/toge-krunner.desktop',
+            self.prefix / 'share/gnome-shell/search-providers/io.github.fishdaa.Toge.search-provider.ini',
+        ]
+
+    def test_desktop_integration_is_installed_and_removed(self):
+        for prefix in ('prefix', 'my \\ prefix'):
+            with self.subTest(prefix=prefix):
+                self.prefix = self.root / prefix
+                self.run_script('install.sh', '--yes', '--no-caps')
+                service, menu, runner, gnome = self.integration_files()
+                command = str(self.prefix / 'bin/toge-ui').replace('\\', '\\\\')
+                command = f'Exec="{command}"' if ' ' in command else f'Exec={command}'
+                self.assertIn(f'{command} --search-provider\n', service.read_text())
+                self.assertIn(f'{command} --in-folder %f\n', menu.read_text())
+                for path in (service, menu):
+                    self.assertEqual(path.read_text().count('Exec='), 1)
+                    self.assertEqual(
+                        os.stat(path).st_mode & 0o777, 0o755 if path == menu else 0o644
+                    )
+                    self.assertEqual([p.name for p in path.parent.iterdir()], [path.name])
+                self.assertTrue(runner.is_file())
+                self.assertTrue(gnome.is_file())
+                self.run_script('uninstall.sh')
+                for path in self.integration_files():
+                    self.assertFalse(path.exists(), path)
+
+    def test_installs_older_bundle_without_desktop_integration(self):
+        shutil.rmtree(self.bundle / 'integration')
+        self.run_script('install.sh', '--yes')
+        self.assertTrue((self.prefix / 'bin/toge').is_file())
+        for path in self.integration_files():
+            self.assertFalse(path.exists(), path)
+
+    def test_gnome_users_are_told_about_the_system_folder(self):
+        fake_bin = self.root / 'fake-bin'
+        fake_bin.mkdir()
+        (fake_bin / 'gnome-shell').write_text('#!/bin/sh\n')
+        (fake_bin / 'gnome-shell').chmod(0o755)
+        env = dict(self.env, PATH=f'{fake_bin}:/usr/bin:/bin')
+        hint = '/usr/local/share/gnome-shell/search-providers'
+        self.assertIn(hint, self.run_script('install.sh', '--yes', env=env).stdout)
 
     def test_no_autostart(self):
         self.run_script('install.sh', '--no-caps', '--yes', '--no-autostart')
