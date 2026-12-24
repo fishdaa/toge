@@ -174,9 +174,13 @@ preview pane work as in the list. Matched text is not tinted in the grid.
 Images, SVG, videos and PDFs (the first page) get a thumbnail, with the tools and limits
 listed under previews below. Everything else, and a file that cannot be read, shows the
 icon of its type. Two threads per window decode the tiles in view and one row on either
-side; scrolling on, another search or another size drops what is still waiting. Up to
-32 MiB of thumbnails are kept in memory per window, the least recently used going first,
-and nothing is written to disk. A changed file gets a new thumbnail.
+side; scrolling on, another search or another size drops what is still waiting. Each
+window has a cache for the pixels of up to 32 MiB of thumbnails, from which the least
+recently used go first. That is not a limit on all memory: thumbnails just finished or
+still on screen, and what the decoders need for the full-size files, can come on top of
+it. Nothing is written to disk. A changed file gets a new thumbnail, also when another
+file of the same size and time took its place; a desktop thumbnail made before the change
+is not used for it.
 
 Matched text is tinted in the Name column, and in the Path column when `path:` is
 part of the search, including what a `regex:` search matched. Only rows on screen

@@ -24,7 +24,7 @@ component Tile inherits Rectangle {
     private property <float> image-height: root.thumbnail.image.height;
     accessible-role: list-item;
     accessible-label: root.name + ", " + root.folder;
-    accessible-item-selected: root.current;
+    accessible-item-selected: root.current || root.highlighted;
 
     touch := TouchArea { }
     Rectangle {
@@ -145,15 +145,18 @@ export component ResultsGrid {
         // The last row may be too short for this column.
         return min(root.count - 1, root.last-tile-row * root.columns + mod(from, root.columns));
     }
-    // Scroll no further than needed to show a tile.
+    // Scroll no further than needed to show a tile. Of a tile taller than the view
+    // that is the top, or the name at the bottom while it is being edited.
     public function reveal(index: int) {
         if (index < 0 || index >= root.count) { return; }
-        root.place(index, max(0px, min(root.visible-height - root.tile-height, root.tile-y(index))));
+        let room = root.visible-height - root.tile-height;
+        root.place(index, room < 0px && index == root.renamed-row ? room
+            : max(0px, min(room, root.tile-y(index))));
     }
     // Scroll until the tile is `y` below the header, or as close as possible.
     function place(index: int, y: length) {
         let lowest = max(0px, (root.last-tile-row + 1) * root.tile-height - root.visible-height);
-        root.viewport-y = -max(0px, min(lowest, floor(index / root.columns) * root.tile-height - max(0px, y)));
+        root.viewport-y = -max(0px, min(lowest, floor(index / root.columns) * root.tile-height - y));
     }
 
     // When the tiles change size or number of columns, the current tile stays
@@ -169,7 +172,8 @@ export component ResultsGrid {
         root.kept-y = root.tile-y(root.kept);
     }
     function relayout() {
-        if (root.count > 0) { root.place(root.kept, min(root.visible-height - root.tile-height, root.kept-y)); }
+        if (root.count > 0) { root.place(root.kept, max(0px, min(root.visible-height - root.tile-height, root.kept-y))); }
+        root.reveal(root.renamed-row);
         root.kept-columns = root.columns;
         root.kept-height = root.tile-height;
         root.keep-place();
@@ -184,6 +188,9 @@ export component ResultsGrid {
         root.kept-columns = root.columns;
         root.kept-height = root.tile-height;
     }
+    // The editor of a name stays in view when the window or the results change.
+    changed visible-height => { root.reveal(root.renamed-row); }
+    changed renamed-row => { root.reveal(root.renamed-row); }
     changed viewport-y => { root.keep-place(); }
     changed current-row => { root.keep-place(); }
     changed first-visible => { root.report(); }

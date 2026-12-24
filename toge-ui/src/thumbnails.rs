@@ -141,7 +141,8 @@ impl Cache {
 
 struct Job {
     key: Key,
-    /// The file as last decoded. If it is still the same, there is nothing to do.
+    /// The file as last decoded. If it is still the same, there is nothing to do;
+    /// if not, it was replaced by one that the index cannot tell from it.
     known: Option<Stamp>,
     epoch: u64,
 }
@@ -156,6 +157,11 @@ enum Outcome {
 type Decode = dyn Fn(&Job, &AtomicU64) -> Outcome + Send + Sync;
 
 fn decode(job: &Job, wanted: &AtomicU64) -> Outcome {
+    decode_with(job, wanted, preview::desktop_cache().as_deref())
+}
+
+/// `desktop` is the folder with the thumbnails that other programs made.
+fn decode_with(job: &Job, wanted: &AtomicU64, desktop: Option<&Path>) -> Outcome {
     let path = Path::new(&job.key.path);
     // Taken first, so that a file written meanwhile is decoded again.
     let stamp = std::fs::metadata(path)
@@ -164,8 +170,11 @@ fn decode(job: &Job, wanted: &AtomicU64) -> Outcome {
     if stamp.is_some() && stamp == job.known {
         return Outcome::Unchanged;
     }
+    // Those thumbnails are matched by name and whole seconds, and may still show
+    // the file from before.
+    let desktop = desktop.filter(|_| job.known.is_none());
     let pixels = catch_unwind(AssertUnwindSafe(|| {
-        preview::thumbnail(path, job.key.side, WANTED, wanted).ok()
+        preview::thumbnail(path, job.key.side, desktop, WANTED, wanted).ok()
     }));
     Outcome::Decoded(pixels.unwrap_or_default(), stamp)
 }
@@ -238,7 +247,8 @@ impl Loader {
     }
 
     /// Do `jobs` next, in this order, and none of those from before. Unless
-    /// `finish_running`, this also stops decodes that are not among them.
+    /// `finish_running`, this also stops decodes that are not among them. A file
+    /// already being decoded is not started again, even for replaced results.
     fn request(&self, mut jobs: Vec<Job>, finish_running: bool) {
         let idle = jobs.is_empty();
         let mut queue = self.shared.queue.lock().unwrap();
@@ -390,7 +400,7 @@ impl Thumbnails {
 
     /// Ask for what is in view and not in the cache, and for nothing else.
     fn update(&self) {
-        self.receive();
+        self.take_finished();
         let view = self.view.get();
         if view.first >= view.end {
             self.loader.request(Vec::new(), false);
@@ -428,12 +438,22 @@ impl Thumbnails {
         self.loader.request(jobs, loading);
     }
 
-    /// Keep what the threads finished, and show it.
+    /// Keep what the threads finished, and show it. A decode from before the
+    /// results were replaced may have read an older file, so that is checked again.
     fn receive(&self) {
+        if self.take_finished() {
+            self.update();
+        }
+    }
+
+    /// Whether anything finished was asked for by results replaced since.
+    fn take_finished(&self) -> bool {
         let finished = self.loader.take_finished();
         if finished.is_empty() {
-            return;
+            return false;
         }
+        let epoch = self.epoch.get();
+        let outdated = finished.iter().any(|(job, _)| job.epoch != epoch);
         let mut changed = Vec::new();
         {
             let mut cache = self.cache.borrow_mut();
@@ -458,6 +478,7 @@ impl Thumbnails {
                 self.notify.row_changed(index);
             }
         }
+        outdated
     }
 }
 
@@ -522,6 +543,8 @@ mod tests {
     use super::*;
     use crate::model::Command;
     use slint::platform::{Key as KeyCode, PointerEventButton, WindowEvent};
+    // Slint has no public access to what a screen reader is told.
+    use slint::private_unstable_api::re_exports as slint_items;
     use slint::{LogicalPosition, SharedString};
     use std::fs;
     use std::sync::mpsc::{Receiver, channel};
@@ -866,9 +889,7 @@ mod tests {
         fs::write(file("notes.txt"), "text").unwrap();
         fs::create_dir(file("folder.png")).unwrap();
         // Reading a named pipe would block the thread for good.
-        let pipe = std::ffi::CString::new(file("pipe.png").to_str().unwrap()).unwrap();
-        // SAFETY: a valid, NUL-terminated path.
-        assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+        preview::make_pipe(&file("pipe.png"));
         let large = fs::File::create(file("large.png")).unwrap();
         large.set_len(33 * 1024 * 1024).unwrap();
 
@@ -914,6 +935,97 @@ mod tests {
         thumbnails.update();
         let queue = thumbnails.loader.shared.queue.lock().unwrap();
         assert!(queue.waiting.is_empty() && queue.running.is_empty());
+    }
+
+    #[test]
+    fn a_file_replaced_during_its_decode_is_decoded_again() {
+        const RED: [u8; 3] = [200, 0, 0];
+        const GREEN: [u8; 3] = [0, 200, 0];
+        const BLUE: [u8; 3] = [0, 0, 200];
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("photo.bmp");
+        // The same size and time whatever the color, as the index sees it.
+        let time = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let replace = |color| {
+            let new = dir.path().join("new.bmp");
+            let picture = image::RgbImage::from_pixel(256, 256, image::Rgb(color));
+            picture.save(&new).unwrap();
+            let file = fs::File::options().write(true).open(&new).unwrap();
+            file.set_modified(time).unwrap();
+            fs::rename(&new, &path).unwrap();
+        };
+        replace(RED);
+        // Another program finishes its thumbnail of the first version late.
+        let uri = url::Url::from_file_path(&path).unwrap().to_string();
+        let folder = dir.path().join("thumbnails/large");
+        fs::create_dir_all(&folder).unwrap();
+        let name = format!("{:x}.png", md5::compute(uri.as_bytes()));
+        let file = fs::File::create(folder.join(name)).unwrap();
+        let mut encoder = png::Encoder::new(&file, 256, 256);
+        encoder.set_color(png::ColorType::Rgb);
+        for (tag, value) in [("Thumb::URI", uri), ("Thumb::MTime", "1700000000".into())] {
+            encoder.add_text_chunk(tag.into(), value).unwrap();
+        }
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&GREEN.repeat(256 * 256)).unwrap();
+        writer.finish().unwrap();
+        file.set_modified(std::time::SystemTime::now() + Duration::from_hours(1))
+            .unwrap();
+
+        // The first decode ends only once it is released.
+        let ((started, starts), (release, released)) = (channel(), channel::<()>());
+        let gate = Mutex::new(Some((started, released)));
+        let desktop = dir.path().to_path_buf();
+        let decode = move |job: &Job, wanted: &AtomicU64| {
+            let outcome = decode_with(job, wanted, Some(&desktop));
+            let gate = gate.lock().unwrap().take();
+            if let Some((started, released)) = gate {
+                started.send(()).unwrap();
+                let _ = released.recv_timeout(Duration::from_secs(20));
+            }
+            outcome
+        };
+        let results = Rc::new(Results::default());
+        let (send, _commands) = channel();
+        results.attach(send, state(1, 1));
+        results.fill(1, 0, vec![row(&path, 1)]);
+        let loader = Loader::new(Box::new(decode), Box::new(|| {}));
+        let thumbnails = Thumbnails::new(results.clone(), loader);
+        let color = || {
+            let shown = thumbnails.row_data(0).unwrap();
+            assert!(shown.ready);
+            let pixels = shown.image.to_rgba8().unwrap();
+            <[u8; 3]>::try_from(&pixels.as_bytes()[..3]).unwrap()
+        };
+        let view = View {
+            first: 0,
+            end: 1,
+            columns: 1,
+            side: 96,
+        };
+        thumbnails.set_view(view);
+        starts.recv_timeout(Duration::from_secs(20)).unwrap();
+
+        replace(BLUE);
+        results.apply_state(state(2, 1));
+        results.fill(2, 0, vec![row(&path, 1)]);
+        assert!(!thumbnails.row_data(0).unwrap().ready);
+        release.send(()).unwrap();
+        // What the threads finished arrives; nothing scrolls or changes the view.
+        wait_for("the old picture", || {
+            thumbnails.receive();
+            thumbnails.row_data(0).unwrap().ready
+        });
+        assert_eq!(color(), GREEN);
+        settle(&thumbnails);
+        assert_eq!(color(), BLUE);
+
+        // Unchanged since, it is not decoded once more.
+        let before = thumbnails.row_data(0).unwrap().image;
+        results.apply_state(state(3, 1));
+        results.fill(3, 0, vec![row(&path, 1)]);
+        settle(&thumbnails);
+        assert_eq!(thumbnails.row_data(0).unwrap().image, before);
     }
 
     /// A window over `total` numbered results, in the grid view.
@@ -970,6 +1082,39 @@ mod tests {
             .dispatch_event(WindowEvent::PointerPressed { position, button });
         ui.window()
             .dispatch_event(WindowEvent::PointerReleased { position, button });
+    }
+
+    /// The items of the window that a screen reader finds, in order.
+    fn accessible_items(ui: &crate::AppWindow) -> Vec<slint_items::ItemRc> {
+        fn visit(item: slint_items::ItemRc, found: &mut Vec<slint_items::ItemRc>) {
+            let mut child = item.first_child();
+            if item.is_accessible() {
+                found.push(item);
+            }
+            while let Some(item) = child {
+                child = item.next_sibling();
+                visit(item, found);
+            }
+        }
+        let root = slint_items::WindowInner::from_pub(ui.window()).component();
+        let mut found = Vec::new();
+        visit(slint_items::ItemRc::new_root(root), &mut found);
+        found
+    }
+
+    /// Names of the results that are announced as selected.
+    fn announced(ui: &crate::AppWindow) -> Vec<String> {
+        use slint_items::{AccessibleRole, AccessibleStringProperty as Property};
+        accessible_items(ui)
+            .iter()
+            .filter(|item| {
+                item.accessible_role() == AccessibleRole::ListItem
+                    && item.accessible_string_property(Property::ItemSelected)
+                        == Some("true".into())
+            })
+            .filter_map(|item| item.accessible_string_property(Property::Label))
+            .map(|label| label.split(',').next().unwrap().to_owned())
+            .collect()
     }
 
     fn in_view(ui: &crate::AppWindow, index: i32) -> bool {
@@ -1129,6 +1274,176 @@ mod tests {
         assert_eq!(*renamed.borrow(), "x.png");
         press(&ui, KeyCode::Escape);
         assert_eq!(ui.get_rename_row(), -1);
+    }
+
+    fn hold_shift(ui: &crate::AppWindow, run: impl FnOnce()) {
+        let text = SharedString::from(KeyCode::Shift);
+        let window = ui.window();
+        window.dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+        run();
+        window.dispatch_event(WindowEvent::KeyReleased { text });
+    }
+
+    #[test]
+    fn keys_do_not_move_the_selection_under_an_open_menu() {
+        // Thumbnails, and the list with rows of 28 px.
+        for mode in [2, 0] {
+            let (ui, _commands) = grid(42, 2);
+            let actions = Rc::new(RefCell::new(Vec::new()));
+            let log = actions.clone();
+            ui.on_action(move |action| log.borrow_mut().push(action.to_string()));
+            ui.invoke_set_view(mode);
+            draw(&ui);
+            let open_menu = |index: i32| {
+                if mode > 0 {
+                    return click(&ui, index, PointerEventButton::Right);
+                }
+                #[allow(clippy::cast_precision_loss, reason = "a few rows")]
+                let y = ui.get_grid_top() + (index as f32 + 0.5) * 28.0;
+                let position = LogicalPosition::new(300.0, y);
+                let button = PointerEventButton::Right;
+                for event in [
+                    WindowEvent::PointerPressed { position, button },
+                    WindowEvent::PointerReleased { position, button },
+                ] {
+                    ui.window().dispatch_event(event);
+                }
+            };
+            for (first, last) in [(5, 5), (5, 7)] {
+                ui.invoke_select_row(first);
+                draw(&ui);
+                if last > first {
+                    ui.set_selection_anchor(first);
+                    ui.set_selected(last);
+                }
+                open_menu(6.min(last));
+                draw(&ui);
+                let selection = || (ui.get_selection_anchor(), ui.get_selected());
+                let before = selection();
+                assert_eq!(before, (if last > first { first } else { -1 }, last));
+                for code in [
+                    KeyCode::DownArrow,
+                    KeyCode::UpArrow,
+                    KeyCode::RightArrow,
+                    KeyCode::LeftArrow,
+                    KeyCode::End,
+                    KeyCode::Home,
+                    KeyCode::PageDown,
+                    KeyCode::PageUp,
+                ] {
+                    press(&ui, code);
+                    assert_eq!(selection(), before, "{code:?} in view {mode}");
+                    hold_shift(&ui, || {
+                        press(&ui, code);
+                    });
+                    assert_eq!(selection(), before, "Shift+{code:?} in view {mode}");
+                    assert!(ui.get_context_menu_open(), "{code:?} in view {mode}");
+                }
+                // The keys work again once the menu is closed.
+                press(&ui, KeyCode::Escape);
+                assert!(!ui.get_context_menu_open());
+                assert_ne!(press(&ui, KeyCode::DownArrow), last, "view {mode}");
+            }
+            assert!(actions.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn every_highlighted_result_is_announced_as_selected() {
+        let (ui, _commands) = grid(42, 2);
+        for mode in [2, 0] {
+            ui.invoke_set_view(mode);
+            ui.invoke_select_row(3);
+            draw(&ui);
+            assert_eq!(announced(&ui), ["3.png"], "view {mode}");
+            hold_shift(&ui, || {
+                press(&ui, KeyCode::DownArrow);
+            });
+            let last = ui.get_selected();
+            assert!(last > 3);
+            let names: Vec<_> = (3..=last).map(|row| format!("{row}.png")).collect();
+            assert_eq!(announced(&ui), names, "view {mode}");
+            ui.invoke_select_row(-1);
+            draw(&ui);
+            assert!(announced(&ui).is_empty(), "view {mode}");
+        }
+    }
+
+    /// Assert that all of the field for the new name is within the results.
+    fn assert_editor_in_view(ui: &crate::AppWindow, when: &str) {
+        use slint_items::{AccessibleRole, AccessibleStringProperty as Property};
+        let name = Some(ui.get_rename_name());
+        let items = accessible_items(ui);
+        let editor = items.iter().find(|item| {
+            item.accessible_role() == AccessibleRole::TextInput
+                && item.accessible_string_property(Property::Value) == name
+        });
+        let editor = editor.unwrap_or_else(|| panic!("no editor {when}"));
+        let place = editor.geometry();
+        let top = editor.map_to_window(place.origin).y;
+        let results = ui.get_grid_top();
+        assert!(place.size.height > 10.0, "{when}: {place:?}");
+        assert!(
+            top >= results && top + place.size.height <= results + ui.get_grid_visible_height(),
+            "{when}: {top} + {} in {results} + {}",
+            place.size.height,
+            ui.get_grid_visible_height()
+        );
+    }
+
+    #[test]
+    fn renaming_shows_the_name_field_in_the_lowest_window() {
+        let (ui, _commands) = grid(42, 3);
+        let rename = |index: i32| {
+            ui.set_rename_path(format!("/pics/{index}.png").into());
+            let stem = index.to_string();
+            let end = i32::try_from(stem.len()).unwrap();
+            ui.invoke_begin_rename(index, format!("{stem}.png").into(), end);
+            draw(&ui);
+        };
+        let resize = |height| {
+            crate::preview::headless_window(900, height);
+            draw(&ui);
+        };
+        resize(322);
+        assert!(ui.get_grid_visible_height() < ui.get_grid_tile_height());
+        for index in [0, 4, 41] {
+            // The view starts at the top of the tile, without its name.
+            ui.invoke_select_row(index);
+            draw(&ui);
+            rename(index);
+            assert_editor_in_view(&ui, &format!("renaming {index}"));
+            // What is typed changes the field on screen.
+            let shot = || ui.window().take_snapshot().unwrap();
+            let before = shot();
+            let text = SharedString::from("W");
+            ui.window()
+                .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+            ui.window()
+                .dispatch_event(WindowEvent::KeyReleased { text });
+            draw(&ui);
+            assert_eq!(ui.get_rename_name(), "W.png");
+            assert_ne!(before.as_bytes(), shot().as_bytes(), "tile {index}");
+            press(&ui, KeyCode::Escape);
+            assert_eq!(ui.get_rename_row(), -1);
+        }
+
+        // Also when the window shrinks or gets narrower meanwhile.
+        resize(580);
+        ui.invoke_select_row(4);
+        draw(&ui);
+        rename(4);
+        assert_editor_in_view(&ui, "before resizing");
+        resize(322);
+        assert_editor_in_view(&ui, "after lowering the window");
+        crate::preview::headless_window(560, 322);
+        draw(&ui);
+        assert_editor_in_view(&ui, "after narrowing the window");
+        // And when a refresh of the results moves the file.
+        ui.set_rename_row(30);
+        draw(&ui);
+        assert_editor_in_view(&ui, "after the file moved");
+        assert_eq!(ui.get_rename_name(), "4.png");
     }
 
     #[test]

@@ -888,6 +888,8 @@ export component AppWindow inherits Window {
                         root.action(action); return accept;
                     }
                     if (event.text == Key.Escape && root.context-menu-open) { root.context-menu-open = false; return accept; }
+                    // The menu acts on the selection, which stays as it is under the menu.
+                    if (root.context-menu-open) { return reject; }
                     if (root.rows.length > 0) {
                         if (action == "home") { root.move-to(0, event.modifiers.shift); return accept; }
                         if (action == "end") { root.move-to(root.rows.length - 1, event.modifiers.shift); return accept; }
@@ -918,7 +920,7 @@ export component AppWindow inherits Window {
                 property <int> page-rows: max(1, floor(table.visible-height / max(1px, table.viewport-height / max(1, root.rows.length))) - 1);
                 table := ResultsTable {
                     visible: !root.grid-active;
-                    keyboard-enabled: !root.popover-open && !root.modal-open && root.rename-row < 0;
+                    keyboard-enabled: !root.popover-open && !root.context-menu-open && !root.modal-open && root.rename-row < 0;
                     width: 100%; height: 100%;
                     rows: root.grid-active ? root.no-rows : root.rows;
                     query: root.searched-text;

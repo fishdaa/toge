@@ -101,6 +101,8 @@ use toge_core::query::Query;
 
 const WIDTH: u32 = 1280;
 const HEIGHT: u32 = 700;
+/// The lowest that the window gets.
+const LOW: u32 = 322;
 const FRAME: Duration = Duration::from_millis(100);
 /// The size of the window, for places measured from its right or bottom edge.
 const W: f32 = 1280.0;
@@ -161,6 +163,11 @@ mod offscreen {
             });
             start.elapsed()
         })
+    }
+
+    pub fn resize(width: u32, height: u32) {
+        let window = WINDOW.with_borrow(|window| window.clone().expect("window"));
+        window.set_size(PhysicalSize::new(width, height));
     }
 
     pub fn save(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
@@ -508,6 +515,7 @@ fn flow(output: &Path) -> Vec<Step> {
         list,
         menu,
         rename,
+        rename_low,
         sorted,
     ] = [
         "medium-dark",
@@ -518,6 +526,7 @@ fn flow(output: &Path) -> Vec<Step> {
         "off-list-dark",
         "menu-light",
         "rename-dark",
+        "rename-low-dark",
         "sorted-light",
     ]
     .map(shot);
@@ -586,8 +595,33 @@ fn flow(output: &Path) -> Vec<Step> {
         step(500, move |ui| {
             assert_eq!(ui.get_rename_row(), 2);
             save(&rename);
+            // The field stays in view when the window gets lower than the tile.
+            offscreen::resize(WIDTH, LOW);
+        }),
+        step(700, |ui| {
+            assert!(ui.get_grid_visible_height() < ui.get_grid_tile_height());
+            assert_eq!(ui.get_rename_row(), 2);
             key(ui, Key::Escape);
             assert_eq!(ui.get_rename_row(), -1);
+            key(ui, Key::RightArrow);
+        }),
+        // And is brought into view when renaming starts in such a window.
+        step(700, |ui| {
+            assert_eq!(ui.get_selected(), 3);
+            assert!(ui.get_grid_scroll_y().abs() < 0.1);
+            key(ui, Key::F2);
+        }),
+        step(500, |ui| {
+            assert_eq!(ui.get_rename_row(), 3);
+            key(ui, "Shore");
+        }),
+        step(700, move |ui| {
+            assert!(ui.get_rename_name().starts_with("Shore."));
+            assert!(ui.get_grid_scroll_y() < 0.0);
+            save(&rename_low);
+            key(ui, Key::Escape);
+            assert_eq!(ui.get_rename_row(), -1);
+            offscreen::resize(WIDTH, HEIGHT);
             size_button(ui, MEDIUM);
         }),
         // The mouse: a range, and the menu for it.
@@ -625,6 +659,12 @@ fn flow(output: &Path) -> Vec<Step> {
             assert_eq!(ui.get_selection_anchor(), 9);
         }),
         step(500, move |ui| {
+            // Keys leave the selection alone while the menu is open.
+            for code in [Key::DownArrow, Key::LeftArrow, Key::End, Key::PageUp] {
+                key(ui, code);
+            }
+            assert!(ui.get_context_menu_open());
+            assert_eq!((ui.get_selection_anchor(), ui.get_selected()), (9, 12));
             save(&menu);
             key(ui, Key::Escape);
             assert!(!ui.get_context_menu_open());

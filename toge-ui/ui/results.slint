@@ -174,6 +174,7 @@ export component ResultsTable {
             viewport-width: max(self.visible-width, root.content-width);
             for row[index] in root.rows: item := Rectangle {
                 property <bool> current: index == root.current-row;
+                property <bool> highlighted: root.range-start >= 0 && index >= root.range-start && index <= root.range-end;
                 property <string> name: row[0].text;
                 property <string> folder: row[1].text;
                 height: 28px;
@@ -181,9 +182,9 @@ export component ResultsTable {
                 min-width: root.content-width;
                 accessible-role: list-item;
                 accessible-label: self.name + ", " + self.folder;
-                accessible-item-selected: self.current;
+                accessible-item-selected: self.current || self.highlighted;
                 background: self.current ? Theme.selected
-                    : root.range-start >= 0 && index >= root.range-start && index <= root.range-end ? Theme.accent-soft
+                    : self.highlighted ? Theme.accent-soft
                     : touch.has-hover ? Theme.hover
                     : mod(index, 2) == 1 ? Theme.stripe : transparent;
                 border-width: self.current ? 1px : 0px;

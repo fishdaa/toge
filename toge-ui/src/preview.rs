@@ -3,9 +3,9 @@
 use slint::{ComponentHandle, Rgba8Pixel, SharedPixelBuffer};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -26,6 +26,7 @@ mod tools;
 pub use cache::Stamp;
 use cache::{Key, PreviewCache};
 use std::time::{Duration, Instant};
+pub use tools::desktop_cache;
 
 const MAX_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_PDF_BYTES: u64 = 64 * 1024 * 1024;
@@ -833,10 +834,26 @@ fn run_stdout(
     )
 }
 
+/// Open a regular file for reading, without waiting on a pipe or device that
+/// took its place.
+pub fn open_file(path: &Path) -> io::Result<(File, fs::Metadata)> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if metadata.is_file() {
+        Ok((file, metadata))
+    } else {
+        Err(io::Error::other("This is not a regular file"))
+    }
+}
+
 fn read_output(path: &Path, limit: u64) -> Result<Vec<u8>, &'static str> {
     let mut bytes = Vec::new();
-    File::open(path)
+    open_file(path)
         .map_err(|_| "Cannot read preview")?
+        .0
         .take(limit + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| "Cannot read preview")?;
@@ -1331,10 +1348,12 @@ pub fn has_thumbnail(path: &str) -> bool {
 
 /// A small still of an image, a video or the first page of a PDF, scaled down to
 /// fit a square of `side` pixels. It has the limits of the preview pane and stops
-/// once `serial` is no longer `request`.
+/// once `serial` is no longer `request`. A current thumbnail in the folder
+/// `desktop` saves decoding the file.
 pub fn thumbnail(
     path: &Path,
     side: u32,
+    desktop: Option<&Path>,
     request: u64,
     serial: &AtomicU64,
 ) -> Result<Pixels, &'static str> {
@@ -1343,7 +1362,8 @@ pub fn thumbnail(
     if !fs::metadata(path).is_ok_and(|metadata| metadata.is_file()) {
         return Err("File is unavailable");
     }
-    let pixels = if let Some(pixels) = tools::cached_thumbnail(path, side) {
+    let cached = desktop.and_then(|desktop| tools::current_thumbnail(desktop, path, side));
+    let pixels = if let Some(pixels) = cached {
         pixels
     } else {
         match file_kind {
@@ -2105,8 +2125,9 @@ fn load_legacy_document_text(
 
 fn load_text(path: &Path) -> Result<String, &'static str> {
     let mut bytes = Vec::new();
-    File::open(path)
+    open_file(path)
         .map_err(|_| "Cannot open file")?
+        .0
         .take(u64::try_from(MAX_TEXT_BYTES + 1).unwrap())
         .read_to_end(&mut bytes)
         .map_err(|_| "Cannot read file")?;
@@ -2126,6 +2147,14 @@ fn load_text(path: &Path) -> Result<String, &'static str> {
         text.push_str("\n\n... Preview limited to the first 64 KiB");
     }
     Ok(text)
+}
+
+#[cfg(test)]
+pub fn make_pipe(path: &Path) {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: a valid, NUL-terminated path.
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
 }
 
 /// Give this test thread its own offscreen window of this size.
@@ -2541,6 +2570,39 @@ with zipfile.ZipFile(sys.argv[1], 'w') as archive: archive.writestr('word/docume
             load_package_text(&path, "docx", 1, &serial).unwrap(),
             "A & B\nNext"
         );
+    }
+
+    #[test]
+    fn a_pipe_in_place_of_a_file_does_not_block_reading() {
+        let dir = tempfile::tempdir().unwrap();
+        let pipe = dir.path().join("photo.png");
+        make_pipe(&pipe);
+        let link = dir.path().join("link.png");
+        std::os::unix::fs::symlink(&pipe, &link).unwrap();
+        let (send, receive) = mpsc::channel();
+        let paths = [pipe, link, "/dev/null".into(), dir.path().into()];
+        // These run after the check of the file type, which it may have passed.
+        std::thread::spawn(move || {
+            for path in paths {
+                let serial = AtomicU64::new(1);
+                let raster = raster::load(&path, PREVIEW_SIDE, 1, &serial).err();
+                let _ = send.send((
+                    read_output(&path, 100).err(),
+                    load_text(&path).err(),
+                    raster,
+                ));
+            }
+        });
+        for _ in 0..4 {
+            assert_eq!(
+                receive.recv_timeout(Duration::from_secs(20)),
+                Ok((
+                    Some("Cannot read preview"),
+                    Some("Cannot open file"),
+                    Some("Cannot read preview")
+                ))
+            );
+        }
     }
 
     #[test]
