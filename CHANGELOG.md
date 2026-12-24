@@ -6,6 +6,12 @@ The format is based on Keep a Changelog and the project follows Semantic Version
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-24
+
+### Changed
+
+- **Renamed desktop client from `toge-slint` to `toge-ui` (#82):** Renamed the desktop crate, workspace folder, and installed binary to `toge-ui` (matching `toge-core`) across the `.desktop` entry, docs, man page, and Noctalia plugin. All packages (`.rpm`, `.deb`, `.AppImage`, `.tar.gz`, `PKGBUILD`) and `install.sh` install a `toge-slint -> toge-ui` compatibility symlink so existing user keybinds continue working without interruption.
+
 ## [0.4.1] - 2026-12-23
 
 ### Changed
@@ -290,7 +296,8 @@ This version was released without a Git tag.
 - Initial public workspace structure for `needle-core`, `needled`, and `ndl`
 - Initial open source project scaffolding
 
-[Unreleased]: https://github.com/fishdaa/toge/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/fishdaa/toge/compare/v0.4.2...HEAD
+[0.4.2]: https://github.com/fishdaa/toge/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/fishdaa/toge/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/fishdaa/toge/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/fishdaa/toge/compare/v0.3.0...v0.3.1
