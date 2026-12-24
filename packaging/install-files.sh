@@ -11,7 +11,8 @@ if [ "$#" -lt 2 ] || [ "$#" -gt 3 ]; then
   exit 2
 fi
 bin_dir=$2
-root=$1${3:-/usr}
+prefix=${3:-/usr}
+root=$1$prefix
 src=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 
 for bin in toge toged toge-ui; do
@@ -36,3 +37,17 @@ put 644 "$src/completions/toge.bash" share/bash-completion/completions/toge
 put 644 "$src/completions/_toge" share/zsh/site-functions/_toge
 put 644 "$src/completions/toge.fish" share/fish/vendor_completions.d/toge.fish
 put 644 "$src/man/toge.1" share/man/man1/toge.1
+
+# Search in the GNOME Shell overview and KRunner, answered by toge-ui over D-Bus, and
+# "Search in Toge" in Dolphin. D-Bus needs the full path of the program.
+service=share/dbus-1/services/io.github.fishdaa.Toge.SearchProvider.service
+put 644 "$src/integration/io.github.fishdaa.Toge.SearchProvider.service" "$service"
+if [ "$prefix" != /usr ]; then
+  exec_line="Exec=$prefix/bin/toge-ui --search-provider"
+  awk -v line="$exec_line" '/^Exec=/ { print line; next } { print }' \
+    "$src/integration/io.github.fishdaa.Toge.SearchProvider.service" >"$root/$service"
+fi
+put 644 "$src/integration/io.github.fishdaa.Toge.search-provider.ini" \
+  share/gnome-shell/search-providers/io.github.fishdaa.Toge.search-provider.ini
+put 644 "$src/integration/toge-krunner.desktop" share/krunner/dbusplugins/toge-krunner.desktop
+put 644 "$src/integration/toge-search.desktop" share/kio/servicemenus/toge-search.desktop

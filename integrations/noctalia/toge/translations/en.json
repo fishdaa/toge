@@ -1,16 +1,22 @@
 {
   "launcher": {
     "error": "Search failed",
-    "gui_title": "Open Toge",
     "gui_subtitle": "Show the Toge search window",
-    "hint_subtitle": "Examples: ext:pdf report · folder: src · regex:^main\\.rs$ · sort:dm",
+    "gui_title": "Open Toge",
+    "hint_subtitle": "Examples: ext:pdf report · folder: src · rc:today · sort:modified-desc",
     "hint_title": "Type to search the toge index",
     "indexing": "Toge is indexing…",
     "missing": "toge not found",
     "missing_subtitle": "Install toge or set the toge command in the plugin settings",
     "no_results": "No matches",
+    "open_in_toge_subtitle": "Search for “{query}” in the Toge window",
+    "open_in_toge_title": "Open in Toge",
+    "opened_subtitle": "Files and folders you open from Toge",
+    "opened_title": "Most opened",
     "outdated": "toge is too old for this plugin",
     "outdated_subtitle": "Update toge to {version} or newer",
+    "recent_subtitle": "Files and folders that changed while Toge was running",
+    "recent_title": "Recent changes",
     "reindex_started": "Rebuilding the toge index",
     "reindex_subtitle": "Rescan every indexed folder",
     "reindex_title": "Rebuild index",
@@ -19,8 +25,20 @@
     "timed_out": "toge did not answer in time"
   },
   "settings": {
+    "default_sort": {
+      "description": "Order of the results, unless the query contains sort:.",
+      "label": "Sort results by",
+      "options": {
+        "modified": "Date modified (newest first)",
+        "name": "Name (A to Z)",
+        "none": "Toge's own order",
+        "recent_change": "Recent change (latest first)",
+        "run_count": "Times opened (most first)",
+        "size": "Size (largest first)"
+      }
+    },
     "gui_command": {
-      "description": "Program started by the Open Toge row.",
+      "description": "Program started by the Open Toge and Open in Toge rows.",
       "label": "Toge GUI command"
     },
     "max_results": {

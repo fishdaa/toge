@@ -43,17 +43,36 @@ thread_local! {
     static APP: RefCell<App> = RefCell::default();
 }
 
-pub fn handle(request: Request) {
-    let result = match request {
+pub fn handle(request: &Request) {
+    if let Err(error) = try_handle(request) {
+        eprintln!("Could not open a Toge window: {error}");
+    }
+}
+
+/// [`handle`], for a caller that cannot go on without a window.
+pub fn try_handle(request: &Request) -> Result<(), slint::PlatformError> {
+    match request {
         Request::Show => show(),
         Request::NewWindow => open().map(|_| ()),
         Request::Toggle => toggle(),
         Request::Hide => hide(),
         Request::Background => Ok(()),
-    };
-    if let Err(error) = result {
-        eprintln!("Could not open a Toge window: {error}");
+        Request::Search { query, new_window } => {
+            let ui = match current().filter(|_| !new_window) {
+                Some(ui) => ui,
+                None => open_searching(Some(query))?,
+            };
+            replace_search(&ui, query)
+        }
     }
+}
+
+/// Show the window of `ui` and search for `query` in it, just as a bookmark does.
+fn replace_search(ui: &AppWindow, query: &str) -> Result<(), slint::PlatformError> {
+    let shown = reveal(ui);
+    ui.invoke_cancel_rename(false);
+    ui.invoke_bookmark_apply(query.into());
+    shown
 }
 
 /// Number of open windows, visible or hidden.
@@ -103,6 +122,11 @@ fn reveal(ui: &AppWindow) -> Result<(), slint::PlatformError> {
 
 /// Open and show a new search window with the home search.
 pub fn open() -> Result<AppWindow, slint::PlatformError> {
+    open_searching(None)
+}
+
+/// [`open`], but without the home search if the caller searches for `query` next.
+fn open_searching(query: Option<&str>) -> Result<AppWindow, slint::PlatformError> {
     let ui = AppWindow::new()?;
     ui.set_rows(slint::ModelRc::from(Rc::new(
         crate::model::Results::default(),
@@ -124,7 +148,7 @@ pub fn open() -> Result<AppWindow, slint::PlatformError> {
     ui.on_open_options(show_options);
     ui.on_manage_filters(|| show_filters(None));
     ui.on_save_as_filter(|query| show_filters(Some(&query)));
-    ui.on_new_window(|| handle(Request::NewWindow));
+    ui.on_new_window(|| handle(&Request::NewWindow));
     ui.on_enable_live_updates(enable_live_updates);
     if GRANTING_LIVE_UPDATES.load(Ordering::Relaxed) {
         ui.set_watcher_granting(true);
@@ -191,8 +215,10 @@ pub fn open() -> Result<AppWindow, slint::PlatformError> {
     ui.show()?;
     let wake_daemon = preference_state().borrow().home.plan("") == Plan::Nothing;
     worker::start(mailbox.clone(), ui.as_weak(), wake_daemon);
-    search(&ui, &mailbox, "", true);
-    controls.sync(&ui, "");
+    if query.is_none() {
+        search(&ui, &mailbox, "", true);
+        controls.sync(&ui, "");
+    }
     APP.with_borrow_mut(|app| {
         app.windows.insert(
             0,
@@ -343,12 +369,9 @@ fn run_advanced_search(query: &str) {
             .map(|entry| entry.ui.clone_strong())
     });
     let Some(ui) = target else { return };
-    if let Err(error) = reveal(&ui) {
+    if let Err(error) = replace_search(&ui, query) {
         eprintln!("Could not show the search window: {error}");
     }
-    ui.invoke_cancel_rename(false);
-    // Replaces the search just as a bookmark does.
-    ui.invoke_bookmark_apply(query.into());
 }
 
 fn preference_state() -> Rc<RefCell<preferences::UiState>> {

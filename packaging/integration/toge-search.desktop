@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Service
+Name=Search in Toge
+MimeType=inode/directory;
+Actions=searchInToge;
+X-KDE-Protocols=file
+X-KDE-RequiredNumberOfUrls=1
+
+[Desktop Action searchInToge]
+Name=Search in Toge…
+Icon=toge
+Exec=toge-ui --in-folder %f

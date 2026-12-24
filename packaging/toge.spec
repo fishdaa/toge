@@ -93,3 +93,15 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/toge.desktop
 %{_datadir}/zsh/site-functions/_toge
 %{_datadir}/fish/vendor_completions.d/toge.fish
 %{_mandir}/man1/toge.1*
+# Desktop search and the Dolphin menu. The folders belong to desktops that may not be
+# installed.
+%{_datadir}/dbus-1/services/io.github.fishdaa.Toge.SearchProvider.service
+%dir %{_datadir}/gnome-shell
+%dir %{_datadir}/gnome-shell/search-providers
+%{_datadir}/gnome-shell/search-providers/io.github.fishdaa.Toge.search-provider.ini
+%dir %{_datadir}/krunner
+%dir %{_datadir}/krunner/dbusplugins
+%{_datadir}/krunner/dbusplugins/toge-krunner.desktop
+%dir %{_datadir}/kio
+%dir %{_datadir}/kio/servicemenus
+%{_datadir}/kio/servicemenus/toge-search.desktop

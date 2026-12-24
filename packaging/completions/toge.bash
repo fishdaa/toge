@@ -19,7 +19,7 @@ _toge() {
         name=${prev#-}
         name=${name#-}
         case $name in
-            export-csv | export-tsv | export-txt | export-efu)
+            export-csv | export-tsv | export-txt | export-efu | record-run)
                 compopt -o filenames
                 mapfile -t COMPREPLY < <(compgen -f -- "$cur")
                 return
@@ -72,7 +72,7 @@ _toge() {
             max-results path filter size dm date-modified dc date-created ext extension
             sort sort-ascending sort-descending csv tsv txt efu json jsonl
             export-csv export-tsv export-txt export-efu no-header highlight
-            highlight-color stream no-wait status save-db reindex
+            highlight-color stream no-wait status save-db reindex record-run
             get-result-count get-total-size no-result-error
             hide-empty-search-results help version'
         local dashes=-

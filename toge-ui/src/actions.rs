@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 const FILE_CLIPBOARD_TYPE: &str = "x-special/gnome-copied-files";
 
-fn file_uri(path: &Path) -> io::Result<String> {
+pub fn file_uri(path: &Path) -> io::Result<String> {
     let path = if path.is_absolute() {
         path.to_path_buf()
     } else {

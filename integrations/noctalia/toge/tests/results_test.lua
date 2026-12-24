@@ -102,6 +102,68 @@ do
     check("status indexing flags retry", notReady == true)
 end
 
+do
+    local function args(query, sort)
+        return table.concat(results.searchArgs("toge", query, 20, sort), "|")
+    end
+    check("no sort by default", args("a b", "") == "toge|--json|--no-wait|-n|20|--|a b", args("a b", ""))
+    check("unset sort", args("a", nil) == "toge|--json|--no-wait|-n|20|--|a")
+    check("none is no sort", args("a", "none") == "toge|--json|--no-wait|-n|20|--|a")
+    check("unknown sort is ignored", args("a", "bogus") == "toge|--json|--no-wait|-n|20|--|a")
+    for sort, value in pairs({
+        name = "name-asc",
+        modified = "modified-desc",
+        ["recent-change"] = "recent-change-desc",
+        ["run-count"] = "run-count-desc",
+        size = "size-desc",
+    }) do
+        check("sort by " .. sort, args("a", sort) == "toge|--json|--no-wait|-n|20|--sort|" .. value .. "|--|a", args("a", sort))
+    end
+    for _, query in ipairs({ "a sort:name", "SORT:size a", 'x "a b" sort:path' }) do
+        check("sort in the query wins: " .. query, not string.find(args(query, "size"), "--sort", 1, true))
+    end
+    for _, query in ipairs({ "resort:x", '"sort:name"', '"a sort:name b"', 'content:sort:x', '"sort:open' }) do
+        check("no sort in the query: " .. query, results.hasSort(query) == false)
+    end
+    local query = "--reindex; $(touch /tmp/x) 'a' \"b\""
+    local list = results.searchArgs("toge", query, 5, "size")
+    check("query is the last single argument", list[#list] == query and list[#list - 1] == "--")
+end
+
+do
+    local kind, value = results.parseId("open:/a/b:c\nd")
+    check("open row", kind == "open" and value == "/a/b:c\nd", value)
+    kind, value = results.parseId(results.openInTogeRow("ext:pdf $(id)", ctx.tr).id)
+    check("search row", kind == "search" and value == "ext:pdf $(id)", value)
+    for _, id in ipairs({ "noop", "reindex", "gui", "recent", "open:", "other:x" }) do
+        check("no path in " .. id, results.parseId(id) == nil)
+    end
+    local rows = results.fromCommand(run(9), ctx)
+    check("open in toge comes last", results.openInTogeRow("a", ctx.tr).score < (rows[1].score or 0))
+    check("searched with results", results.searched(run(0)))
+    check("searched without results", results.searched(run(9)))
+    for _, code in ipairs({ 1, 2, 10, 127 }) do
+        check("not searched: " .. code, not results.searched(run(code)))
+    end
+    check("not searched: timeout", not results.searched(run(0, "", "", true)))
+end
+
+do
+    local function ids(hasGui)
+        local list = {}
+        for _, row in ipairs(results.utilityRows(ctx.tr, ".toge ", hasGui)) do
+            table.insert(list, row.id)
+        end
+        return table.concat(list, " ")
+    end
+    check("rows for an empty query", ids(true) == "noop recent opened reindex gui", ids(true))
+    check("no gui row without the gui", ids(false) == "noop recent opened reindex", ids(false))
+    local rows = results.utilityRows(ctx.tr, ".toge ", false)
+    check("recent changes query", rows[2].query == ".toge rc: sort:recent-change-desc", rows[2].query)
+    check("most opened query", rows[3].query == ".toge runcount: sort:run-count-desc", rows[3].query)
+    check("quick rows keep their sort", results.hasSort(rows[2].query) and results.hasSort(rows[3].query))
+end
+
 check("shortenHome leaves other prefixes", results.shortenHome("/home/uu/x", "/home/u") == "/home/uu/x")
 check("shortenHome exact home", results.shortenHome("/home/u", "/home/u") == "~")
 

@@ -68,31 +68,23 @@ local function guiCommand()
     return gui
 end
 
-local function utilityRows()
-    local rows = {
-        {
-            id = "noop",
-            title = tr("launcher.hint_title"),
-            subtitle = tr("launcher.hint_subtitle"),
-            glyph = "search",
-        },
-        {
-            id = "reindex",
-            title = tr("launcher.reindex_title"),
-            subtitle = tr("launcher.reindex_subtitle"),
-            glyph = "refresh",
-        },
-    }
+-- The "Open in Toge" row needs `--query`, which `toge-slint` does not have.
+local function canSearchInGui()
     local gui = guiCommand()
-    if noctalia.commandExists(gui) then
-        table.insert(rows, {
-            id = "gui",
-            title = tr("launcher.gui_title"),
-            subtitle = tr("launcher.gui_subtitle"),
-            glyph = "app-window",
-        })
+    return gui ~= "toge-slint" and noctalia.commandExists(gui)
+end
+
+-- What routes the launcher's text to this plugin, such as "/toge ".
+local function prefix()
+    local character = noctalia.getSetting("shell.launcher.provider_prefix")
+    if type(character) ~= "string" or character == "" then
+        character = "/"
     end
-    return rows
+    return character .. "toge "
+end
+
+local function utilityRows()
+    return results.utilityRows(tr, prefix(), noctalia.commandExists(guiCommand()))
 end
 
 -- Re-run `query` in a second if it is still what the user is looking at.
@@ -148,10 +140,13 @@ search = function(query)
     end
     local text = noctalia.string.trim(query)
     searching = true
-    local argv = { togeCommand(), "--json", "--no-wait", "-n", tostring(maxResults()), "--", text }
+    local argv = results.searchArgs(togeCommand(), text, maxResults(), noctalia.getConfig("default_sort"))
     local started = noctalia.runAsync(argv, function(result)
         searching = false
         local rows, notReady = results.fromCommand(result, ctx())
+        if results.searched(result) and canSearchInGui() then
+            table.insert(rows, results.openInTogeRow(text, tr))
+        end
         launcher.setResults(query, rows)
 
         local nextQuery = pendingQuery
@@ -186,16 +181,30 @@ local function reindex()
     noctalia.notify(tr("title"), tr("launcher.reindex_started"))
 end
 
+local function open(path)
+    if not noctalia.runAsync({ "xdg-open", path }) then
+        return
+    end
+    -- For "Most opened" and `runcount:`. toge skips this while run history is
+    -- turned off, and releases without the option refuse it, which is harmless.
+    noctalia.runAsync({ togeCommand(), "--record-run", path })
+end
+
 function onActivate(id)
-    local path = string.match(id, "^open:(.+)$")
-    if path ~= nil then
-        noctalia.runAsync({ "xdg-open", path })
+    local kind, value = results.parseId(id)
+    if kind == "open" then
+        open(value)
+        return
+    end
+    if kind == "search" then
+        -- Without a callback: Noctalia would stop the client after a time limit.
+        noctalia.runAsync({ guiCommand(), "--query", value })
         return
     end
     if id == "reindex" then
         reindex()
         -- Keep the launcher open on the status view so progress is visible.
-        launcher.setQuery("")
+        launcher.setQuery(prefix())
         return
     end
     if id == "gui" then
@@ -203,7 +212,7 @@ function onActivate(id)
         return
     end
     -- Informational rows keep the launcher open where it is.
-    launcher.setQuery(latestQuery or "")
+    launcher.setQuery(prefix() .. (latestQuery or ""))
 end
 
 -- `noctalia msg plugin fishdaa/toge:launcher all reindex`

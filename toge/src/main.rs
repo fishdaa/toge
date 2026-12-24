@@ -13,11 +13,12 @@ use std::time::Duration;
 use toge_core::filters::{self, FilterFile};
 use toge_core::highlight::render_ansi;
 use toge_core::ipc::{
-    DaemonStatus, MAX_IPC_MESSAGE_SIZE, OutputFormat as IpcFormat, QueryRequest, Request, Response,
-    ResultRow, StatusResponse, StreamOrder, StreamQueryRequest, StreamSummary, WatcherBackend,
-    stream_query,
+    DaemonStatus, MAX_IPC_MESSAGE_SIZE, MAX_RECORDED_RUNS, OutputFormat as IpcFormat, QueryRequest,
+    Request, Response, ResultRow, StatusResponse, StreamOrder, StreamQueryRequest, StreamSummary,
+    WatcherBackend, stream_query,
 };
 use toge_core::opts::{NdlOptions, OutputFormat};
+use toge_core::run_history;
 
 mod doctor;
 mod update;
@@ -46,7 +47,7 @@ fn usage() {
     println!("  artist:miles          Audio and video by tag; also album: and title:");
     println!("  dm:thisweek           Modified this week; also lastweek, thismonth, lastmonth");
     println!("  rc:last10mins         Changes seen by the daemon; also rc:today, rc:last1hour");
-    println!("  runcount:>0           Opened from toge-ui before; sort with --sort run-count");
+    println!("  runcount:>0           Opened from Toge before; sort with --sort run-count");
     println!("  dupe:                 Matches that share their name with another match");
     println!("  sizedupe:             Files that share their size with another match");
     println!("  rust:parser           Your own filter with the macro rust, and a term");
@@ -61,6 +62,7 @@ fn usage() {
     println!("  -status               Daemon status");
     println!("  -save-db              Force daemon to save index");
     println!("  -reindex              Force daemon to rebuild index");
+    println!("  -record-run <path>    Count a file or folder as opened (repeatable)");
     println!("  doctor [--json]       Check the daemon, index, watcher, config and desktop portal");
     println!("                        (search for the word itself with: toge -- doctor)");
     println!("  update --check [--json]");
@@ -439,6 +441,32 @@ fn apply_filters(search: &str, names: &[String], path: &Path) -> Result<String, 
     filters::apply(search, names, &file.filters).map_err(|error| error.to_string())
 }
 
+/// Count `paths` as opened, unless that is turned off in the desktop client. For
+/// launchers that open results themselves. It does not start the daemon.
+fn record_runs(sock: &Path, paths: &[String], preferences: &Path) -> io::Result<()> {
+    if !run_history::enabled(preferences) {
+        return Ok(());
+    }
+    for paths in paths.chunks(MAX_RECORDED_RUNS) {
+        let paths = paths
+            .iter()
+            // The daemon only knows full paths.
+            .map(|path| Ok(std::path::absolute(path)?.to_string_lossy().into_owned()))
+            .collect::<io::Result<_>>()?;
+        match send_simple(sock, &Request::RecordRun { paths })? {
+            Response::Ok => {}
+            Response::Error(error) => return Err(io::Error::other(error)),
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unexpected response type",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     if let Some(json) = doctor::requested(args.get(1..).unwrap_or_default()) {
@@ -461,6 +489,14 @@ fn main() {
     }
     if opts.version {
         version();
+        return;
+    }
+    if !opts.record_runs.is_empty() {
+        let preferences = filters::path().with_file_name(run_history::PREFERENCES_FILE_NAME);
+        if let Err(e) = record_runs(&socket_path(), &opts.record_runs, &preferences) {
+            eprintln!("could not record the run: {e}");
+            process::exit(1);
+        }
         return;
     }
     if !opts.status && !opts.save_db && !opts.reindex {

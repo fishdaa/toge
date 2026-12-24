@@ -234,3 +234,12 @@ fn custom_filters_are_collected_by_name() {
     assert_eq!(opts.search, "main");
     assert!(NdlOptions::parse(["toge", "--filter"].map(String::from)).is_err());
 }
+
+#[test]
+fn opened_paths_are_collected_as_they_are() {
+    let args = ["toge", "--record-run", "/a b", "-record-run", "/c\"$(id)"];
+    let opts = NdlOptions::parse(args.map(String::from)).unwrap();
+    assert_eq!(opts.record_runs, ["/a b", "/c\"$(id)"]);
+    assert_eq!(opts.search, "");
+    assert!(NdlOptions::parse(["toge", "--record-run"].map(String::from)).is_err());
+}

@@ -56,6 +56,7 @@ _arguments \
   {-status,--status}'[show daemon status]' \
   {-save-db,--save-db}'[force the daemon to save its index]' \
   {-reindex,--reindex}'[force the daemon to rebuild its index]' \
+  '*'{-record-run,--record-run}'[count a file or folder as opened]:path:_files' \
   {-get-result-count,--get-result-count}'[print only the number of matches]' \
   {-get-total-size,--get-total-size}'[print only the total size of the matches]' \
   {-no-result-error,--no-result-error}'[exit with code 9 when nothing matches]' \

@@ -12,7 +12,10 @@ use std::time::{Duration, Instant};
 use toge_core::ipc::session::{
     SessionClient, SessionOpen, SessionRequest, SessionResponse, SessionRow,
 };
-use toge_core::ipc::{MAX_IPC_MESSAGE_SIZE, MAX_RECORDED_RUNS, Request, Response, StatusResponse};
+use toge_core::ipc::{
+    MAX_IPC_MESSAGE_SIZE, MAX_RECORDED_RUNS, QueryRequest, Request, Response, ResultRow,
+    StatusResponse,
+};
 
 pub fn socket_path() -> PathBuf {
     env::var_os("TOGE_SOCKET").map_or_else(|| default_state_dir().join("toged.sock"), PathBuf::from)
@@ -369,6 +372,27 @@ fn request_ok(sock: &Path, timeout: Duration, request: &Request) -> io::Result<(
     send_request(&mut stream, request)?;
     match read_response(&mut stream)? {
         Response::Ok => Ok(()),
+        Response::Error(error) => Err(io::Error::other(error)),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unexpected response type",
+        )),
+    }
+}
+
+/// Run one query, giving up after `timeout`. `register` sees the socket before the
+/// query runs, so that a newer query can shut it down.
+pub fn query(
+    sock: &Path,
+    query: QueryRequest,
+    timeout: Duration,
+    register: impl FnOnce(&UnixStream),
+) -> io::Result<Vec<ResultRow>> {
+    let mut stream = connect(sock, timeout)?;
+    register(&stream);
+    send_request(&mut stream, &Request::Query(query))?;
+    match read_response(&mut stream)? {
+        Response::Results(results) => Ok(results.rows),
         Response::Error(error) => Err(io::Error::other(error)),
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidData,

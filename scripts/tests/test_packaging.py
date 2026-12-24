@@ -4,14 +4,21 @@ Tests that need a tool missing from this machine are skipped; CI's `packaging`
 job installs all of them.
 """
 
+import configparser
+import contextlib
+import io
+import json
 import os
 import pathlib
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
+import types
 import unittest
 from unittest import mock
+from xml.etree import ElementTree
 
 try:
     import yaml
@@ -33,7 +40,13 @@ INSTALLED = {
     "usr/share/zsh/site-functions/_toge",
     "usr/share/fish/vendor_completions.d/toge.fish",
     "usr/share/man/man1/toge.1",
+    "usr/share/dbus-1/services/io.github.fishdaa.Toge.SearchProvider.service",
+    "usr/share/gnome-shell/search-providers/io.github.fishdaa.Toge.search-provider.ini",
+    "usr/share/krunner/dbusplugins/toge-krunner.desktop",
+    "usr/share/kio/servicemenus/toge-search.desktop",
 }
+INTEGRATION = PACKAGING / "integration"
+FILE_MANAGERS = REPO / "integrations/file-managers"
 
 
 def needs(*tools):
@@ -151,6 +164,184 @@ class ManPageTest(unittest.TestCase):
         self.assertEqual(result.stderr, "")
 
 
+def desktop_file(path):
+    """The groups of a desktop-style file, with the case of its keys kept."""
+    parser = configparser.ConfigParser(interpolation=None, delimiters=("=",), strict=True)
+    parser.optionxform = str
+    parser.read_string(path.read_text())
+    return parser
+
+
+class DesktopSearchTest(unittest.TestCase):
+    """The files that make desktops ask toge-ui, against the names it answers to."""
+
+    def setUp(self):
+        source = (REPO / "toge-ui/src/search_provider.rs").read_text()
+        self.names = dict(re.findall(r'^const (\w+): &str = "([^"]*)";', source, re.M))
+
+    def test_dbus_service_starts_the_provider(self):
+        path = INTEGRATION / "io.github.fishdaa.Toge.SearchProvider.service"
+        service = desktop_file(path)
+        self.assertEqual(service.sections(), ["D-BUS Service"])
+        self.assertEqual(
+            dict(service["D-BUS Service"]),
+            {"Name": self.names["BUS_NAME"], "Exec": "/usr/bin/toge-ui --search-provider"},
+        )
+        # dbus-broker ignores a service whose file has another name.
+        self.assertEqual(path.name, f"{self.names['BUS_NAME']}.service")
+        self.assertIn('"--search-provider"', (REPO / "toge-ui/src/main.rs").read_text())
+
+    def test_gnome_shell_provider_matches_the_service(self):
+        provider = desktop_file(INTEGRATION / "io.github.fishdaa.Toge.search-provider.ini")
+        self.assertEqual(provider.sections(), ["Shell Search Provider"])
+        self.assertEqual(
+            dict(provider["Shell Search Provider"]),
+            {
+                "DesktopId": "toge.desktop",
+                "BusName": self.names["BUS_NAME"],
+                "ObjectPath": self.names["GNOME_PATH"],
+                "Version": "2",
+            },
+        )
+        self.assertTrue((PACKAGING / "toge.desktop").is_file())
+
+    def test_krunner_plugin_matches_the_service(self):
+        plugin = desktop_file(INTEGRATION / "toge-krunner.desktop")["Desktop Entry"]
+        for key, value in {
+            "Type": "Service",
+            "X-KDE-ServiceTypes": "Plasma/Runner",
+            "X-Plasma-API": "DBus",
+            "X-Plasma-DBusRunner-Service": self.names["BUS_NAME"],
+            "X-Plasma-DBusRunner-Path": self.names["KRUNNER_PATH"],
+        }.items():
+            self.assertEqual(plugin[key], value, key)
+        self.assertTrue(plugin["Name"] and plugin["X-KDE-PluginInfo-Name"])
+        syntaxes = plugin["X-Plasma-Runner-Syntaxes"].split(",")
+        descriptions = plugin["X-Plasma-Runner-Syntax-Descriptions"].split(",")
+        self.assertEqual(len(syntaxes), len(descriptions))
+
+    @needs("desktop-file-validate")
+    def test_krunner_plugin_is_a_valid_desktop_file(self):
+        run("desktop-file-validate", INTEGRATION / "toge-krunner.desktop")
+
+    def test_dolphin_menu_passes_one_folder_as_one_argument(self):
+        # desktop-file-validate rejects every KDE service menu: they put MimeType and
+        # Actions in an entry of type Service.
+        menu = desktop_file(INTEGRATION / "toge-search.desktop")
+        entry = menu["Desktop Entry"]
+        self.assertEqual((entry["Type"], entry["MimeType"]), ("Service", "inode/directory;"))
+        actions = [f"Desktop Action {name}" for name in entry["Actions"].split(";") if name]
+        self.assertEqual(menu.sections(), ["Desktop Entry", *actions])
+        for action in actions:
+            self.assertTrue(menu[action]["Name"])
+            self.assertEqual(menu[action]["Exec"], "toge-ui --in-folder %f")
+
+    def test_every_package_installs_the_same_files(self):
+        for path in ("aur/PKGBUILD", "deb/build-deb.sh", "toge.spec", "appimage/build-appimage.sh"):
+            with self.subTest(path=path):
+                self.assertIn("install-files.sh", (PACKAGING / path).read_text())
+
+
+class FileManagersTest(unittest.TestCase):
+    def test_nautilus_script_searches_the_selected_or_shown_folder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            shown = pathlib.Path(tmp) / "a b; $(id)"
+            (shown / "sub dir").mkdir(parents=True)
+            (shown / "file").touch()
+            stub = pathlib.Path(tmp) / "toge-ui"
+            stub.write_text("#!/bin/sh\nprintf '%s\\n' \"$#\" \"$@\"\n")
+            stub.chmod(0o755)
+            env = {**os.environ, "PATH": f"{tmp}:{os.environ['PATH']}"}
+            for selected, folder in (
+                (["sub dir"], "sub dir"),
+                ([], shown),
+                (["file"], shown),
+                (["sub dir", "file"], shown),
+            ):
+                script = FILE_MANAGERS / "nautilus/search-in-toge.sh"
+                output = run(script, *selected, cwd=shown, env=env).stdout
+                self.assertEqual(output, f"2\n--in-folder\n{folder}\n", selected)
+
+    def nautilus_extension(self):
+        class MenuItem:
+            def __init__(self, **properties):
+                self.properties = properties
+
+            def connect(self, signal, handler, *args):
+                assert signal == "activate"
+                self.activate = lambda: handler(self, *args)
+
+        gi, repository = types.ModuleType("gi"), types.ModuleType("gi.repository")
+        repository.GObject = types.SimpleNamespace(GObject=type("GObject", (), {}))
+        repository.Nautilus = types.SimpleNamespace(
+            MenuProvider=type("MenuProvider", (), {}), MenuItem=MenuItem
+        )
+        source = FILE_MANAGERS / "nautilus/toge_search.py"
+        module = types.ModuleType("toge_search")
+        with mock.patch.dict(sys.modules, {"gi": gi, "gi.repository": repository}):
+            exec(compile(source.read_text(), str(source), "exec"), module.__dict__)
+        return module
+
+    def test_nautilus_extension_offers_local_folders_only(self):
+        module = self.nautilus_extension()
+        extension = module.TogeSearchExtension()
+
+        def file(path, folder=True):
+            location = types.SimpleNamespace(get_path=lambda: path)
+            return types.SimpleNamespace(is_directory=lambda: folder, get_location=lambda: location)
+
+        path = "/a b/$(id) \"x\""
+        window = object()
+        for items in (
+            extension.get_file_items([file(path)]),
+            extension.get_file_items(window, [file(path)]),
+            extension.get_background_items(file(path)),
+            extension.get_background_items(window, file(path)),
+        ):
+            (item,) = items
+            with mock.patch.object(module.subprocess, "Popen") as popen:
+                item.activate()
+            self.assertEqual(popen.call_args.args, (["toge-ui", "--in-folder", path],))
+            self.assertNotIn("shell", popen.call_args.kwargs)
+        for selection in ([], [file("/f", folder=False)], [file(None)], [file("/a"), file("/b")]):
+            self.assertEqual(extension.get_file_items(selection), [])
+        with mock.patch.object(module.subprocess, "Popen", side_effect=FileNotFoundError("toge-ui")):
+            with contextlib.redirect_stdout(io.StringIO()):
+                extension.get_background_items(file("/a"))[0].activate()
+
+    def test_thunar_action_is_for_one_folder(self):
+        actions = ElementTree.parse(FILE_MANAGERS / "thunar/toge-search.xml").getroot()
+        self.assertEqual(actions.tag, "actions")
+        (action,) = actions
+        # Thunar quotes the path itself.
+        self.assertEqual(action.findtext("command"), "toge-ui --in-folder %f")
+        self.assertEqual(action.findtext("range"), "1")
+        self.assertIsNotNone(action.find("directories"))
+
+
+class NoctaliaPluginTest(unittest.TestCase):
+    @needs("luajit")
+    def test_unit_tests_pass(self):
+        plugin = REPO / "integrations/noctalia/toge"
+        for test in sorted((plugin / "tests").glob("*_test.lua")):
+            with self.subTest(test=test.name):
+                run("luajit", test.relative_to(plugin), cwd=plugin)
+
+    def test_every_text_has_a_translation(self):
+        plugin = REPO / "integrations/noctalia/toge"
+        texts = json.loads((plugin / "translations/en.json").read_text())
+        used = re.findall(r'_key = "([\w.]+)"', (plugin / "plugin.toml").read_text())
+        for name in ("launcher.luau", "results.luau"):
+            used += re.findall(r'\btr\("([\w.]+)"', (plugin / name).read_text())
+        self.assertGreater(len(used), 20)
+        for key in used:
+            with self.subTest(key=key):
+                text = texts
+                for part in key.split("."):
+                    text = text[part]
+                self.assertIsInstance(text, str)
+
+
 class PackagingTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -234,6 +425,17 @@ class PackagingTest(unittest.TestCase):
         # Installing again over an existing link must still work.
         run(PACKAGING / "install-files.sh", dest, self.bin)
         self.assert_client_runs_under_both_names(dest / "usr/bin")
+
+    def test_other_prefix_starts_its_own_client(self):
+        dest = self.root / "dest"
+        run(PACKAGING / "install-files.sh", dest, self.bin, "/usr/local")
+        share = dest / "usr/local/share"
+        service = share / "dbus-1/services/io.github.fishdaa.Toge.SearchProvider.service"
+        self.assertEqual(
+            desktop_file(service)["D-BUS Service"]["Exec"],
+            "/usr/local/bin/toge-ui --search-provider",
+        )
+        self.assertEqual(service.stat().st_mode & 0o777, 0o644)
 
     def test_spec_lists_every_installed_file(self):
         files = (PACKAGING / "toge.spec").read_text().split("%files\n")[1]
@@ -375,6 +577,7 @@ class SyntaxTest(unittest.TestCase):
         scripts = [
             *REPO.glob("scripts/**/*.sh"),
             *PACKAGING.glob("**/*.sh"),
+            *REPO.glob("integrations/**/*.sh"),
             PACKAGING / "appimage/AppRun",
             PACKAGING / "aur/PKGBUILD",
             COMPLETIONS / "toge.bash",

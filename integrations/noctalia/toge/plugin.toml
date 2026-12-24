@@ -5,11 +5,11 @@
 
 id = "fishdaa/toge"
 name = "Toge File Search"
-version = "0.1.0"
+version = "0.2.0"
 # 22 for relative luau imports (results.luau), 24 for argv process execution:
 # the search text goes to toge as a single argument and paths go to xdg-open
-# directly, so no shell ever parses either.
-plugin_api = 24
+# directly, so no shell ever parses either. 26 for the launcher's prefix character.
+plugin_api = 26
 author = "fishdaa"
 license = "MIT"
 dependencies = ["toge", "toged", "xdg-open", "sleep"]
@@ -25,6 +25,21 @@ description_key = "settings.max_results.description"
 default = 20
 min = 5
 max = 100
+
+[[setting]]
+key = "default_sort"
+type = "select"
+label_key = "settings.default_sort.label"
+description_key = "settings.default_sort.description"
+default = "none"
+options = [
+    { value = "none", label_key = "settings.default_sort.options.none" },
+    { value = "name", label_key = "settings.default_sort.options.name" },
+    { value = "modified", label_key = "settings.default_sort.options.modified" },
+    { value = "recent-change", label_key = "settings.default_sort.options.recent_change" },
+    { value = "run-count", label_key = "settings.default_sort.options.run_count" },
+    { value = "size", label_key = "settings.default_sort.options.size" },
+]
 
 [[setting]]
 key = "toge_command"

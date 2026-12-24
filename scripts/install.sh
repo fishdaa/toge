@@ -318,6 +318,29 @@ if [ "$man_page" = yes ]; then
   install_optional man/toge.1 "$prefix/share/man/man1/toge.1"
 fi
 
+# Desktop search (GNOME Shell and KRunner) and the Dolphin menu, from v0.4.3. The
+# installed files name the full path of toge-ui, which may not be on the PATH of the
+# session.
+# install_with_exec MODE SOURCE TARGET ARGUMENTS
+install_with_exec() {
+  [ -f "$script_dir/integration/$2" ] || return 0
+  mkdir -p "$(dirname -- "$3")"
+  # Not `awk -v`, which would read the backslashes in a quoted path.
+  EXEC_LINE="Exec=$ui_exec $4" awk '
+    /^Exec=/ { print ENVIRON["EXEC_LINE"]; next }
+    { print }
+  ' "$script_dir/integration/$2" > "$3.tmp"
+  chmod "$1" "$3.tmp"
+  mv "$3.tmp" "$3"
+}
+service=io.github.fishdaa.Toge.SearchProvider.service
+install_with_exec 644 "$service" "$data_home/dbus-1/services/$service" --search-provider
+# Dolphin only trusts menus in the home folder that are executable.
+install_with_exec 755 toge-search.desktop "$data_home/kio/servicemenus/toge-search.desktop" '--in-folder %f'
+install_optional integration/toge-krunner.desktop "$data_home/krunner/dbusplugins/toge-krunner.desktop"
+gnome_provider=io.github.fishdaa.Toge.search-provider.ini
+install_optional "integration/$gnome_provider" "$prefix/share/gnome-shell/search-providers/$gnome_provider"
+
 if [ "$autostart" = yes ]; then
   mkdir -p "$config_home/autostart"
   printf '[Desktop Entry]\nType=Application\nName=Toge\nComment=Start Toge hidden at login\nTryExec=%s\nExec=%s --background\nIcon=toge\nTerminal=false\nX-GNOME-Autostart-enabled=true\n' "$ui_bin" "$ui_exec" > "$config_home/autostart/toge.desktop"
@@ -360,4 +383,14 @@ case :${PATH}: in
   *:"$prefix/bin":*) : ;;
   *) echo "Warning: $prefix/bin is not on PATH." >&2 ;;
 esac
+# GNOME Shell reads search providers from system folders only.
+if [ -f "$prefix/share/gnome-shell/search-providers/$gnome_provider" ] && command -v gnome-shell >/dev/null 2>&1; then
+  case $prefix in
+    /usr|/usr/local) : ;;
+    *)
+      echo 'To see Toge results in the GNOME overview, run this and log in again:'
+      echo "  sudo install -Dm644 \"$prefix/share/gnome-shell/search-providers/$gnome_provider\" -t /usr/local/share/gnome-shell/search-providers"
+      ;;
+  esac
+fi
 echo "Toge installed to $prefix/bin"

@@ -4801,6 +4801,7 @@ dependencies = [
 name = "toge-ui"
 version = "0.4.2"
 dependencies = [
+ "blocking",
  "clipboard-rs",
  "image",
  "ksni",

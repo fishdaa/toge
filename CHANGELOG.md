@@ -14,6 +14,19 @@ The format is based on Keep a Changelog and the project follows Semantic Version
 - **Media metadata filters:** `width:`, `height:`, `aspect:` (`16:9`, `>1.5`), `orientation:`, `duration:` (`3:30`, `>5m`, `1m..10m`), `artist:`, `album:` and `title:` find images, music and videos by what the files say about themselves, and a `!` before them turns them around (`!artist:x`). `toged` reads the headers of PNG, JPEG, GIF, WebP, BMP, TIFF, SVG, MP3, FLAC, Ogg, Opus, WAV, MP4, MOV, Matroska and WebM files while searching, on the same threads without capabilities as `content:`, so the index does not grow. `toge-ui` suggests the filters and shows them as removable pills. A custom filter whose macro has one of these names needs a new macro name.
 - **Advanced search dialog:** `Ctrl+Shift+F` (changeable in Options → Shortcuts), a button in the activity rail and one in the syntax help open a form that writes the query for you: words, phrases, alternatives and exclusions, folder, type and extensions, size, date, content, and media metadata. It shows the query while you fill it in, quotes what needs quoting, points out mistakes next to their field, and puts the finished query in the search field.
 - **Home search:** Options → General chooses what the window lists while the search is empty: everything (as before), nothing until you type, or a search of your own, each in its own sort order if you like.
+- **Search from the desktop:** Toge's results appear in the GNOME Shell overview and in KRunner. The desktop starts `toge-ui --search-provider` over D-Bus when you search and it exits 90 seconds after the last one. Searches use the same syntax and custom filters as Toge, put names that start with the text first, and count what you open unless run history is off. In KRunner, each result also has **Open containing folder** and **Search in Toge**.
+- **Start `toge-ui` with a search:** `--query <text>` searches for a text and `--in-folder <folder>` searches in a folder and its subfolders. Both can be combined, also with `--new-window`; a running Toge shows the search in its current window.
+- **“Search in Toge” for folders:** A context menu entry in Dolphin, installed by the packages and `install.sh`, plus files and instructions for GNOME Files and Thunar in `integrations/file-managers/`.
+- **`toge -record-run <path>`:** Lets launchers count what they open, for `runcount:`.
+- **Noctalia plugin 0.2.0:** A default sort order in the settings, an **Open in Toge** row below the results, and **Recent changes** and **Most opened** rows while the search is empty. Files opened from the launcher are counted. The plugin now needs plugin API 26.
+
+### Changed
+
+- **Unknown `toge-ui` options:** The usage error is now written to stderr with exit status 2.
+
+### Fixed
+
+- **Noctalia plugin:** Rebuilding the index and activating a status row keep the launcher in the plugin.
 
 ## [0.4.2] - 2026-12-24
 

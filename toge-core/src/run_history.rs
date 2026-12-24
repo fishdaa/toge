@@ -11,6 +11,23 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// The desktop client's preferences, beside `filters.toml`.
+pub const PREFERENCES_FILE_NAME: &str = "slint-ui.toml";
+
+/// Whether the desktop client's preferences at `path` allow counting what is
+/// opened. Counting is on unless it was turned off in Options.
+pub fn enabled(path: &Path) -> bool {
+    let Ok(text) = fs::read_to_string(path) else {
+        return true;
+    };
+    text.lines()
+        .filter_map(|line| line.split_once('='))
+        .filter(|(key, _)| key.trim() == "run_history_enabled")
+        .filter_map(|(_, value)| value.split('#').next()?.trim().parse().ok())
+        .next_back()
+        .unwrap_or(true)
+}
+
 /// Name of the file in Toge's state directory.
 pub const FILE_NAME: &str = "run-history.tsv";
 /// Entries kept. Beyond this, the least used are forgotten, oldest first.
@@ -216,6 +233,24 @@ mod tests {
         assert_eq!(mode & 0o777, 0o600);
         // No temporary files are left behind.
         assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn counting_is_on_unless_the_preferences_turn_it_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(PREFERENCES_FILE_NAME);
+        assert!(enabled(&path), "no preferences yet");
+        for (text, expected) in [
+            ("", true),
+            ("theme = \"dark\"\nrun_history_enabled = false\n", false),
+            ("run_history_enabled=false # private", false),
+            ("run_history_enabled = true\n", true),
+            ("# run_history_enabled = false\n", true),
+            ("run_history_enabled = maybe\n", true),
+        ] {
+            fs::write(&path, text).unwrap();
+            assert_eq!(enabled(&path), expected, "{text:?}");
+        }
     }
 
     #[test]
