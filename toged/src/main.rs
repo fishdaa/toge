@@ -2019,6 +2019,8 @@ enum IndexChange {
         to: String,
         /// Whether `to` is a folder, or nothing if it is gone again.
         is_dir: Option<bool>,
+        /// Whether `from` still exists on disk when `to` is gone.
+        from_reused: Option<bool>,
     },
     Overflow,
 }
@@ -2042,15 +2044,8 @@ fn resolve_events(
         is_dir,
         with_contents,
     };
-    let move_pairs: Vec<Option<(String, String)>> = events
-        .iter()
-        .map(|event| match event {
-            WatchEvent::Move { from, to } => Some((from.clone(), to.clone())),
-            _ => None,
-        })
-        .collect();
     let mut changes = Vec::new();
-    for (idx, event) in events.into_iter().enumerate() {
+    for event in events {
         match event {
             WatchEvent::Create { path, is_dir } => {
                 if scope.covers(&path, is_dir) {
@@ -2085,32 +2080,22 @@ fn resolve_events(
                 // kernel merged into an event before this one.
                 let from_is_dir = is_dir_on_disk(&from);
                 let from_reused = from_is_dir.filter(|&is_dir| scope.covers(&from, is_dir));
-                let has_onward_move = move_pairs[idx + 1..]
-                    .iter()
-                    .any(|pair| pair.as_ref().is_some_and(|(next_from, _)| next_from == &to));
-                let was_moved_to_earlier = move_pairs[..idx]
-                    .iter()
-                    .any(|pair| pair.as_ref().is_some_and(|(_, prev_to)| prev_to == &from));
-                if is_dir.is_none()
-                    && from_reused.is_some()
-                    && was_moved_to_earlier
-                    && !has_onward_move
-                {
-                    // Kernel-merged move back (e.g. dir -> moved -> dir -> moved): keep current contents.
-                    changes.push(IndexChange::Move {
-                        to: from.clone(),
-                        from,
-                        is_dir: from_reused,
-                    });
-                    continue;
-                }
-                let reused = from_reused.map(|is_dir| created(from.clone(), is_dir, false));
+                let reused = if is_dir.is_some() {
+                    from_reused.map(|is_dir| created(from.clone(), is_dir, false))
+                } else {
+                    None
+                };
 
                 match (scope.covers(&from, false), to_covered) {
                     (false, false) => {}
                     (true, false) => changes.push(IndexChange::Delete { path: from }),
                     (false, true) => changes.push(created(to, is_dir.unwrap_or(false), false)),
-                    (true, true) => changes.push(IndexChange::Move { from, to, is_dir }),
+                    (true, true) => changes.push(IndexChange::Move {
+                        from,
+                        to,
+                        is_dir,
+                        from_reused: if is_dir.is_none() { from_reused } else { None },
+                    }),
                 }
                 changes.extend(reused);
             }
@@ -2196,7 +2181,12 @@ fn apply_change(
                 applied.unindexed.push(path.clone());
             }
         }
-        IndexChange::Move { from, to, is_dir } => {
+        IndexChange::Move {
+            from,
+            to,
+            is_dir,
+            from_reused,
+        } => {
             log.push(format!("move {from} -> {to}"));
             // Only the moved item itself changed; what it holds keeps its times.
             let mut changes = index.changes_under(from);
@@ -2221,7 +2211,16 @@ fn apply_change(
             } else {
                 // Moved on or deleted before we read the disk: keep child times
                 // across watcher reads until the onward move arrives.
-                stash_pending_move(pending_moves, to.clone(), changes);
+                stash_pending_move(pending_moves, to.clone(), changes.clone());
+                if let Some(reused_is_dir) = *from_reused {
+                    // Either the folder was moved back (kernel-merged) or a new
+                    // item was created at `from`. Restoring onto existing entries
+                    // preserves the surviving folder's child times without
+                    // stamping nonexistent paths on a recreated empty folder.
+                    index_created_path(index, from, reused_is_dir, config);
+                    restore_changes(index, from, &changes);
+                    record_change(index, from, now);
+                }
             }
         }
         IndexChange::Overflow => {

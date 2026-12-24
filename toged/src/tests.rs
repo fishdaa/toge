@@ -1250,6 +1250,7 @@ fn live_events_record_recent_changes() {
         from: path("dir"),
         to: path("moved"),
         is_dir: Some(true),
+        from_reused: None,
     }]);
     let expected = paths(&["made", "made/inside", "moved", "moved/edited"]);
     assert_eq!(changed(&daemon, "rc:"), expected);
@@ -1514,6 +1515,13 @@ fn renames_the_kernel_merged_leave_the_index_as_the_disk() {
         folder.moved("dir", "moved"),
         folder.moved("moved", "dir"),
     ]);
+    folder.assert_times(&RENAMED);
+
+    // Same merged sequence split across separate watcher reads.
+    let folder = ChangedFolder::new();
+    folder.rename("dir", "moved");
+    folder.apply(vec![folder.moved("dir", "moved")]);
+    folder.apply(vec![folder.moved("moved", "dir")]);
     folder.assert_times(&RENAMED);
 
     // A new file took the old name; its creation is merged into an earlier event.
