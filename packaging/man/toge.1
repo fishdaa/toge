@@ -180,6 +180,24 @@ Changed while the running daemon watched, at any time or in a period.
 Filter by how often an item was opened from
 .BR toge\-ui .
 .TP
+.B content:todo
+Files containing a text.
+.TP
+.BR width:>=1920 ", " height:<800 ", " aspect:16:9 ", " orientation:portrait
+Filter images and videos by their dimensions.
+A single aspect ratio matches within 1%.
+.TP
+.BR duration:>5m ", " duration:3:30 ", " duration:1m..10m
+Filter audio and video by their length, in whole seconds.
+.TP
+.BR artist:miles ", " album:blue ", " title:what
+Filter audio and video by text in their tags.
+A
+.B !
+before a filter for dimensions, length or tags, as in
+.BR !artist:miles ,
+keeps everything the filter would leave out.
+.TP
 .B fuzzy:reprot
 Names close to a word, allowing typos and abbreviations.
 .TP

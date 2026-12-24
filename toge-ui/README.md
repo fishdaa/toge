@@ -251,6 +251,11 @@ to an unchanged file shows its preview at once, without the 75 ms wait that lets
 keyboard navigation settle. A changed modification time or size discards the entry.
 Folder listings are refreshed after the cached one appears. Videos are not cached.
 
+Searches such as `width:>=1920`, `orientation:portrait`, `duration:>5m` or
+`artist:"Miles Davis"` find media by their metadata. Suggestions offer common values, each
+filter becomes a removable pill, and a `!` before it, as in `!artist:x`, turns it around.
+See [Media metadata](../toged/README.md#media-metadata) for the supported formats.
+
 With a `content:` search, a text preview scrolls to the first matching line, tints
 it, and names its number above the text. Only the previewed part of the file counts.
 

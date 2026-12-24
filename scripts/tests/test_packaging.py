@@ -94,6 +94,18 @@ class CompletionsTest(unittest.TestCase):
         self.assertEqual(bash_completions("toge", "doc"), ["doctor"])
         self.assertEqual(bash_completions("toge", "report", "doc"), [])
 
+    def test_media_filters_are_completed(self):
+        names = ["width", "height", "aspect", "orientation", "duration", "artist", "album", "title"]
+        zsh = (COMPLETIONS / "_toge").read_text()
+        fish = (COMPLETIONS / "toge.fish").read_text()
+        for name in names:
+            with self.subTest(name=name):
+                self.assertEqual(bash_completions("toge", "x", name[:-1]), [f"{name}:"])
+                self.assertIn(f" -a '{name}:", fish)
+                self.assertRegex(zsh, rf"\b{name}\b")
+        self.assertEqual(bash_completions("toge", "orientation", ":", "p"), ["portrait"])
+        self.assertEqual(bash_completions("toge", "width", ":", "9"), [])
+
     def test_bash_completes_custom_filters_by_macro(self):
         with tempfile.TemporaryDirectory() as config:
             file = pathlib.Path(config) / "toge" / "filters.toml"

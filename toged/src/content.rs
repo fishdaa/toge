@@ -1,5 +1,7 @@
-//! `content:` searches: narrow to candidate files with the index first, then
-//! read those files. The index lock is only held to look up a batch of paths
+//! Searches that depend on what is in files, which the index does not hold:
+//! `content:`, and media filters such as `width:` or `artist:`. Narrow to candidate
+//! files with the index first, then read those files, or only the headers of media
+//! files. The index lock is only held to look up a batch of paths
 //! and to turn the matches back into IDs, never while reading files, so a long
 //! scan holds up neither watcher updates nor other queries.
 //!
@@ -22,9 +24,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use toge_core::index::{Index, entry_id};
 use toge_core::matcher::{ContentMatcher, retain_duplicates};
+use toge_core::media::{self, MediaMatcher};
 use toge_core::query::Query;
 
-/// Larger files are skipped. A worker holds one file in memory at a time.
+/// Larger files are not searched for text. A worker holds one file in memory at a time.
 const MAX_FILE_SIZE: u64 = 10 * 1024 * 1024;
 /// A NUL byte this early marks a file as binary, which is skipped.
 const BINARY_CHECK_LEN: u64 = 8 * 1024;
@@ -32,7 +35,45 @@ const BINARY_CHECK_LEN: u64 = 8 * 1024;
 const BATCH_FILES: usize = 1024;
 const MAX_WORKERS: usize = 8;
 
-/// The matches of a `content:` query.
+/// What a query asks of files.
+struct FileMatcher {
+    content: Option<ContentMatcher>,
+    media: Option<MediaMatcher>,
+}
+
+impl FileMatcher {
+    fn new(query: &Query) -> Self {
+        Self {
+            content: query.filters_content().then(|| ContentMatcher::new(query)),
+            media: query.filters_media().then(|| MediaMatcher::new(query)),
+        }
+    }
+
+    /// Whether an entry that passed all other filters matches, if its type tells.
+    fn decide_unread(&self, extension: &str, is_dir: bool) -> Option<bool> {
+        if self.content.is_some() {
+            return None;
+        }
+        (self.media.as_ref()).map_or(Some(true), |media| media.decide_unread(extension, is_dir))
+    }
+
+    /// Whether the file at `path` matches. One that cannot be read holds neither
+    /// text nor metadata. `buffer` is reused between files.
+    fn matches(&self, roots: &[PathBuf], path: &Path, buffer: &mut Vec<u8>) -> bool {
+        self.media.as_ref().is_none_or(|matcher| {
+            let info = open_regular(roots, path, u64::MAX)
+                .ok()
+                .flatten()
+                .map(|file| media::read(file, matcher.wanted()))
+                .unwrap_or_default();
+            matcher.matches(&info)
+        }) && self.content.as_ref().is_none_or(|matcher| {
+            read_text(roots, path, buffer).unwrap_or(false) && matcher.matches(buffer)
+        })
+    }
+}
+
+/// The matches of a query that reads files.
 pub(crate) struct ContentMatches<'a> {
     /// The lock `ids` are valid under.
     pub state: RwLockReadGuard<'a, IndexState>,
@@ -44,8 +85,8 @@ pub(crate) struct ContentMatches<'a> {
     pub activity_revision: u64,
 }
 
-/// Run a query that has `content:` filters, returning its matches in index order
-/// unless `apply_sort`. After each batch of files
+/// Run a query that [reads files](Query::reads_files), returning its matches in
+/// index order unless `apply_sort`. After each batch of files
 /// `progress` is given the first `preview_len` matches so far, in index order.
 /// Fails when `progress` does, once `client` has hung up, or if no thread
 /// without capabilities can be had to read files on.
@@ -58,7 +99,7 @@ pub(crate) fn match_contents<'a>(
     preview_len: usize,
     progress: &mut dyn FnMut(&Index, &[u32]) -> io::Result<()>,
 ) -> io::Result<ContentMatches<'a>> {
-    let matcher = ContentMatcher::new(query);
+    let matcher = FileMatcher::new(query);
     'rebuilt: loop {
         // With `dupe:` or `sizedupe:` this already drops files that no other
         // candidate resembles; what the scan leaves is compared again below.
@@ -68,12 +109,27 @@ pub(crate) fn match_contents<'a>(
         let activity_revision = state.index.activity_revision();
         let mut epoch = state.index.epoch();
         let mut count = state.index.count();
+        // `!width:>1920` holds for all the files that are not images. There can be
+        // millions, so they are neither opened nor kept as paths.
+        let mut accepted = Vec::new();
+        let mut unread = ids;
+        unread.retain(|&id| {
+            let entry = state.index.entry(id);
+            let decided = matcher.decide_unread(entry.extension(), entry.is_dir);
+            if decided == Some(true) {
+                accepted.push(id);
+            }
+            decided.is_none()
+        });
         drop(state);
 
-        let mut candidates = StreamCursor::Ids { ids, next: 0 };
+        let mut candidates = StreamCursor::Ids {
+            ids: unread,
+            next: 0,
+        };
         // Kept as paths, since IDs change while the lock is released.
         let mut matched: Vec<String> = Vec::new();
-        loop {
+        let state = loop {
             let state = index_lock.read();
             let index = &state.index;
             if index.epoch() != epoch {
@@ -82,32 +138,37 @@ pub(crate) fn match_contents<'a>(
                 };
                 let remap = Index::renumbering(removals, entry_id(count));
                 candidates.renumber(&remap, index.count());
+                accepted = (accepted.into_iter())
+                    .filter_map(|id| remap.get(&id).copied().unwrap_or(Some(id)))
+                    .collect();
                 epoch = index.epoch();
             }
             count = index.count();
-            let shown: Vec<u32> = matched
+            let mut shown: Vec<u32> = matched
                 .iter()
                 .filter_map(|path| index.id_by_path(path))
                 .take(preview_len)
                 .collect();
+            if !accepted.is_empty() {
+                shown.extend(accepted.iter().take(preview_len));
+                shown.sort_unstable();
+                shown.truncate(preview_len);
+            }
             progress(index, &shown)?;
             let batch: Vec<String> = std::iter::from_fn(|| candidates.pop())
                 .take(BATCH_FILES)
                 .map(|id| index.entry(id).path())
                 .collect();
-            drop(state);
             if batch.is_empty() {
-                break;
+                break state;
             }
+            drop(state);
             matched.extend(scan(batch, &index_lock.roots, &matcher, client)?);
-        }
+        };
 
-        let state = index_lock.read();
         let index = &state.index;
-        let mut ids: Vec<u32> = matched
-            .iter()
-            .filter_map(|path| index.id_by_path(path))
-            .collect();
+        let mut ids = accepted;
+        ids.extend(matched.iter().filter_map(|path| index.id_by_path(path)));
         drop(matched);
         ids.sort_unstable();
         retain_duplicates(index, query, &mut ids);
@@ -125,11 +186,11 @@ pub(crate) fn match_contents<'a>(
     }
 }
 
-/// The files among `paths` whose contents match, in the same order.
+/// The files among `paths` that match, in the same order.
 fn scan(
     paths: Vec<String>,
     roots: &[PathBuf],
-    matcher: &ContentMatcher,
+    matcher: &FileMatcher,
     client: Option<&UnixStream>,
 ) -> io::Result<Vec<String>> {
     let next = AtomicUsize::new(0);
@@ -153,10 +214,7 @@ fn scan(
                 cancelled.store(true, Ordering::Relaxed);
                 break;
             }
-            // Files that cannot be read do not match.
-            if read_text(roots, Path::new(path), &mut buffer).unwrap_or(false)
-                && matcher.matches(&buffer)
-            {
+            if matcher.matches(roots, Path::new(path), &mut buffer) {
                 found.push(position);
             }
         }
@@ -233,23 +291,12 @@ fn drop_capabilities() -> io::Result<()> {
 }
 
 /// Read the file at `path` into `buffer`. Returns false if it should not be
-/// searched: anything but a regular file, too large, or binary. Symbolic links
-/// are not followed, so a scan never leaves `roots`; a target inside them is
-/// indexed itself.
+/// searched: anything but a regular file, too large, or binary.
 fn read_text(roots: &[PathBuf], path: &Path, buffer: &mut Vec<u8>) -> io::Result<bool> {
     buffer.clear();
-    let searchable =
-        |metadata: &fs::Metadata| metadata.is_file() && metadata.len() <= MAX_FILE_SIZE;
-    let (dir, name) = open_parent(roots, path)?;
-    // Checked before opening, since opening a device can have side effects, and
-    // on the open file, in case it was replaced in between.
-    if !searchable(&open_at(&dir, name, libc::O_PATH)?.metadata()?) {
+    let Some(file) = open_regular(roots, path, MAX_FILE_SIZE)? else {
         return Ok(false);
-    }
-    let file = open_file(&dir, name)?;
-    if !searchable(&file.metadata()?) {
-        return Ok(false);
-    }
+    };
     (&file).take(BINARY_CHECK_LEN).read_to_end(buffer)?;
     if buffer.contains(&0) {
         return Ok(false);
@@ -259,6 +306,21 @@ fn read_text(roots: &[PathBuf], path: &Path, buffer: &mut Vec<u8>) -> io::Result
         .take(MAX_FILE_SIZE - BINARY_CHECK_LEN)
         .read_to_end(buffer)?;
     Ok(true)
+}
+
+/// Open the file at `path` unless it is anything but a regular file of at most
+/// `max_size` bytes. Symbolic links are not followed, so a scan never leaves
+/// `roots`; a target inside them is indexed itself.
+fn open_regular(roots: &[PathBuf], path: &Path, max_size: u64) -> io::Result<Option<File>> {
+    let readable = |metadata: &fs::Metadata| metadata.is_file() && metadata.len() <= max_size;
+    let (dir, name) = open_parent(roots, path)?;
+    // Checked before opening, since opening a device can have side effects, and
+    // on the open file, in case it was replaced in between.
+    if !readable(&open_at(&dir, name, libc::O_PATH)?.metadata()?) {
+        return Ok(None);
+    }
+    let file = open_file(&dir, name)?;
+    Ok(readable(&file.metadata()?).then_some(file))
 }
 
 /// Open the directory holding `path`, one component at a time from the innermost

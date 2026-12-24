@@ -11,6 +11,16 @@ sort_keys=({name,path,size,modified,ext,recent-change,run-count}-{asc,desc})
 local -a filters
 filters=(${(f)"$(sed -n 's/^macro_name = "\([a-z0-9_-]*\)"$/\1/p' ${XDG_CONFIG_HOME:-$HOME/.config}/toge/filters.toml 2>/dev/null)"})
 
+# Media filters in the search text.
+local -a media_filters
+media_filters=({width,height,aspect,duration,artist,album,title}: orientation:{landscape,portrait,square})
+
+_toge_first() {
+  _alternative \
+    'commands:command:((doctor\:"check the daemon, index, watcher, and desktop integration"))' \
+    'filters:search filter:compadd -S "" -a media_filters'
+}
+
 _arguments \
   '*'{-r,-regex,--regex}'[regex search]:regular expression:' \
   '(-i -case --case)'{-i,-case,--case}'[match case]' \
@@ -52,5 +62,5 @@ _arguments \
   {-hide-empty-search-results,--hide-empty-search-results}'[print nothing when there are no results]' \
   '(- *)'{-h,-help,--help}'[show help]' \
   '(- *)'{-v,-version,--version}'[show version]' \
-  '1:search text or command:((doctor\:"check the daemon, index, watcher, and desktop integration"))' \
-  '*:search text:'
+  '1:search text or command:_toge_first' \
+  '*:search text:compadd -S "" -a media_filters'

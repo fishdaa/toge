@@ -114,6 +114,33 @@ when all files have been read. Closing the connection stops the scan. An open se
 reads the files again after index changes, but at most every ten seconds and with
 pauses of 20 times the last scan's duration; removed files leave its results at once.
 
+## Media metadata
+
+`width:`, `height:`, `aspect:`, `orientation:`, `duration:`, `artist:`, `album:` and
+`title:` work like `content:`: the index selects candidates by all other filters, and the
+same threads without capabilities read them, never through symbolic links. Nothing is
+kept, so these filters take no memory while they are not used, and every search reads the
+files again. Everything said above about previews, cancelling and open sessions applies.
+
+The file name extension decides which files are read; the format is then told from the
+contents. Of each file only the headers are read, usually a few KiB and at most 4 MiB:
+
+| Files | Dimensions | Duration | Tags |
+| --- | --- | --- | --- |
+| PNG, JPEG, GIF, WebP, BMP, TIFF, SVG | yes | | |
+| MP3 (ID3v1, ID3v2), FLAC, Ogg Vorbis, Opus, WAV, M4A, M4B, MKA | | yes | yes |
+| MP4, M4V, MOV, 3GP, MKV, WebM | yes | yes | yes |
+
+- Dimensions are those shown: JPEG and TIFF images, and MP4 videos, that are marked as
+  turned on their side have width and height swapped. An SVG has the size it asks for, or
+  else that of its `viewBox`.
+- The duration of an MP3 file with a variable bitrate but no frame count is an estimate.
+  Files recorded in fragments or live may not tell their duration.
+- Other formats, such as HEIC, AVIF, AVI and WMA, have no metadata here.
+
+`!width:>1920` matches whatever `width:>1920` does not. Folders and files without
+dimensions match it without being read, and so do files that cannot be read.
+
 ## Recent changes and run history
 
 Entries the watcher sees being created, modified, or renamed get a time, which `rc:` and
@@ -148,8 +175,8 @@ toge --stream --get-result-count ext:rs
 `--stream` uses index order unless a sort is requested (`--sort`, `-s`, `/o…`,
 or an inline `sort:` modifier), in which case it streams sorted results.
 Index-order streams never buffer or sort matches (except for `dupe:` and
-`sizedupe:`, which compare all of them, and `content:`, which reads all candidate
-files first), but selective queries (`ext:`
+`sizedupe:`, which compare all of them, and `content:` and media filters, which read all
+candidate files first), but selective queries (`ext:`
 filters or substrings of three or more characters) first collect candidate IDs
 from the posting lists. Sorted streams collect all matching IDs before emitting
 results.

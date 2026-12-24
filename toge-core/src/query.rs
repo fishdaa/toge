@@ -12,8 +12,11 @@ pub enum SearchMode {
 /// Longest `fuzzy:` term in characters; the matcher's scratch rows are this long.
 pub const MAX_FUZZY_TERM_LEN: usize = 64;
 
-/// Longest `content:` text in bytes.
+/// Longest `content:`, `artist:`, `album:` or `title:` text in bytes.
 const MAX_CONTENT_LEN: usize = 1024;
+
+/// An `aspect:` of 1 to 1, as aspect ratios are counted in millionths.
+pub const ASPECT_ONE: u64 = 1_000_000;
 
 const MAX_REGEX_PATTERN_LEN: usize = 512;
 const MAX_REGEX_GROUP_DEPTH: usize = 8;
@@ -58,6 +61,11 @@ pub struct Query {
     /// the matching files and test them with a
     /// [`ContentMatcher`](crate::matcher::ContentMatcher).
     pub content: Vec<String>,
+    /// `width:`, `duration:`, `artist:` and the like, all of which must hold. The
+    /// index holds no media metadata, so [`crate::matcher`] only drops entries
+    /// whose type rules them out: callers read the other files and test them with
+    /// a [`MediaMatcher`](crate::media::MediaMatcher).
+    pub media: Vec<MediaFilter>,
     pub offset: usize,
     pub max_results: usize,
     pub sort: Sort,
@@ -86,6 +94,38 @@ pub struct AttributeFilter {
     pub hidden: Option<bool>,
     pub readonly: Option<bool>,
     pub system: Option<bool>,
+}
+
+/// A test of what an image, audio or video file says about itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaFilter {
+    /// `!width:>1920` keeps exactly what `width:>1920` does not: also folders,
+    /// and files that have no width.
+    pub negated: bool,
+    pub test: MediaTest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MediaTest {
+    /// Pixels.
+    Width(RangeFilter<u64>),
+    Height(RangeFilter<u64>),
+    /// Width divided by height, in units of 1 / [`ASPECT_ONE`].
+    Aspect(RangeFilter<u64>),
+    Orientation(Orientation),
+    /// Whole seconds, to which durations are rounded.
+    Duration(RangeFilter<u64>),
+    /// Text in the tag of that name.
+    Artist(String),
+    Album(String),
+    Title(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Orientation {
+    Landscape,
+    Portrait,
+    Square,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,6 +176,7 @@ impl Default for Query {
             run_count: None,
             attributes: None,
             content: Vec::new(),
+            media: Vec::new(),
             offset: 0,
             max_results: usize::MAX,
             sort: Sort::NameAsc,
@@ -160,6 +201,12 @@ impl Query {
             match token {
                 Token::Modifier(name, value) => apply_modifier(&mut query, &name, &value)?,
                 Token::Function(name, value) => apply_function(&mut query, &name, &value, now)?,
+                Token::Media(name, value, negated) => {
+                    let test = parse_media_test(&name, &value)?;
+                    query.media.push(MediaFilter { negated, test });
+                    // Only files have metadata.
+                    query.require_file |= !negated;
+                }
                 Token::Macro(name) => apply_macro(&mut query, &name),
                 Token::Text(text) => add_text_term(&mut query, &text)?,
                 Token::Literal(text) => add_term_parts(&mut query, &text)?,
@@ -187,6 +234,17 @@ impl Query {
     pub fn filters_content(&self) -> bool {
         !self.content.is_empty()
     }
+
+    /// Whether matches depend on the metadata in media files (`width:`,
+    /// `artist:` and the like), which the index does not hold either.
+    pub fn filters_media(&self) -> bool {
+        !self.media.is_empty()
+    }
+
+    /// Whether files have to be read to tell which of them match.
+    pub fn reads_files(&self) -> bool {
+        self.filters_content() || self.filters_media()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -196,6 +254,8 @@ enum Token {
     Literal(String),
     Modifier(String, String),
     Function(String, String),
+    /// Name, value, and whether a `!` came before them.
+    Media(String, String, bool),
     Macro(String),
 }
 
@@ -204,22 +264,22 @@ fn tokenize(input: &str) -> Result<Vec<Token>, ParseError> {
     let mut chars = input.chars().peekable();
     let mut current = String::new();
     let mut literal = false;
+    // `!"artist:x"` excludes that very text.
+    let mut excluded_literal = false;
 
     while let Some(c) = chars.next() {
         match c {
             ' ' | '\t' | '\n' | '\r' => {
                 if !current.is_empty() {
-                    tokens.push(if literal {
-                        Token::Literal(current.clone())
-                    } else {
-                        classify_token(&current)
-                    });
-                    current.clear();
+                    let text = std::mem::take(&mut current);
+                    tokens.push(finish_token(text, literal, excluded_literal));
                 }
                 literal = false;
+                excluded_literal = false;
             }
             '"' => {
                 literal |= current.is_empty();
+                excluded_literal |= current == "!";
                 let mut closed = false;
                 for qc in chars.by_ref() {
                     if qc == '"' {
@@ -237,14 +297,20 @@ fn tokenize(input: &str) -> Result<Vec<Token>, ParseError> {
     }
 
     if !current.is_empty() {
-        tokens.push(if literal {
-            Token::Literal(current)
-        } else {
-            classify_token(&current)
-        });
+        tokens.push(finish_token(current, literal, excluded_literal));
     }
 
     Ok(tokens)
+}
+
+fn finish_token(text: String, literal: bool, excluded_literal: bool) -> Token {
+    if literal {
+        Token::Literal(text)
+    } else if excluded_literal {
+        Token::Text(text)
+    } else {
+        classify_token(&text)
+    }
 }
 
 fn classify_token(s: &str) -> Token {
@@ -262,13 +328,27 @@ fn classify_token(s: &str) -> Token {
         if is_file_type_macro(&name_lower) {
             return Token::Macro(name_lower);
         }
+        let bare = name_lower.strip_prefix('!');
+        let filter = bare.unwrap_or(&name_lower);
+        if is_media_filter(filter) {
+            return Token::Media(filter.to_string(), value.to_string(), bare.is_some());
+        }
     }
     Token::Text(s.to_string())
 }
 
 /// Whether `name:` already means something to the parser, in lower case.
 pub fn is_builtin(name: &str) -> bool {
-    is_modifier(name) || is_function(name) || is_file_type_macro(name)
+    is_modifier(name) || is_function(name) || is_file_type_macro(name) || is_media_filter(name)
+}
+
+/// Whether `name:` is a filter for the metadata of media files, in lower case.
+/// A `!` before it negates the filter.
+pub fn is_media_filter(name: &str) -> bool {
+    matches!(
+        name,
+        "width" | "height" | "aspect" | "orientation" | "duration" | "artist" | "album" | "title"
+    )
 }
 
 fn is_modifier(name: &str) -> bool {
@@ -409,21 +489,132 @@ fn apply_function(query: &mut Query, name: &str, value: &str, now: i64) -> Resul
         "attrib" => query.attributes = Some(parse_attributes(value)?),
         "sort" => query.sort = parse_sort(value)?,
         "content" => {
-            if value.is_empty() {
-                return Err(ParseError("content: requires text to look for".into()));
-            }
-            if value.len() > MAX_CONTENT_LEN {
-                return Err(ParseError(format!(
-                    "content: text is limited to {MAX_CONTENT_LEN} bytes"
-                )));
-            }
-            query.content.push(value.to_string());
+            query.content.push(parse_contained_text(name, value)?);
             // Only files have contents.
             query.require_file = true;
         }
         _ => return Err(ParseError(format!("unsupported search filter: {name}:"))),
     }
     Ok(())
+}
+
+/// Text that the filter `name` looks for as it is.
+fn parse_contained_text(name: &str, value: &str) -> Result<String, ParseError> {
+    if value.is_empty() {
+        return Err(ParseError(format!("{name}: requires text to look for")));
+    }
+    if value.len() > MAX_CONTENT_LEN {
+        return Err(ParseError(format!(
+            "{name}: text is limited to {MAX_CONTENT_LEN} bytes"
+        )));
+    }
+    Ok(value.to_string())
+}
+
+fn parse_media_test(name: &str, value: &str) -> Result<MediaTest, ParseError> {
+    let invalid = |examples: &str| {
+        let value = value.trim();
+        ParseError(if value.is_empty() {
+            format!("{name}: requires a value; try {examples}")
+        } else {
+            format!("invalid {name}: {value}; try {examples}")
+        })
+    };
+    let pixels = || {
+        parse_range(name, value, |text| {
+            text.trim()
+                .parse()
+                .map_err(|_| invalid("1920, >=1080 or 1000..2000"))
+        })
+    };
+    Ok(match name {
+        "width" => MediaTest::Width(pixels()?),
+        "height" => MediaTest::Height(pixels()?),
+        "aspect" => {
+            let mut range = parse_range(name, value, |text| {
+                parse_ratio(text.trim()).ok_or_else(|| invalid("16:9, 1.5, >1 or 1.3..1.8"))
+            })?;
+            // Few files have the exact ratio: 1366x768 passes for 16:9.
+            if let (Some(min), Some(max)) = (range.min, range.max)
+                && min == max
+            {
+                range = RangeFilter {
+                    min: Some(min - min / 100),
+                    max: Some(max + max / 100),
+                };
+            }
+            MediaTest::Aspect(range)
+        }
+        "orientation" => MediaTest::Orientation(match value.trim().to_lowercase().as_str() {
+            "landscape" => Orientation::Landscape,
+            "portrait" => Orientation::Portrait,
+            "square" => Orientation::Square,
+            _ => return Err(invalid("landscape, portrait or square")),
+        }),
+        "duration" => MediaTest::Duration(parse_range(name, value, |text| {
+            parse_duration(&text.trim().to_lowercase())
+                .ok_or_else(|| invalid("90, 3:30, >5m, 1h30m or 1m..10m"))
+        })?),
+        "artist" => MediaTest::Artist(parse_contained_text(name, value)?),
+        "album" => MediaTest::Album(parse_contained_text(name, value)?),
+        "title" => MediaTest::Title(parse_contained_text(name, value)?),
+        _ => return Err(ParseError(format!("unsupported search filter: {name}:"))),
+    })
+}
+
+/// A ratio such as `16:9`, `2.39:1` or `1.5`, in units of 1 / [`ASPECT_ONE`].
+fn parse_ratio(text: &str) -> Option<u64> {
+    let (width, height) = text.split_once(':').unwrap_or((text, "1"));
+    let (width, height) = (parse_millionths(width)?, parse_millionths(height)?);
+    let ratio = (width * ASPECT_ONE).checked_div(height)?;
+    (ratio > 0).then_some(ratio)
+}
+
+/// A decimal number below ten million with up to six decimal places, in millionths.
+fn parse_millionths(text: &str) -> Option<u64> {
+    let (whole, fraction) = text.split_once('.').unwrap_or((text, "0"));
+    let digits =
+        |text: &str, most| text.len() <= most && text.bytes().all(|byte| byte.is_ascii_digit());
+    if !digits(whole, 7) || !digits(fraction, 6) || (whole.is_empty() && fraction.is_empty()) {
+        return None;
+    }
+    let whole: u64 = format!("0{whole}").parse().ok()?;
+    let fraction: u64 = format!("{fraction:0<6}").parse().ok()?;
+    Some(whole * 1_000_000 + fraction)
+}
+
+/// Seconds in `90`, `90s`, `5m`, `1h30m`, `3:30` or `1:02:03`.
+fn parse_duration(text: &str) -> Option<u64> {
+    let number = |text: &str| {
+        (text.bytes().all(|byte| byte.is_ascii_digit()))
+            .then(|| text.parse::<u64>().ok())
+            .flatten()
+    };
+    if text.contains(':') {
+        let parts: Vec<_> = text.split(':').collect();
+        if parts.len() > 3 {
+            return None;
+        }
+        let mut total = number(parts[0])?;
+        for part in &parts[1..] {
+            let part = number(part).filter(|&part| part < 60)?;
+            total = total.checked_mul(60)?.checked_add(part)?;
+        }
+        return Some(total);
+    }
+    if let Some(seconds) = number(text) {
+        return Some(seconds);
+    }
+    // Each unit once, largest first.
+    let mut rest = text;
+    let mut total = 0u64;
+    for (unit, seconds) in [('h', 3600), ('m', 60), ('s', 1)] {
+        if let Some((count, after)) = rest.split_once(unit) {
+            total = total.checked_add(number(count)?.checked_mul(seconds)?)?;
+            rest = after;
+        }
+    }
+    (rest.is_empty() && !text.is_empty()).then_some(total)
 }
 
 fn parse_sort(value: &str) -> Result<Sort, ParseError> {
@@ -793,10 +984,19 @@ fn is_leap_year(year: i32) -> bool {
 
 /// A whole number, a range or a comparison, for the filter `name`.
 fn parse_count(name: &str, value: &str) -> Result<RangeFilter<u64>, ParseError> {
-    let number = |text: &str| {
-        text.parse::<u64>()
+    parse_range(name, value, |text| {
+        text.parse()
             .map_err(|_| ParseError(format!("invalid {name}: {value}")))
-    };
+    })
+}
+
+/// A value that `number` understands, a range or a comparison, for the filter
+/// `name`.
+fn parse_range(
+    name: &str,
+    value: &str,
+    number: impl Fn(&str) -> Result<u64, ParseError>,
+) -> Result<RangeFilter<u64>, ParseError> {
     let value = value.trim();
     let (min, max) =
         if let Some((min, max)) = value.split_once("..").or_else(|| value.split_once('-')) {

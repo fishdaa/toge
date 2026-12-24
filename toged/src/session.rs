@@ -29,7 +29,7 @@ use toge_core::walker::{Excludes, excluded_under_roots};
 const IDLE_TIMEOUT: Duration = Duration::from_mins(2);
 /// Live refreshes re-run the whole query, so pace them by its cost.
 const SYNC_MIN_INTERVAL: Duration = Duration::from_secs(1);
-/// The same for `content:` queries, which read every candidate file again, and
+/// The same for queries that read files, which read every candidate file again, and
 /// how many times longer than their last run they pause.
 const CONTENT_SYNC_MIN_INTERVAL: Duration = Duration::from_secs(10);
 const CONTENT_SYNC_PAUSE_FACTOR: u32 = 20;
@@ -72,7 +72,7 @@ pub(crate) struct Session {
     generation: u64,
     built_at: Instant,
     build_cost: Duration,
-    /// The connection to watch while reading files, for `content:` queries.
+    /// The connection to watch, for queries that read files.
     client: Option<UnixStream>,
     /// Tells the time `rc:` periods are relative to.
     clock: fn() -> i64,
@@ -102,8 +102,8 @@ fn query_sort(key: SortKey, ascending: bool) -> Sort {
 }
 
 impl Session {
-    /// `client` is watched while files are read for `content:` filters, which
-    /// stops once it hangs up.
+    /// `client` is watched while the query reads files, which stops once it hangs
+    /// up.
     pub fn open(
         daemon: &Daemon,
         open: &SessionOpen,
@@ -115,7 +115,7 @@ impl Session {
         }
         let query = parse_query(&open.raw, index_size)?;
         let mut session = Self::unbuilt(query, open.sort, client);
-        if session.query.filters_content() {
+        if session.query.reads_files() {
             let built = session.build_contents(&daemon.index, index_size, &mut |_, _| Ok(()));
             drop(built.map_err(|error| error.to_string())?);
         } else {
@@ -126,7 +126,7 @@ impl Session {
 
     fn unbuilt(query: Query, sort: Option<(SortKey, bool)>, client: Option<&UnixStream>) -> Self {
         let client = client
-            .filter(|_| query.filters_content())
+            .filter(|_| query.reads_files())
             .and_then(|client| client.try_clone().ok());
         Self {
             query,
@@ -174,7 +174,7 @@ impl Session {
         if let Some((key, ascending)) = open.sort {
             query.sort = query_sort(key, ascending);
         }
-        if query.filters_content() {
+        if query.reads_files() {
             // Which matches are duplicates is unknown until all are found.
             let previewable = !query.filters_duplicates();
             let mut session = Self::unbuilt(query, open.sort, client);
@@ -318,7 +318,7 @@ impl Session {
         index_lock: &'a IndexLock,
         index_size: bool,
     ) -> RwLockReadGuard<'a, IndexState> {
-        if self.query.filters_content() {
+        if self.query.reads_files() {
             if let Ok(state) = self.build_contents(index_lock, index_size, &mut |_, _| Ok(())) {
                 return state;
             }
@@ -399,14 +399,14 @@ impl Session {
         Ok(state)
     }
 
-    /// Whether the retained IDs are valid for `index`. Results of a `content:`
-    /// query are too costly to find again after every removal, so their IDs are
+    /// Whether the retained IDs are valid for `index`. Results of a query
+    /// that reads files are too costly to find again after every removal, so their IDs are
     /// brought up to date instead when possible.
     fn follow_removals(&mut self, index: &Index) -> bool {
         if self.epoch == index.epoch() {
             return true;
         }
-        if !self.query.filters_content() {
+        if !self.query.reads_files() {
             return false;
         }
         let Some(removals) = index.removals_since(self.epoch) else {
@@ -433,8 +433,8 @@ impl Session {
         let (key, _) = self.sort.unwrap_or_else(|| sort_params(query.sort));
         query.size.is_some()
             || query.duplicate_sizes
-            // A new modification time means new contents.
-            || query.filters_content()
+            // A new modification time means new contents and metadata.
+            || query.reads_files()
             || query.date_modified.is_some()
             || query.date_created.is_some()
             || query.date_accessed.is_some()
@@ -610,7 +610,7 @@ impl Session {
                 let state = index_lock.read();
                 let index = &state.index;
                 let valid = self.follow_removals(index);
-                let pause = if self.query.filters_content() {
+                let pause = if self.query.reads_files() {
                     CONTENT_SYNC_MIN_INTERVAL.max(self.build_cost * CONTENT_SYNC_PAUSE_FACTOR)
                 } else {
                     SYNC_MIN_INTERVAL.max(self.build_cost * 4)

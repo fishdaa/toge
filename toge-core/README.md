@@ -116,6 +116,30 @@ tells): read the matching files and test them with `matcher::ContentMatcher`, as
 daemon does. See the [toged README](../toged/README.md#content-search) for which files
 it reads.
 
+`width:`, `height:`, `aspect:`, `orientation:`, `duration:`, `artist:`, `album:` and
+`title:` test the metadata of media files. They may be repeated, and all must hold.
+
+- `width:` and `height:` take pixels: `1920`, `>1000`, `<=1080`, `1000..2000` or
+  `1000-2000`.
+- `aspect:` compares width divided by height with a ratio (`16:9`) or a number (`1.77`),
+  also as in `>1.5` or `1.3..1.8`. A single value matches within 1%, so 1366x768 is `16:9`.
+- `orientation:` is `landscape`, `portrait` or `square`, which is exact.
+- `duration:` takes `90`, `90s`, `5m`, `1h30m`, `3:30` or `1:02:03`, comparisons and ranges.
+  Durations are rounded to whole seconds first, so `3:30` finds a song of 210.4 seconds.
+- `artist:`, `album:` and `title:` look for text in a tag, taken literally like that of
+  `content:` and with the same rules for letter case and length.
+
+A `!` before a media filter keeps exactly what the filter would leave out: `!width:>1920`
+also matches folders, text files, and images whose width cannot be read. `!"width:5"`
+excludes names with that text instead.
+
+The index holds no metadata. `matcher` functions only drop entries whose type rules
+them out (`Query::filters_media` tells): read the other matches with `media::read`, which
+takes any `Read + Seek`, and test them with `media::MediaMatcher`. The parser is written in
+Rust without further dependencies, reads at most 4 MiB of a file, and returns what it
+found before anything damaged. The formats are listed in the
+[toged README](../toged/README.md#media-metadata).
+
 Custom filters are not part of `Query::parse`: `filters::parse` replaces the macros of
 the user's `filters::FilterFile` first, and `filters::expand` returns the replaced text
 for the daemon, which knows built-in filters only. A filter's query is read as if it
@@ -195,7 +219,7 @@ EOF without that summary is an interrupted stream, not successful completion.
 A callback error stops consumption; close/drop the socket to cancel the daemon.
 
 `StreamOrder::Index` explicitly ignores sorting and never buffers or sorts
-matches, except for `dupe:` and `sizedupe:`, which need all of them, and `content:`. Queries with a selective seed (an `ext:` filter or a substring of three
+matches, except for `dupe:` and `sizedupe:`, which need all of them, and filters that read files. Queries with a selective seed (an `ext:` filter or a substring of three
 or more characters) first collect candidate IDs from the extension and trigram
 posting lists via `matcher::candidate_ids`, so their extra memory grows with the
 number of candidates. Seedless queries, like `matcher::iter_query`, use O(1)

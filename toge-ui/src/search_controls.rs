@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
 use toge_core::filters::{self, CustomFilter, words};
-use toge_core::query::{Query, SearchMode};
+use toge_core::query::{Query, SearchMode, is_media_filter};
 
 struct Preset {
     label: &'static str,
@@ -499,7 +499,7 @@ fn pills(search: &Search, custom: &[CustomFilter]) -> Vec<Pill> {
                 "fuzzy" | "dupe" | "sizedupe" | "dm" | "dc" | "da" | "rc" | "runcount" | "size"
                 | "parent" | "infolder" | "nosubfolders" | "depth" | "parents" | "content"
                 | "attrib" => true,
-                _ => type_filter(&name),
+                _ => type_filter(&name) || is_media_filter(name.trim_start_matches('!')),
             };
             if !filter || Query::parse(token).is_err() {
                 return None;
@@ -904,6 +904,25 @@ mod tests {
                 "content=to do",
             ]
         );
+        assert_eq!(
+            labels(
+                "width:>=1920 !Height:<800 aspect:16:9 orientation:portrait duration:3:30..1h artist:\"Miles Davis\" !artist:x album:a title:t"
+            ),
+            [
+                "width=>=1920",
+                "!height=<800",
+                "aspect=16:9",
+                "orientation=portrait",
+                "duration=3:30..1h",
+                "artist=Miles Davis",
+                "!artist=x",
+                "album=a",
+                "title=t",
+            ]
+        );
+        assert!(
+            labels("width:> aspect:16: !duration:5x artist: \"title:x\" !\"title:x\"").is_empty()
+        );
         // Filters still being typed do not count yet.
         assert!(labels("ext: size:> dm:tod rc:last5 runcount:> content: path:\"my d").is_empty());
     }
@@ -937,6 +956,9 @@ mod tests {
         );
         assert_eq!(remove_pill(raw, 3, &[]), raw);
         assert_eq!(remove_pill("  size:>1mb  ", 0, &[]), "");
+        let raw = "!artist:\"Miles Davis\" live width:>1920";
+        assert_eq!(remove_pill(raw, 0, &[]), "live width:>1920");
+        assert_eq!(remove_pill(raw, 1, &[]), "!artist:\"Miles Davis\" live");
         assert_eq!(
             remove_pill("café content:\"naïve café\" é", 0, &[]),
             "café é"

@@ -1,6 +1,7 @@
 //! Evaluate a parsed Query against Index entries.
 
 use crate::index::{EntryRef, Index, contains_ignore_case, entry_id};
+use crate::media;
 use crate::query::{Query, RangeFilter, TextTerm};
 use fuzzy::FuzzyNeedle;
 use memchr::{memchr2, memmem};
@@ -333,7 +334,9 @@ impl ContentMatcher {
 /// iterator cancels the scan. Metadata is read as stored in the index.
 /// Duplicate filters (`dupe:`, `sizedupe:`) have to see every match before
 /// yielding any, so those queries collect their matches up front.
-/// `content:` is not applied; see [`ContentMatcher`].
+/// `content:` is not applied; see [`ContentMatcher`]. Neither are media filters,
+/// except that files of the wrong type are left out; see
+/// [`MediaMatcher`](crate::media::MediaMatcher).
 pub fn iter_query<'a>(index: &'a Index, query: &Query) -> impl Iterator<Item = u32> + 'a {
     let (collected, scan) = if query.filters_duplicates() {
         (match_query(index, query), None)
@@ -423,7 +426,7 @@ pub fn candidate_ids(index: &Index, query: &Query) -> Option<Vec<u32>> {
             })
             .collect()
     };
-    if let Some(exts) = &query.ext {
+    let by_extensions = |exts: &mut dyn Iterator<Item = &str>| {
         let mut ext_ids: Vec<u32> = Vec::new();
         for ext in exts {
             if let Some(ids_for_ext) = index.by_extension(ext) {
@@ -432,13 +435,18 @@ pub fn candidate_ids(index: &Index, query: &Query) -> Option<Vec<u32>> {
         }
         ext_ids.sort_unstable();
         ext_ids.dedup();
+        ext_ids
+    };
+    if let Some(exts) = &query.ext {
+        let ext_ids = by_extensions(&mut exts.iter().map(String::as_str));
         Some(if seeds.is_empty() {
             ext_ids
         } else {
             intersect_sorted_ids(&ext_ids, &index.search_substrings(&seeds))
         })
     } else if seeds.is_empty() {
-        None
+        // Only a few types of files have dimensions, a duration or tags.
+        media::candidate_extensions(&query.media).map(|exts| by_extensions(&mut exts.into_iter()))
     } else {
         Some(index.search_substrings(&seeds))
     }
@@ -532,6 +540,11 @@ fn entry_matches(entry: EntryRef<'_>, query: &Query, compiled: &CompiledTerms) -
                     *ext == entry.extension().to_lowercase()
                 }
             }))
+    {
+        return false;
+    }
+    if !query.media.is_empty()
+        && media::decide_unread(&query.media, entry.extension(), entry.is_dir) == Some(false)
     {
         return false;
     }

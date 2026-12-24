@@ -1,6 +1,6 @@
 //! Suggestions for the filter being typed in the search field.
 use toge_core::filters::CustomFilter;
-use toge_core::query::{Query, TextTerm};
+use toge_core::query::{Query, TextTerm, is_media_filter};
 
 const LIMIT: usize = 8;
 /// Shorter words are usually ordinary searches.
@@ -123,6 +123,60 @@ const FILTERS: &[Filter] = &[
     filter("parent", "Directly inside a folder", &[]),
     filter("content", "Text inside files", &[]),
     filter(
+        "width",
+        "Image or video width in pixels",
+        &[
+            (">=1920", "Full HD or wider"),
+            (">=3840", "4K or wider"),
+            ("<800", "Narrower than 800 pixels"),
+            ("1000..2000", "Between 1000 and 2000 pixels"),
+        ],
+    ),
+    filter(
+        "height",
+        "Image or video height in pixels",
+        &[
+            (">=1080", "Full HD or taller"),
+            (">=2160", "4K or taller"),
+            ("<600", "Lower than 600 pixels"),
+            ("720..1080", "Between 720 and 1080 pixels"),
+        ],
+    ),
+    filter(
+        "aspect",
+        "Width compared with height",
+        &[
+            ("16:9", "Widescreen"),
+            ("4:3", "Classic screen or photo"),
+            ("3:2", "Camera photo"),
+            ("1:1", "Square, or nearly"),
+            ("9:16", "Upright phone video"),
+            (">2", "Panorama"),
+        ],
+    ),
+    filter(
+        "orientation",
+        "Image or video orientation",
+        &[
+            ("landscape", "Wider than tall"),
+            ("portrait", "Taller than wide"),
+            ("square", "As wide as tall"),
+        ],
+    ),
+    filter(
+        "duration",
+        "Length of audio or video",
+        &[
+            ("<30s", "Shorter than 30 seconds"),
+            (">5m", "Longer than 5 minutes"),
+            (">1h", "Longer than an hour"),
+            ("1m..10m", "Between 1 and 10 minutes"),
+        ],
+    ),
+    filter("artist", "Artist in audio or video tags", &[]),
+    filter("album", "Album in audio or video tags", &[]),
+    filter("title", "Title in audio or video tags", &[]),
+    filter(
         "depth",
         "Number of parent folders",
         &[
@@ -242,6 +296,11 @@ pub fn suggest(raw: &str, cursor: usize, custom: &[CustomFilter]) -> Vec<Complet
         text.push_str(&raw[cursor..]);
         (text, cursor_after)
     };
+    // Media filters can be negated.
+    let (negation, word) = word
+        .strip_prefix('!')
+        .map_or(("", word), |word| ("!", word));
+    let suggested = |name: &str| negation.is_empty() || is_media_filter(&name.to_ascii_lowercase());
     let Some((name, value)) = word.split_once(':') else {
         if word.len() < MIN_NAME {
             return Vec::new();
@@ -258,9 +317,10 @@ pub fn suggest(raw: &str, cursor: usize, custom: &[CustomFilter]) -> Vec<Complet
         return custom
             .filter(|(name, ..)| starts_with_ignore_case(name, word))
             .chain(builtin)
+            .filter(|(name, ..)| suggested(name))
             .take(LIMIT)
             .map(|(name, description, complete)| {
-                let label = format!("{name}:");
+                let label = format!("{negation}{name}:");
                 let (text, cursor) = replace("", &label, complete);
                 Completion {
                     label,
@@ -274,7 +334,7 @@ pub fn suggest(raw: &str, cursor: usize, custom: &[CustomFilter]) -> Vec<Complet
     };
     let Some(filter) = FILTERS
         .iter()
-        .find(|filter| filter.name.eq_ignore_ascii_case(name))
+        .find(|filter| filter.name.eq_ignore_ascii_case(name) && suggested(name))
     else {
         return Vec::new();
     };
@@ -285,7 +345,7 @@ pub fn suggest(raw: &str, cursor: usize, custom: &[CustomFilter]) -> Vec<Complet
         0
     };
     let (kept, value) = value.split_at(list);
-    let keep = format!("{name}:{kept}");
+    let keep = format!("{negation}{name}:{kept}");
     filter
         .values
         .iter()
@@ -298,7 +358,7 @@ pub fn suggest(raw: &str, cursor: usize, custom: &[CustomFilter]) -> Vec<Complet
         .map(|(candidate, description)| {
             let (text, cursor) = replace(&keep, candidate, false);
             Completion {
-                label: format!("{}:{candidate}", filter.name),
+                label: format!("{negation}{}:{candidate}", filter.name),
                 description: (*description).into(),
                 text,
                 cursor,
@@ -329,6 +389,9 @@ mod tests {
         assert_eq!(labels("con"), ["content:"]);
         assert_eq!(labels("rc"), ["rc:"]);
         assert_eq!(labels("ru"), ["runcount:"]);
+        assert_eq!(labels("wi"), ["width:"]);
+        assert_eq!(labels("ar"), ["artist:"]);
+        assert_eq!(labels("du"), ["duration:", "dupe:"]);
         assert!(labels("report ").is_empty());
         assert!(labels("fishing").is_empty());
     }
@@ -359,6 +422,24 @@ mod tests {
     }
 
     #[test]
+    fn media_filters_complete_their_values_and_negation() {
+        assert_eq!(labels("width:>=1"), ["width:>=1920"]);
+        assert_eq!(labels("aspect:1"), ["aspect:16:9", "aspect:1:1"]);
+        assert_eq!(labels("orientation:p"), ["orientation:portrait"]);
+        assert_eq!(labels("duration:>"), ["duration:>5m", "duration:>1h"]);
+        assert!(labels("artist:mi").is_empty());
+        assert_eq!(labels("!wi"), ["!width:"]);
+        assert_eq!(labels("!Orientation:s"), ["!orientation:square"]);
+        let accepted = suggest("song !dur", 9, &[]).remove(0);
+        assert_eq!(accepted.text, "song !duration:");
+        assert!(accepted.expects_value);
+        // Other filters would only become text.
+        assert!(labels("!siz").is_empty());
+        assert!(labels("!size:>1").is_empty());
+        assert!(labels("!").is_empty());
+    }
+
+    #[test]
     fn every_suggestion_is_a_filter_the_parser_accepts() {
         for filter in FILTERS {
             let known = labels(filter.name).contains(&format!("{}:", filter.name));
@@ -368,9 +449,35 @@ mod tests {
             }
         }
         for name in [
-            "ext", "dm", "rc", "runcount", "size", "sort", "path", "parent", "depth", "attrib",
-            "folder", "file", "case", "ww", "regex", "content", "audio", "doc", "pic", "video",
+            "ext",
+            "dm",
+            "rc",
+            "runcount",
+            "size",
+            "sort",
+            "path",
+            "parent",
+            "depth",
+            "attrib",
+            "folder",
+            "file",
+            "case",
+            "ww",
+            "regex",
+            "content",
+            "audio",
+            "doc",
+            "pic",
+            "video",
             "zip",
+            "width",
+            "height",
+            "aspect",
+            "orientation",
+            "duration",
+            "artist",
+            "album",
+            "title",
         ] {
             assert!(labels(name).contains(&format!("{name}:")), "{name}");
         }
