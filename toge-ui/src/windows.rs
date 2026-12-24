@@ -128,9 +128,9 @@ pub fn open() -> Result<AppWindow, slint::PlatformError> {
 /// [`open`], but without the home search if the caller searches for `query` next.
 fn open_searching(query: Option<&str>) -> Result<AppWindow, slint::PlatformError> {
     let ui = AppWindow::new()?;
-    ui.set_rows(slint::ModelRc::from(Rc::new(
-        crate::model::Results::default(),
-    )));
+    let results = Rc::new(crate::model::Results::default());
+    ui.set_rows(slint::ModelRc::from(results.clone()));
+    crate::thumbnails::connect(&ui, results);
     let mailbox = Arc::new(worker::Mailbox::default());
     let state = preference_state();
     preferences::connect(&ui, preferences::path(), state, mailbox.clone());

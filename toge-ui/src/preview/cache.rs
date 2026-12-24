@@ -10,7 +10,7 @@ const MAX_BYTES: usize = 32 * 1024 * 1024;
 /// Identifies one version of a file. The inode and change time catch a file that
 /// was replaced by one with the same size and a preserved modification time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Stamp {
+pub struct Stamp {
     modified: SystemTime,
     size: u64,
     device: u64,
@@ -21,7 +21,7 @@ pub(super) struct Stamp {
 
 impl Stamp {
     /// `None` when the filesystem records no modification time.
-    pub(super) fn new(metadata: &fs::Metadata) -> Option<Self> {
+    pub fn new(metadata: &fs::Metadata) -> Option<Self> {
         Some(Self {
             modified: metadata.modified().ok()?,
             size: metadata.len(),

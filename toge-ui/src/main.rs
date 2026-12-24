@@ -29,6 +29,7 @@ mod search_provider;
 mod settings;
 mod shortcuts;
 mod terminal;
+mod thumbnails;
 mod tray;
 mod windows;
 mod worker;

@@ -1,0 +1,294 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { Thumbnail } from "types.slint";
+import { FileIcon, TextButton } from "components.slint";
+
+component Tile inherits Rectangle {
+    in property <string> name;
+    in property <string> folder;
+    in property <string> kind;
+    in property <Thumbnail> thumbnail;
+    // Side of the square that the picture fits in.
+    in property <length> picture;
+    in property <bool> current;
+    in property <bool> highlighted;
+    in property <bool> focused;
+    // The editor of the name is not opaque.
+    in property <bool> name-hidden;
+    callback pointer-event <=> touch.pointer-event;
+    out property <length> mouse-x <=> touch.mouse-x;
+    out property <length> mouse-y <=> touch.mouse-y;
+
+    private property <float> image-width: root.thumbnail.image.width;
+    private property <float> image-height: root.thumbnail.image.height;
+    accessible-role: list-item;
+    accessible-label: root.name + ", " + root.folder;
+    accessible-item-selected: root.current || root.highlighted;
+
+    touch := TouchArea { }
+    Rectangle {
+        x: 2px; y: 2px;
+        width: parent.width - 4px; height: parent.height - 4px;
+        border-radius: Theme.radius-md;
+        background: root.current ? Theme.selected
+            : root.highlighted ? Theme.accent-soft
+            : touch.has-hover ? Theme.hover : transparent;
+        border-width: root.current ? 2px : 0px;
+        border-color: root.focused ? Theme.accent : Theme.selected-border;
+    }
+    Rectangle {
+        x: floor((parent.width - self.width) / 2 / 1px) * 1px; y: 6px;
+        width: root.picture; height: root.picture;
+        // Rows still being fetched have no name yet.
+        if root.name != "" && !root.thumbnail.ready: FileIcon {
+            x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+            width: min(72px, root.picture / 2); height: self.width;
+            kind: root.kind;
+        }
+        // The outline keeps white pages apart from a light background.
+        if root.thumbnail.ready: Rectangle {
+            width: shown.width + 2px; height: shown.height + 2px;
+            border-width: 1px;
+            border-color: Theme.border;
+            shown := Image {
+                width: root.thumbnail.small ? min(root.picture, root.image-width * 1phx)
+                    : root.picture * min(1, root.image-width / max(1, root.image-height));
+                height: root.thumbnail.small ? min(root.picture, root.image-height * 1phx)
+                    : root.picture * min(1, root.image-height / max(1, root.image-width));
+                source: root.thumbnail.image;
+                accessible-role: none;
+            }
+        }
+    }
+    if !root.name-hidden: Text {
+        x: 8px; y: root.picture + 10px;
+        width: parent.width - 16px; height: 36px;
+        text: root.name;
+        font-size: 12px;
+        horizontal-alignment: center;
+        vertical-alignment: top;
+        wrap: word-wrap;
+        overflow: elide;
+        color: Theme.text;
+        accessible-role: none;
+    }
+}
+
+// The results as thumbnails. Only the rows of tiles in view exist, whatever the
+// number of results. Tiles are numbered in reading order.
+export component ResultsGrid {
+    in property <[[StandardListViewItem]]> rows;
+    in property <[Thumbnail]> thumbnails;
+    // 1 = small, 2 = medium, 3 = large; 0 shows no tiles.
+    in property <int> size: 0;
+    in property <int> current-row: -1;
+    // Tiles highlighted along with the current one; none while the start is negative.
+    in property <int> range-start: -1;
+    in property <int> range-end: -1;
+    // The tile whose name is being edited over it.
+    in property <int> renamed-row: -1;
+    in property <int> sort-column: -1;
+    in property <bool> sort-ascending: true;
+    in property <bool> enabled <=> scroll.enabled;
+    callback size-selected(int);
+    callback sort(int, bool);
+    callback row-pointer-event(int, PointerEvent, Point);
+    // The first tile in view, the one after the last, the number of columns, and
+    // the size of a picture in physical pixels.
+    callback view-changed(int, int, int, int);
+
+    out property <length> header-height: 30px;
+    out property <length> visible-width <=> scroll.visible-width;
+    out property <length> visible-height <=> scroll.visible-height;
+    in-out property <length> viewport-y <=> scroll.viewport-y;
+    out property <bool> has-focus: keys.has-focus;
+
+    private property <length> picture: root.size == 1 ? 96px : root.size == 3 ? 256px : 160px;
+    out property <int> count: root.size == 0 ? 0 : root.rows.length;
+    out property <int> columns: max(1, floor(root.visible-width / (root.picture + 16px)));
+    out property <length> tile-width: root.visible-width / root.columns;
+    // A multiple of 16, whose multiples stay exact in a list of millions.
+    out property <length> tile-height: root.picture + 48px;
+    private property <int> last-tile-row: floor(max(0, root.count - 1) / root.columns);
+    private property <int> first-visible-row: max(0, min(root.last-tile-row, floor(-root.viewport-y / root.tile-height)));
+    out property <int> first-visible: root.first-visible-row * root.columns;
+    // Rows that fit, and those that only partly do.
+    out property <int> end-visible: min(root.count,
+        root.first-visible + (ceil(root.visible-height / root.tile-height) + 1) * root.columns);
+    private property <int> physical-picture: round(root.picture / 1phx);
+
+    min-width: 220px;
+    horizontal-stretch: 1;
+    vertical-stretch: 1;
+    forward-focus: keys;
+    accessible-role: list;
+    accessible-label: "Results as thumbnails";
+
+    // Where the tile `index` is, below the header.
+    public pure function tile-x(index: int) -> length { return mod(index, root.columns) * root.tile-width; }
+    public pure function tile-y(index: int) -> length {
+        return root.viewport-y + floor(index / root.columns) * root.tile-height;
+    }
+    // The tile that a key leads to. A row above or below keeps the column.
+    public pure function target(move: string, from: int) -> int {
+        if (root.count == 0) { return -1; }
+        if (from < 0) { return move == "up" || move == "left" ? -1 : 0; }
+        let page = max(1, floor(root.visible-height / root.tile-height)) * root.columns;
+        if (move == "left") { return max(0, from - 1); }
+        if (move == "right") { return min(root.count - 1, from + 1); }
+        if (move == "up") { return from >= root.columns ? from - root.columns : from; }
+        if (move == "page-up") { return from >= page ? from - page : mod(from, root.columns); }
+        let below = from + (move == "page-down" ? page : root.columns);
+        if (below < root.count) { return below; }
+        if (floor(from / root.columns) == root.last-tile-row) { return from; }
+        // The last row may be too short for this column.
+        return min(root.count - 1, root.last-tile-row * root.columns + mod(from, root.columns));
+    }
+    // Scroll no further than needed to show a tile. Of a tile taller than the view
+    // that is the top, or the name at the bottom while it is being edited.
+    public function reveal(index: int) {
+        if (index < 0 || index >= root.count) { return; }
+        let room = root.visible-height - root.tile-height;
+        root.place(index, room < 0px && index == root.renamed-row ? room
+            : max(0px, min(room, root.tile-y(index))));
+    }
+    // Scroll until the tile is `y` below the header, or as close as possible.
+    function place(index: int, y: length) {
+        let lowest = max(0px, (root.last-tile-row + 1) * root.tile-height - root.visible-height);
+        root.viewport-y = -max(0px, min(lowest, floor(index / root.columns) * root.tile-height - y));
+    }
+
+    // When the tiles change size or number of columns, the current tile stays
+    // where it is, or the first one if the current one is out of view.
+    private property <int> kept;
+    private property <length> kept-y;
+    private property <int> kept-columns;
+    private property <length> kept-height;
+    function keep-place() {
+        if (root.kept-columns != root.columns || root.kept-height != root.tile-height) { return; }
+        let in-view = root.current-row >= root.first-visible && root.tile-y(root.current-row) < root.visible-height;
+        root.kept = in-view ? root.current-row : root.first-visible;
+        root.kept-y = root.tile-y(root.kept);
+    }
+    function relayout() {
+        if (root.count > 0) { root.place(root.kept, max(0px, min(root.visible-height - root.tile-height, root.kept-y))); }
+        root.reveal(root.renamed-row);
+        root.kept-columns = root.columns;
+        root.kept-height = root.tile-height;
+        root.keep-place();
+        root.report();
+    }
+    function report() {
+        root.view-changed(root.first-visible, root.end-visible, root.columns, root.physical-picture);
+    }
+    changed columns => { root.relayout(); }
+    changed tile-height => { root.relayout(); }
+    init => {
+        root.kept-columns = root.columns;
+        root.kept-height = root.tile-height;
+    }
+    // The editor of a name stays in view when the window or the results change.
+    changed visible-height => { root.reveal(root.renamed-row); }
+    changed renamed-row => { root.reveal(root.renamed-row); }
+    changed viewport-y => { root.keep-place(); }
+    changed current-row => { root.keep-place(); }
+    changed first-visible => { root.report(); }
+    changed end-visible => { root.report(); }
+    changed physical-picture => { root.report(); }
+
+    VerticalLayout {
+        Rectangle {
+            height: root.header-height;
+            clip: true;
+            background: Theme.surface;
+            // Compact sort pills instead of table column headers.
+            HorizontalLayout {
+                x: 10px; y: 4px;
+                width: max(0px, parent.width - sizes.width - 24px);
+                height: 22px;
+                spacing: 4px;
+                alignment: start;
+                if self.width >= 110px: Text {
+                    text: "Sort:";
+                    font-size: 11px;
+                    color: Theme.text-secondary;
+                    vertical-alignment: center;
+                }
+                if self.width >= 110px: TextButton {
+                    text: root.sort-column == 0 ? (root.sort-ascending ? "Name ▲" : "Name ▼") : "Name";
+                    accessible-name: "Sort by name";
+                    active: root.sort-column == 0;
+                    clicked => { root.toggle-sort(0); }
+                }
+                if self.width >= 310px: TextButton {
+                    text: root.sort-column == 1 ? (root.sort-ascending ? "Path ▲" : "Path ▼") : "Path";
+                    accessible-name: "Sort by path";
+                    active: root.sort-column == 1;
+                    clicked => { root.toggle-sort(1); }
+                }
+                if self.width >= 175px: TextButton {
+                    text: root.sort-column == 2 ? (root.sort-ascending ? "Size ▲" : "Size ▼") : "Size";
+                    accessible-name: "Sort by size";
+                    active: root.sort-column == 2;
+                    clicked => { root.toggle-sort(2); }
+                }
+                if self.width >= 255px: TextButton {
+                    text: root.sort-column == 3 ? (root.sort-ascending ? "Modified ▲" : "Modified ▼") : "Modified";
+                    accessible-name: "Sort by modified date";
+                    active: root.sort-column == 3;
+                    clicked => { root.toggle-sort(3); }
+                }
+            }
+            sizes := HorizontalLayout {
+                x: parent.width - self.width - 8px; y: 4px;
+                width: self.preferred-width; height: 22px;
+                spacing: 3px;
+                for label[index] in ["Small", "Medium", "Large"]: TextButton {
+                    text: label == "Small" ? "S" : label == "Medium" ? "M" : "L";
+                    accessible-name: label + " thumbnails";
+                    active: root.size == index + 1;
+                    clicked => { root.size-selected(index + 1); }
+                }
+            }
+            Rectangle {
+                y: parent.height - 1px; height: 1px;
+                background: Theme.border;
+            }
+        }
+        scroll := ScrollView {
+            viewport-width: self.visible-width;
+            viewport-height: max(self.visible-height, (root.last-tile-row + 1) * root.tile-height);
+            for slot in root.end-visible - root.first-visible: tile := Tile {
+                property <int> index: root.first-visible + slot;
+                property <[StandardListViewItem]> cells: root.rows[self.index];
+                x: mod(slot, root.columns) * root.tile-width;
+                y: floor(self.index / root.columns) * root.tile-height;
+                width: root.tile-width; height: root.tile-height;
+                name: self.cells[0].text;
+                folder: self.cells[1].text;
+                kind: self.cells[4].text;
+                thumbnail: root.thumbnails[self.index];
+                picture: min(root.picture, self.width - 16px);
+                current: self.index == root.current-row;
+                highlighted: root.range-start >= 0 && self.index >= root.range-start && self.index <= root.range-end;
+                focused: root.has-focus;
+                name-hidden: self.index == root.renamed-row;
+                pointer-event(event) => {
+                    root.row-pointer-event(tile.index, event, {
+                        x: tile.absolute-position.x + tile.mouse-x - root.absolute-position.x,
+                        y: tile.absolute-position.y + tile.mouse-y - root.absolute-position.y,
+                    });
+                }
+            }
+        }
+    }
+    function toggle-sort(column: int) {
+        root.sort(column, root.sort-column != column || !root.sort-ascending);
+    }
+
+    // The window handles the keys, which reach it from here.
+    keys := FocusScope {
+        x: 0px;
+        width: 0px; // Do not react on clicks.
+    }
+}

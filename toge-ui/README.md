@@ -185,8 +185,8 @@ The activity rail on the left edge holds, from the top:
 - **Advanced search** (Ctrl+Shift+F): opens a form that writes the query
 
 and, from the bottom: **Options** (Ctrl+,), **Query syntax help** (which also opens
-About), **Export results**, and **Preview** (Alt+P, remembered in
-`toge/slint-ui.toml`).
+About), **Export results**, **Preview** (Alt+P, remembered in
+`toge/slint-ui.toml`), and **Show as thumbnails** or **Show as list**.
 
 The **advanced search** has fields for words and matching options, folder, type and
 extensions, size, date, content, and media metadata, which is folded away at first. The
@@ -213,6 +213,25 @@ Drag the divider beside the preview pane to resize it, or double-click it for th
 default width. The width is remembered in `toge/slint-ui.toml`. The pane's header has
 buttons to open the file, reveal it in its folder, copy its path, and show Properties;
 they act on the file shown, also when more rows are highlighted.
+
+**Show as thumbnails** turns the results into a grid. **S**, **M** and **L** above it set
+the size of the tiles, and the headings beside them sort as in the list. The view and size
+are remembered as `view_mode` in `toge/slint-ui.toml` (`list`, `grid-small`,
+`grid-medium` or `grid-large`) for windows opened later. Left, Right, Up and Down move
+between tiles, Home and End go to the first and last result, and PageUp and PageDown move
+by the rows that fit. Opening, highlighting a range, renaming, the context menu and the
+preview pane work as in the list. Matched text is not tinted in the grid.
+
+Images, SVG, videos and PDFs (the first page) get a thumbnail, with the tools and limits
+listed under previews below. Everything else, and a file that cannot be read, shows the
+icon of its type. Two threads per window decode the tiles in view and one row on either
+side; scrolling on, another search or another size drops what is still waiting. Each
+window has a cache for the pixels of up to 32 MiB of thumbnails, from which the least
+recently used go first. That is not a limit on all memory: thumbnails just finished or
+still on screen, and what the decoders need for the full-size files, can come on top of
+it. Nothing is written to disk. A changed file gets a new thumbnail, also when another
+file of the same size and time took its place; a desktop thumbnail made before the change
+is not used for it.
 
 Matched text is tinted in the Name column, and in the Path column when `path:` is
 part of the search, including what a `regex:` search matched. Only rows on screen
@@ -244,8 +263,8 @@ Cut, Copy, Rename, Batch rename (with two or more items highlighted), Delete, De
 permanently, Exclude folder from index, and Properties. Ctrl+C copies
 the file, Ctrl+X cuts it, and Ctrl+Shift+C copies its path. Paste files in your file
 manager; Cut moves the source only when pasted. File clipboard formats support
-GNOME and KDE file managers. Shift+arrow, Shift+Home/End and Shift+PageUp/PageDown
-highlight a range. Actions resolve uncached rows from the daemon, including ranges
+GNOME and KDE file managers. Shift+click, Shift+arrow, Shift+Home/End and
+Shift+PageUp/PageDown highlight a range. Actions resolve uncached rows from the daemon, including ranges
 larger than the display cache; if the result order changes while loading the
 selection, select the items again and retry. F2 or Rename edits the Name cell in place; Enter
 saves and Escape cancels. Clicking elsewhere cancels an uncommitted rename.

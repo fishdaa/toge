@@ -145,6 +145,25 @@ impl Pages {
     }
 }
 
+/// What happened to the rows, for [`Results::observe`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Change {
+    /// Every row was replaced; the new ones may not be loaded yet.
+    Reset,
+    Loaded(std::ops::Range<usize>),
+}
+
+/// The file behind a row, as the index knows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Source {
+    pub path: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub modified_unix: i64,
+}
+
+type Observer = Box<dyn Fn(Change)>;
+
 /// A window onto results held by the daemon. Only pages near what the table
 /// displays are loaded; other rows render as blank placeholders until their
 /// page arrives.
@@ -157,6 +176,7 @@ pub struct Results {
     session: RefCell<Option<Sender<Command>>>,
     placeholder: RefCell<Option<ModelRc<StandardListViewItem>>>,
     pub size_indexed: Cell<bool>,
+    observer: RefCell<Option<Observer>>,
     notify: ModelNotify,
 }
 impl Results {
@@ -232,6 +252,18 @@ impl Results {
         self.total.set(state.total_count);
         *self.pages.borrow_mut() = Pages::default();
         self.notify.reset();
+        self.tell(Change::Reset);
+    }
+
+    /// Call `observer` after every change to the rows. It may read them.
+    pub fn observe(&self, observer: impl Fn(Change) + 'static) {
+        *self.observer.borrow_mut() = Some(Box::new(observer));
+    }
+
+    fn tell(&self, change: Change) {
+        if let Some(observer) = &*self.observer.borrow() {
+            observer(change);
+        }
     }
 
     /// Store fetched rows. Rows from an older generation are discarded.
@@ -259,6 +291,19 @@ impl Results {
         for row in offset..offset + count {
             self.notify.row_changed(row);
         }
+        self.tell(Change::Loaded(offset..offset + count));
+    }
+
+    /// The file of row `index`, or `None` while its page is not loaded.
+    pub fn source(&self, index: usize) -> Option<Source> {
+        let pages = self.pages.borrow();
+        let row = pages.loaded.get(&(index / PAGE))?.rows.get(index % PAGE)?;
+        Some(Source {
+            path: row.path.to_string(),
+            is_dir: row.is_dir,
+            size: row.size,
+            modified_unix: row.modified_unix,
+        })
     }
 
     pub fn path(&self, index: i32) -> Option<String> {

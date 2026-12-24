@@ -3,9 +3,9 @@
 use slint::{ComponentHandle, Rgba8Pixel, SharedPixelBuffer};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -23,8 +23,10 @@ mod spreadsheet;
 pub mod text;
 #[path = "preview/tools.rs"]
 mod tools;
+pub use cache::Stamp;
 use cache::{Key, PreviewCache};
 use std::time::{Duration, Instant};
+pub use tools::desktop_cache;
 
 const MAX_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_PDF_BYTES: u64 = 64 * 1024 * 1024;
@@ -690,7 +692,7 @@ fn load(path: &str, request: u64, serial: &AtomicU64) -> Result<Preview, &'stati
         return Err("Preview unavailable for this file type");
     }
     match kind(path.to_str().unwrap_or("")) {
-        Kind::Raster | Kind::Svg => load_image(path, request, serial).map(|image| {
+        Kind::Raster | Kind::Svg => load_image(path, PREVIEW_SIDE, request, serial).map(|image| {
             let mut details = file_details(&image.format, metadata.len());
             if let Some((width, height)) = image.source {
                 details = format!("{width} × {height} · {details}");
@@ -832,10 +834,26 @@ fn run_stdout(
     )
 }
 
+/// Open a regular file for reading, without waiting on a pipe or device that
+/// took its place.
+pub fn open_file(path: &Path) -> io::Result<(File, fs::Metadata)> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if metadata.is_file() {
+        Ok((file, metadata))
+    } else {
+        Err(io::Error::other("This is not a regular file"))
+    }
+}
+
 fn read_output(path: &Path, limit: u64) -> Result<Vec<u8>, &'static str> {
     let mut bytes = Vec::new();
-    File::open(path)
+    open_file(path)
         .map_err(|_| "Cannot read preview")?
+        .0
         .take(limit + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| "Cannot read preview")?;
@@ -887,26 +905,18 @@ fn dimensions(
     Ok((width, height))
 }
 
-fn scaled_dimensions(width: u32, height: u32) -> (u32, u32) {
-    if width <= PREVIEW_SIDE && height <= PREVIEW_SIDE {
-        (width, height)
-    } else if width >= height {
-        (
-            PREVIEW_SIDE,
-            (u64::from(height) * u64::from(PREVIEW_SIDE) / u64::from(width))
-                .max(1)
-                .try_into()
-                .unwrap(),
-        )
-    } else {
-        (
-            (u64::from(width) * u64::from(PREVIEW_SIDE) / u64::from(height))
-                .max(1)
-                .try_into()
-                .unwrap(),
-            PREVIEW_SIDE,
-        )
+/// The size that fits a square of `side` pixels, never larger than the source.
+fn scaled_dimensions(width: u32, height: u32, side: u32) -> (u32, u32) {
+    let longest = width.max(height);
+    if longest <= side {
+        return (width, height);
     }
+    let scale = |length: u32| {
+        u32::try_from(u64::from(length) * u64::from(side) / u64::from(longest))
+            .unwrap_or(side)
+            .max(1)
+    };
+    (scale(width), scale(height))
 }
 
 struct VideoInfo {
@@ -1175,7 +1185,14 @@ struct LoadedImage {
     format: String,
 }
 
-fn load_image(path: &Path, request: u64, serial: &AtomicU64) -> Result<LoadedImage, &'static str> {
+/// Bitmaps are scaled down to fit `side`; renderers of other formats use
+/// `PREVIEW_SIDE`.
+fn load_image(
+    path: &Path,
+    side: u32,
+    request: u64,
+    serial: &AtomicU64,
+) -> Result<LoadedImage, &'static str> {
     let max_file_bytes = if kind(path.to_str().unwrap_or("")) == Kind::Svg {
         MAX_SVG_BYTES
     } else {
@@ -1191,7 +1208,7 @@ fn load_image(path: &Path, request: u64, serial: &AtomicU64) -> Result<LoadedIma
         format: format.to_owned(),
     };
     let svg = kind(path.to_str().unwrap_or("")) == Kind::Svg;
-    if !svg && let Some(image) = raster::load(path, request, serial)? {
+    if !svg && let Some(image) = raster::load(path, side, request, serial)? {
         return Ok(LoadedImage {
             pixels: image.pixels,
             source: Some((image.width, image.height)),
@@ -1202,7 +1219,7 @@ fn load_image(path: &Path, request: u64, serial: &AtomicU64) -> Result<LoadedIma
     if svg && let Ok(pixels) = tools::render_svg(path, &scratch, request, serial) {
         return Ok(loaded(pixels, None));
     }
-    let mut last_error = match load_image_ffmpeg(path, &scratch, request, serial) {
+    let mut last_error = match load_image_ffmpeg(path, side, &scratch, request, serial) {
         Ok((pixels, source)) => return Ok(loaded(pixels, Some(source))),
         Err("Image dimensions too large to preview") => {
             return Err("Image dimensions too large to preview");
@@ -1230,12 +1247,13 @@ fn load_image(path: &Path, request: u64, serial: &AtomicU64) -> Result<LoadedIma
 
 fn load_image_ffmpeg(
     path: &Path,
+    side: u32,
     scratch: &ScratchDir,
     request: u64,
     serial: &AtomicU64,
 ) -> Result<(Pixels, (u32, u32)), &'static str> {
     let source = dimensions(path, scratch, request, serial)?;
-    let (width, height) = scaled_dimensions(source.0, source.1);
+    let (width, height) = scaled_dimensions(source.0, source.1, side);
     let output = scratch.join("frame.pam");
     let mut command = Command::new("ffmpeg");
     command.args(["-nostdin", "-v", "error", "-threads", "1", "-i"]);
@@ -1318,6 +1336,79 @@ fn load_image_magick(
         "Cannot decode image",
     )?;
     parse_ppm(&read_output(&output, MAX_RENDER_BYTES)?)
+}
+
+/// Whether [`thumbnail`] can show files with this name.
+pub fn has_thumbnail(path: &str) -> bool {
+    matches!(
+        kind(path),
+        Kind::Raster | Kind::Svg | Kind::Pdf | Kind::Video
+    )
+}
+
+/// A small still of an image, a video or the first page of a PDF, scaled down to
+/// fit a square of `side` pixels. It has the limits of the preview pane and stops
+/// once `serial` is no longer `request`. A current thumbnail in the folder
+/// `desktop` saves decoding the file.
+pub fn thumbnail(
+    path: &Path,
+    side: u32,
+    desktop: Option<&Path>,
+    request: u64,
+    serial: &AtomicU64,
+) -> Result<Pixels, &'static str> {
+    let file_kind = kind(path.to_str().unwrap_or(""));
+    // Opening a named pipe would wait for its writer.
+    if !fs::metadata(path).is_ok_and(|metadata| metadata.is_file()) {
+        return Err("File is unavailable");
+    }
+    let cached = desktop.and_then(|desktop| tools::current_thumbnail(desktop, path, side));
+    let pixels = if let Some(pixels) = cached {
+        pixels
+    } else {
+        match file_kind {
+            Kind::Raster | Kind::Svg => load_image(path, side, request, serial)?.pixels,
+            Kind::Pdf => load_pdf(path, 1, side, request, serial)?,
+            Kind::Video => video_still(path, side, request, serial)?,
+            _ => return Err("No thumbnail for this file type"),
+        }
+    };
+    let (width, height) = scaled_dimensions(pixels.width(), pixels.height(), side);
+    if (width, height) == (pixels.width(), pixels.height()) {
+        return Ok(pixels);
+    }
+    let source = image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(
+        pixels.width(),
+        pixels.height(),
+        pixels.as_bytes(),
+    )
+    .ok_or("Invalid preview pixels")?;
+    let scaled = image::imageops::thumbnail(&source, width, height);
+    pixels_from_rgba(width, height, scaled.as_raw())
+}
+
+/// A frame from a tenth into the video, as many start with a black one, or else
+/// the first frame.
+fn video_still(
+    path: &Path,
+    side: u32,
+    request: u64,
+    serial: &AtomicU64,
+) -> Result<Pixels, &'static str> {
+    let scratch = ScratchDir::new().map_err(|_| "Cannot prepare video preview")?;
+    let frame = |timed| {
+        let mut info = inspect_video(path, &scratch, request, serial, timed)?;
+        (info.width, info.height) = scaled_dimensions(info.width, info.height, side);
+        let position = if timed { info.duration * 0.1 } else { 0.0 };
+        decode_video_frame(path, &info, position, &scratch, request, serial)
+    };
+    frame(true).or_else(|error| {
+        if serial.load(Ordering::Acquire) == request {
+            frame(false)
+        } else {
+            Err(error)
+        }
+    })
 }
 
 fn pdf_snapshot(cache: &PdfCache, page: u32) -> Preview {
@@ -1845,7 +1936,7 @@ fn load_embedded_document_thumbnail(
         "Office thumbnailer unavailable",
         "No embedded document thumbnail",
     )?;
-    let pixels = load_image(&thumbnail, request, serial)?.pixels;
+    let pixels = load_image(&thumbnail, PREVIEW_SIDE, request, serial)?.pixels;
     // Some document templates contain an empty placeholder thumbnail.
     // Prefer readable text to displaying a blank page for those files.
     let visible_pixels = pixels
@@ -2034,8 +2125,9 @@ fn load_legacy_document_text(
 
 fn load_text(path: &Path) -> Result<String, &'static str> {
     let mut bytes = Vec::new();
-    File::open(path)
+    open_file(path)
         .map_err(|_| "Cannot open file")?
+        .0
         .take(u64::try_from(MAX_TEXT_BYTES + 1).unwrap())
         .read_to_end(&mut bytes)
         .map_err(|_| "Cannot read file")?;
@@ -2055,6 +2147,14 @@ fn load_text(path: &Path) -> Result<String, &'static str> {
         text.push_str("\n\n... Preview limited to the first 64 KiB");
     }
     Ok(text)
+}
+
+#[cfg(test)]
+pub fn make_pipe(path: &Path) {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: a valid, NUL-terminated path.
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
 }
 
 /// Give this test thread its own offscreen window of this size.
@@ -2470,6 +2570,39 @@ with zipfile.ZipFile(sys.argv[1], 'w') as archive: archive.writestr('word/docume
             load_package_text(&path, "docx", 1, &serial).unwrap(),
             "A & B\nNext"
         );
+    }
+
+    #[test]
+    fn a_pipe_in_place_of_a_file_does_not_block_reading() {
+        let dir = tempfile::tempdir().unwrap();
+        let pipe = dir.path().join("photo.png");
+        make_pipe(&pipe);
+        let link = dir.path().join("link.png");
+        std::os::unix::fs::symlink(&pipe, &link).unwrap();
+        let (send, receive) = mpsc::channel();
+        let paths = [pipe, link, "/dev/null".into(), dir.path().into()];
+        // These run after the check of the file type, which it may have passed.
+        std::thread::spawn(move || {
+            for path in paths {
+                let serial = AtomicU64::new(1);
+                let raster = raster::load(&path, PREVIEW_SIDE, 1, &serial).err();
+                let _ = send.send((
+                    read_output(&path, 100).err(),
+                    load_text(&path).err(),
+                    raster,
+                ));
+            }
+        });
+        for _ in 0..4 {
+            assert_eq!(
+                receive.recv_timeout(Duration::from_secs(20)),
+                Ok((
+                    Some("Cannot read preview"),
+                    Some("Cannot open file"),
+                    Some("Cannot read preview")
+                ))
+            );
+        }
     }
 
     #[test]

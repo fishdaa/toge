@@ -65,6 +65,8 @@ mod settings;
 mod shortcuts;
 #[path = "../src/terminal.rs"]
 mod terminal;
+#[path = "../src/thumbnails.rs"]
+mod thumbnails;
 #[path = "../src/tray.rs"]
 mod tray;
 #[path = "../src/windows.rs"]

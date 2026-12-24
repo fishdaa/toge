@@ -41,15 +41,16 @@ impl Seek for Cancellable<'_> {
     }
 }
 
-/// `Ok(None)` means the image needs an external tool.
+/// Scaled down to fit `side`. `Ok(None)` means the image needs an external tool.
 pub(super) fn load(
     path: &Path,
+    side: u32,
     request: u64,
     serial: &AtomicU64,
 ) -> Result<Option<Raster>, &'static str> {
     let bytes = read_output(path, MAX_IMAGE_BYTES)?;
     // External tools isolate crashes on malformed files; keep the worker alive here too.
-    let result = catch_unwind(AssertUnwindSafe(|| decode(bytes, request, serial)));
+    let result = catch_unwind(AssertUnwindSafe(|| decode(bytes, side, request, serial)));
     if serial.load(Ordering::Acquire) != request {
         return Err("Preview cancelled");
     }
@@ -58,6 +59,7 @@ pub(super) fn load(
 
 fn decode(
     bytes: Vec<u8>,
+    side: u32,
     request: u64,
     serial: &AtomicU64,
 ) -> Result<Option<Raster>, &'static str> {
@@ -94,7 +96,7 @@ fn decode(
     let Ok(mut image) = DynamicImage::from_decoder(decoder) else {
         return Ok(None);
     };
-    let scaled = scaled_dimensions(width, height);
+    let scaled = scaled_dimensions(width, height, side);
     if scaled != (width, height) {
         image = image.thumbnail_exact(scaled.0, scaled.1);
     }
@@ -120,7 +122,7 @@ fn decode(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::preview::fs;
+    use crate::preview::{PREVIEW_SIDE, fs};
 
     #[test]
     fn common_formats_decode_in_process_and_downscale() {
@@ -143,7 +145,7 @@ mod tests {
             // The contents decide the format, not the name.
             let renamed = dir.path().join("renamed.png");
             fs::rename(&path, &renamed).unwrap();
-            let raster = load(&renamed, 1, &serial).unwrap().unwrap();
+            let raster = load(&renamed, PREVIEW_SIDE, 1, &serial).unwrap().unwrap();
             assert_eq!((raster.width, raster.height), (1920, 1080));
             assert_eq!((raster.pixels.width(), raster.pixels.height()), (1200, 675));
             assert_eq!(raster.format, format);
@@ -166,7 +168,9 @@ mod tests {
         let exif = b"\xff\xe1\x00\x22Exif\0\0II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0";
         bytes.splice(2..2, exif.iter().copied());
         fs::write(&path, bytes).unwrap();
-        let raster = load(&path, 1, &AtomicU64::new(1)).unwrap().unwrap();
+        let raster = load(&path, PREVIEW_SIDE, 1, &AtomicU64::new(1))
+            .unwrap()
+            .unwrap();
         assert_eq!((raster.width, raster.height), (32, 64));
         assert_eq!((raster.pixels.width(), raster.pixels.height()), (32, 64));
         let bytes = raster.pixels.as_bytes();
@@ -181,18 +185,18 @@ mod tests {
         let path = dir.path().join("wide.png");
         image::GrayImage::new(MAX_SIDE + 1, 1).save(&path).unwrap();
         assert_eq!(
-            load(&path, 1, &serial).err(),
+            load(&path, PREVIEW_SIDE, 1, &serial).err(),
             Some("Image dimensions too large to preview")
         );
         fs::write(&path, b"not an image").unwrap();
-        assert!(load(&path, 1, &serial).unwrap().is_none());
+        assert!(load(&path, PREVIEW_SIDE, 1, &serial).unwrap().is_none());
         image::GrayImage::new(40, 40).save(&path).unwrap();
         let bytes = fs::read(&path).unwrap();
         fs::write(&path, &bytes[..bytes.len() / 2]).unwrap();
-        assert!(load(&path, 1, &serial).unwrap().is_none());
+        assert!(load(&path, PREVIEW_SIDE, 1, &serial).unwrap().is_none());
         fs::write(&path, bytes).unwrap();
         assert_eq!(
-            load(&path, 1, &AtomicU64::new(2)).err(),
+            load(&path, PREVIEW_SIDE, 1, &AtomicU64::new(2)).err(),
             Some("Preview cancelled")
         );
     }
@@ -224,10 +228,10 @@ mod tests {
                 source.save(&path).unwrap();
                 let external = median(|| {
                     let scratch = ScratchDir::new().unwrap();
-                    load_image_ffmpeg(&path, &scratch, 1, &serial).unwrap();
+                    load_image_ffmpeg(&path, PREVIEW_SIDE, &scratch, 1, &serial).unwrap();
                 });
                 let internal = median(|| {
-                    load(&path, 1, &serial).unwrap().unwrap();
+                    load(&path, PREVIEW_SIDE, 1, &serial).unwrap().unwrap();
                 });
                 let request = Request {
                     path: path.to_string_lossy().into_owned(),
@@ -241,7 +245,10 @@ mod tests {
                 cache.insert(
                     Key::new(&request).unwrap(),
                     Preview::Image {
-                        pixels: load(&path, 1, &serial).unwrap().unwrap().pixels,
+                        pixels: load(&path, PREVIEW_SIDE, 1, &serial)
+                            .unwrap()
+                            .unwrap()
+                            .pixels,
                         details: String::new(),
                     },
                 );
