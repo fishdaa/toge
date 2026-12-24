@@ -1,4 +1,5 @@
 //! Suggestions for the filter being typed in the search field.
+use toge_core::filters::CustomFilter;
 use toge_core::query::{Query, TextTerm};
 
 const LIMIT: usize = 8;
@@ -173,7 +174,7 @@ impl Filter {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Completion {
     pub label: String,
-    pub description: &'static str,
+    pub description: String,
     /// The whole search text once this suggestion is accepted.
     pub text: String,
     /// Where typing continues, in bytes.
@@ -227,7 +228,7 @@ fn starts_with_ignore_case(text: &str, prefix: &str) -> bool {
         .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
 }
 
-pub fn suggest(raw: &str, cursor: usize) -> Vec<Completion> {
+pub fn suggest(raw: &str, cursor: usize, custom: &[CustomFilter]) -> Vec<Completion> {
     let Some(start) = word_start(raw, cursor) else {
         return Vec::new();
     };
@@ -245,19 +246,28 @@ pub fn suggest(raw: &str, cursor: usize) -> Vec<Completion> {
         if word.len() < MIN_NAME {
             return Vec::new();
         }
-        return FILTERS
+        // The user's own filters come first.
+        let custom = custom.iter().filter_map(|filter| {
+            let name = filter.macro_name.as_deref()?;
+            Some((name, filter.name.as_str(), true))
+        });
+        let builtin = FILTERS
             .iter()
             .filter(|filter| starts_with_ignore_case(filter.name, word) && filter.supported())
+            .map(|filter| (filter.name, filter.description, filter.complete));
+        return custom
+            .filter(|(name, ..)| starts_with_ignore_case(name, word))
+            .chain(builtin)
             .take(LIMIT)
-            .map(|filter| {
-                let label = format!("{}:", filter.name);
-                let (text, cursor) = replace("", &label, filter.complete);
+            .map(|(name, description, complete)| {
+                let label = format!("{name}:");
+                let (text, cursor) = replace("", &label, complete);
                 Completion {
                     label,
-                    description: filter.description,
+                    description: description.into(),
                     text,
                     cursor,
-                    expects_value: !filter.complete,
+                    expects_value: !complete,
                 }
             })
             .collect();
@@ -289,7 +299,7 @@ pub fn suggest(raw: &str, cursor: usize) -> Vec<Completion> {
             let (text, cursor) = replace(&keep, candidate, false);
             Completion {
                 label: format!("{}:{candidate}", filter.name),
-                description,
+                description: (*description).into(),
                 text,
                 cursor,
                 expects_value: false,
@@ -303,7 +313,7 @@ mod tests {
     use super::*;
 
     fn labels(raw: &str) -> Vec<String> {
-        suggest(raw, raw.len())
+        suggest(raw, raw.len(), &[])
             .into_iter()
             .map(|completion| completion.label)
             .collect()
@@ -353,7 +363,7 @@ mod tests {
         for filter in FILTERS {
             let known = labels(filter.name).contains(&format!("{}:", filter.name));
             assert_eq!(known, filter.supported(), "{}", filter.name);
-            for completion in suggest(&format!("{}:", filter.name), filter.name.len() + 1) {
+            for completion in suggest(&format!("{}:", filter.name), filter.name.len() + 1, &[]) {
                 assert!(supported(&completion.text), "{}", completion.text);
             }
         }
@@ -371,7 +381,7 @@ mod tests {
 
     #[test]
     fn accepting_replaces_only_the_word_being_typed() {
-        let accept = |raw: &str, cursor: usize| suggest(raw, cursor).remove(0);
+        let accept = |raw: &str, cursor: usize| suggest(raw, cursor, &[]).remove(0);
         let completion = accept("report ex", 9);
         assert_eq!(
             (completion.text.as_str(), completion.cursor),
@@ -395,10 +405,32 @@ mod tests {
     }
 
     #[test]
+    fn custom_macros_are_suggested_first_by_name() {
+        let filter = |name: &str, macro_name: Option<&str>| CustomFilter {
+            name: name.into(),
+            macro_name: macro_name.map(Into::into),
+            query: "ext:rs".into(),
+        };
+        let custom = [filter("Rust code", Some("rust")), filter("rules", None)];
+        let found = suggest("main RU", 7, &custom);
+        let labels: Vec<_> = found.iter().map(|found| found.label.as_str()).collect();
+        assert_eq!(labels, ["rust:", "runcount:"]);
+        assert_eq!(found[0].description, "Rust code");
+        // It stands alone, so typing goes on with the next word.
+        assert_eq!(
+            (found[0].text.as_str(), found[0].cursor),
+            ("main rust: ", 11)
+        );
+        assert!(!found[0].expects_value);
+        assert!(suggest("rust:", 5, &custom).is_empty());
+        assert!(suggest("\"ru", 3, &custom).is_empty());
+    }
+
+    #[test]
     fn quoted_text_and_words_edited_in_the_middle_are_left_alone() {
         assert!(labels("\"dm:").is_empty());
         assert!(labels("\"my files\" \"ex").is_empty());
-        assert!(suggest("external", 2).is_empty());
+        assert!(suggest("external", 2, &[]).is_empty());
         assert_eq!(labels("\"my ex\" ex"), ["ext:"]);
     }
 

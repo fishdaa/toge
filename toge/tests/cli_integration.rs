@@ -721,3 +721,77 @@ fn update_check_reports_without_a_daemon_and_plain_words_still_search() {
     );
     cleanup(&dir, &mut child);
 }
+
+#[test]
+fn custom_filters_and_macros_narrow_real_searches() {
+    if !uds_available("filters") {
+        return;
+    }
+    let (dir, state, cfg, root) = setup("filters");
+    fs::write(root.join("main.rs"), "fn main() {}").unwrap();
+    fs::write(root.join("foo.rs"), "mod foo;").unwrap();
+    fs::create_dir_all(dir.join("toge")).unwrap();
+    fs::write(
+        dir.join("toge/filters.toml"),
+        "[[filter]]\nname = \"Rust code\"\nmacro_name = \"rust\"\nquery = \"ext:rs\"\n\n\
+         [[filter]]\nname = \"Tiny Rust\"\nmacro_name = \"tiny\"\nquery = \"rust: size:<10\"\n\n\
+         [[filter]]\nname = \"Loop\"\nmacro_name = \"loop\"\nquery = \"loop:\"\n",
+    )
+    .unwrap();
+    let sock = socket_path("filters");
+    let mut child = spawn_needled(&[
+        "--socket",
+        sock.to_str().unwrap(),
+        "--config",
+        cfg.to_str().unwrap(),
+        "--state-dir",
+        state.to_str().unwrap(),
+        "--clean",
+    ]);
+    assert!(wait_for_ready(&sock, 10_000), "daemon not ready");
+    let run = |args: &[&str]| {
+        let output = Command::new(ndl_binary())
+            .env("TOGE_SOCKET", &sock)
+            .env("XDG_CONFIG_HOME", &dir)
+            .args(args)
+            .output()
+            .unwrap();
+        let text = |bytes| String::from_utf8(bytes).unwrap();
+        (
+            output.status.code(),
+            text(output.stdout),
+            text(output.stderr),
+        )
+    };
+    let path = |name: &str| root.join(name).display().to_string();
+    let found = |names: &[&str]| -> String { names.iter().map(|&n| path(n) + "\n").collect() };
+    for (args, expected) in [
+        (&["rust:", "sort:name"][..], &["foo.rs", "main.rs"][..]),
+        (&["rust:main"], &["main.rs"]),
+        (&["--stream", "RUST:foo"], &["foo.rs"]),
+        (&["tiny:"], &["foo.rs"]),
+        (&["--filter", "rust code", "main"], &["main.rs"]),
+        (
+            &["-filter", "rust", "-sort", "name-desc"],
+            &["main.rs", "foo.rs"],
+        ),
+        // Quoted text is searched for as it is.
+        (&["\"rust:main\""], &[]),
+    ] {
+        let (code, out, err) = run(args);
+        assert_eq!((code, out), (Some(0), found(expected)), "{args:?} {err}");
+        assert_eq!(err, "", "{args:?}");
+    }
+    assert_eq!(run(&["--get-result-count", "rust:"]).1, "2\n");
+    for (args, message) in [
+        (&["loop:"][..], "uses itself"),
+        (&["--filter", "nothing", "x"], "no custom filter"),
+        (&["--filter"], "missing filter name"),
+    ] {
+        let (code, _, err) = run(args);
+        assert_eq!(code, Some(2), "{args:?}");
+        assert!(err.contains(message), "{err}");
+    }
+
+    cleanup(&dir, &mut child);
+}

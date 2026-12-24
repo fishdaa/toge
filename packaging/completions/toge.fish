@@ -6,6 +6,13 @@
 
 set -l sort_keys {name,path,size,modified,ext,recent-change,run-count}-{asc,desc}
 
+# Custom filters by their macros, which need no quoting.
+function __toge_filters
+    set -l config $XDG_CONFIG_HOME
+    test -n "$config"; or set config $HOME/.config
+    sed -n 's/^macro_name = "\([a-z0-9_-]*\)"$/\1/p' $config/toge/filters.toml 2>/dev/null
+end
+
 complete -c toge -f
 complete -c toge -n __fish_is_first_token -a doctor -d 'Check the daemon, index, watcher, and desktop integration'
 
@@ -18,6 +25,7 @@ complete -c toge -s a -o diacritics -l diacritics -d 'Accepted for compatibility
 complete -c toge -s o -o offset -l offset -x -d 'Start from result n'
 complete -c toge -s n -o max-results -l max-results -x -d 'Maximum number of results'
 complete -c toge -o path -l path -x -a '(__fish_complete_directories)' -d 'Restrict results to a path'
+complete -c toge -o filter -l filter -x -a '(__toge_filters)' -d 'Search within a custom filter'
 complete -c toge -s s -d 'Sort by path'
 complete -c toge -o sort -l sort -x -a "$sort_keys" -d 'Sort by key'
 complete -c toge -o sort-ascending -l sort-ascending -d 'Sort in ascending order'

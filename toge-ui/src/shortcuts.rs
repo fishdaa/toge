@@ -421,6 +421,7 @@ impl Shortcuts {
             open: hint("open"),
             properties: hint("properties"),
             options: hint("open-options"),
+            history: hint("history-previous"),
         }
     }
 

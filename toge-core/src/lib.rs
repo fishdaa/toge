@@ -1,5 +1,6 @@
 pub mod config;
 pub mod db;
+pub mod filters;
 pub mod highlight;
 pub mod index;
 pub mod ipc;

@@ -2,7 +2,8 @@
 //! sidebar's pages, switching between Dark and Light, the live updates card in its
 //! states, the index health dot, and the shortcut hints, which make way in narrow
 //! windows. It also uses the run history card, the query syntax help, and searches
-//! for recent changes and opened files, and draws the About and live updates approval windows. The software
+//! for recent changes and opened files. It creates custom filters, uses them in the
+//! main window, and sets the home search. It also draws the About and live updates approval windows. The software
 //! renderer draws the real UI without a window, against a small daemon stand-in.
 //!
 //! Run with an optional output directory. It receives `options-dark.png`,
@@ -27,6 +28,8 @@ mod completion;
 mod diagnostics;
 #[path = "../src/export.rs"]
 mod export;
+#[path = "../src/filters.rs"]
+mod filters;
 #[path = "../src/format.rs"]
 mod format;
 #[path = "../src/global_shortcuts.rs"]
@@ -35,10 +38,14 @@ mod global_shortcuts;
 mod highlight;
 #[path = "../src/history.rs"]
 mod history;
+#[path = "../src/home.rs"]
+mod home;
 #[path = "../src/instance.rs"]
 mod instance;
 #[path = "../src/model.rs"]
 mod model;
+#[path = "../src/options_search.rs"]
+mod options_search;
 #[path = "../src/portal.rs"]
 mod portal;
 #[path = "../src/preferences.rs"]
@@ -71,6 +78,7 @@ use slint::platform::{Key, PointerEventButton, WindowEvent};
 use slint::{ComponentHandle, Global, LogicalPosition, Model};
 use std::cell::Cell;
 use std::io::{Read, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -96,10 +104,22 @@ const ABOUT: usize = 2;
 const ACCESS: usize = 3;
 /// Centres of the sidebar's pages.
 const PAGE_X: f32 = 80.0;
-const PAGES: [f32; 4] = [29.0, 67.0, 105.0, 143.0];
-/// The checkbox and the button of the run history card on General.
-const COUNT_RUNS: (f32, f32) = (205.0, 375.0);
-const CLEAR_RUNS: (f32, f32) = (250.0, 432.0);
+const PAGES: [f32; 5] = [29.0, 67.0, 105.0, 143.0, 181.0];
+/// The checkbox and the button of the run history card on General, which is
+/// scrolled this far.
+const RUNS_SCROLL: f32 = -150.0;
+const COUNT_RUNS: (f32, f32) = (205.0, 386.0);
+const CLEAR_RUNS: (f32, f32) = (250.0, 443.0);
+/// The box on General that chooses what an empty search shows.
+const HOME_MODE: (f32, f32) = (370.0, 407.0);
+/// The button that starts a new filter.
+const NEW_FILTER: (f32, f32) = (690.0, 42.0);
+/// Edit of the first filter, and the buttons of both while it is being edited.
+const EDIT_FIRST: (f32, f32) = (620.0, 157.0);
+const DELETE_WHILE_EDITING: (f32, f32) = (694.0, 415.0);
+const EDIT_WHILE_EDITING: (f32, f32) = (620.0, 460.0);
+/// The filters on the rail of the main window.
+const FILTERS: (f32, f32) = (18.0, 95.0);
 /// The query syntax help on the rail of the main window.
 const HELP: (f32, f32) = (18.0, 523.0);
 /// Whether the daemon was asked to forget the run history.
@@ -442,9 +462,22 @@ fn key(window: &slint::Window, key: Key) {
     window.dispatch_event(WindowEvent::KeyReleased { text });
 }
 
+/// Type into whatever has the focus.
+fn type_text(window: &slint::Window, text: &str) {
+    for ch in text.chars() {
+        let text = slint::SharedString::from(ch);
+        window.dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+        window.dispatch_event(WindowEvent::KeyReleased { text });
+    }
+}
+
 fn scroll(window: &slint::Window, delta_y: f32) {
+    scroll_at(window, (735.0, 400.0), delta_y);
+}
+
+fn scroll_at(window: &slint::Window, (x, y): (f32, f32), delta_y: f32) {
     window.dispatch_event(WindowEvent::PointerScrolled {
-        position: LogicalPosition::new(450.0, 400.0),
+        position: LogicalPosition::new(x, y),
         delta_x: 0.0,
         delta_y,
     });
@@ -562,12 +595,17 @@ fn pages(theme: &'static str) -> Vec<Step> {
             stage.page(2);
         }),
         step(1000, move |stage| {
+            assert_eq!(stage.options.get_custom_filters().row_count(), 2);
+            stage.save(&format!("options-filters-{theme}"));
+            stage.page(3);
+        }),
+        step(1000, move |stage| {
             stage.save(&format!("options-shortcuts-{theme}"));
             scroll(stage.options.window(), -5000.0);
         }),
         step(1000, move |stage| {
             stage.save(&format!("options-shortcuts-end-{theme}"));
-            stage.page(3);
+            stage.page(4);
         }),
         step(1200, move |stage| {
             assert!(stage.options.get_diagnostics().row_count() > 0);
@@ -581,6 +619,7 @@ fn pages(theme: &'static str) -> Vec<Step> {
 fn run_history() -> Vec<Step> {
     let saved = || preferences::load(&preferences::path()).run_history_enabled;
     vec![
+        step(300, |stage| scroll(stage.options.window(), RUNS_SCROLL)),
         step(900, move |stage| {
             assert!(stage.options.get_run_history_enabled() && saved());
             stage.save("run-history-dark");
@@ -606,6 +645,315 @@ fn run_history() -> Vec<Step> {
     ]
 }
 
+/// Create a filter by keyboard, correcting a mistake on the way, and another.
+fn new_filters() -> Vec<Step> {
+    vec![
+        step(300, |stage| stage.page(2)),
+        step(700, |stage| {
+            stage.save("options-filters-empty-dark");
+            click(stage.options.window(), NEW_FILTER.0, NEW_FILTER.1);
+            assert!(stage.options.get_editing_filter());
+        }),
+        step(500, |stage| {
+            let window = stage.options.window();
+            type_text(window, "Interface code");
+            key(window, Key::Tab);
+            type_text(window, "audio");
+            assert_eq!(stage.options.get_filter_name(), "Interface code");
+            assert!(stage.options.get_filter_macro_error().contains("built-in"));
+            // Nothing is said about a field that was not reached yet.
+            assert_eq!(stage.options.get_filter_query_error(), "");
+        }),
+        step(900, |stage| {
+            let window = stage.options.window();
+            key(window, Key::Return);
+            assert!(stage.options.get_editing_filter());
+            assert_ne!(stage.options.get_filter_query_error(), "");
+        }),
+        step(500, |stage| {
+            stage.save("options-filters-problems-dark");
+            let window = stage.options.window();
+            for _ in 0..5 {
+                key(window, Key::Backspace);
+            }
+            type_text(window, "ui");
+            key(window, Key::Tab);
+            type_text(window, "ext:slint path:toge");
+            assert_eq!(stage.options.get_filter_macro_error(), "");
+            assert_eq!(stage.options.get_filter_query_error(), "");
+        }),
+        step(900, |stage| {
+            stage.save("options-filters-editor-dark");
+            key(stage.options.window(), Key::Return);
+            assert!(!stage.options.get_editing_filter());
+            let file = std::fs::metadata(toge_core::filters::path()).unwrap();
+            assert_eq!(file.permissions().mode() & 0o777, 0o600);
+        }),
+        step(700, |stage| {
+            click(stage.options.window(), NEW_FILTER.0, NEW_FILTER.1);
+        }),
+        step(300, |stage| {
+            let window = stage.options.window();
+            type_text(window, "Large files");
+            key(window, Key::Tab);
+            key(window, Key::Tab);
+            type_text(window, "size:>5mb");
+            key(window, Key::Return);
+            assert_eq!(stage.options.get_custom_filters().row_count(), 2);
+        }),
+    ]
+}
+
+/// Use the filters in the main window: from the rail, by typing, and as a pill.
+fn use_filters() -> Vec<Step> {
+    vec![
+        step(700, |stage| {
+            offscreen::activate(MAIN, OPTIONS_SIZE);
+            click(stage.app.window(), FILTERS.0, FILTERS.1);
+            assert!(stage.app.get_filter_open());
+        }),
+        step(500, |stage| {
+            // Past the ten types of files.
+            for _ in 0..10 {
+                key(stage.app.window(), Key::DownArrow);
+            }
+            stage.save("main-filter-menu-dark");
+        }),
+        step(700, |stage| {
+            key(stage.app.window(), Key::Return);
+            assert_eq!(stage.app.get_query_text(), "ui:");
+        }),
+        step(700, |stage| {
+            assert_eq!(worker::results(&stage.app).total(), 2);
+            type_text(stage.app.window(), "theme");
+            assert_eq!(stage.app.get_query_text(), "ui:theme");
+        }),
+        step(900, |stage| {
+            assert_eq!(worker::results(&stage.app).total(), 1);
+            let pill = stage.app.get_filter_pills().row_data(0).unwrap();
+            assert_eq!(
+                (pill.name.as_str(), pill.value.as_str()),
+                ("filter", "Interface code")
+            );
+            stage.save("main-filter-pill-dark");
+            // Without its filter the term stays.
+            stage.app.invoke_filter_removed(0);
+            assert_eq!(stage.app.get_query_text(), "theme");
+            stage.app.invoke_clear_search();
+        }),
+        step(500, |stage| type_text(stage.app.window(), "ui")),
+        step(700, |stage| {
+            let first = stage.app.get_completions().row_data(0).unwrap();
+            assert_eq!(first.label, "ui:");
+            stage.save("main-filter-completion-dark");
+            stage.app.invoke_clear_search();
+            assert!(!stage.app.get_home_hidden());
+        }),
+    ]
+}
+
+/// List nothing for an empty search, then the results of a filter.
+fn home_search() -> Vec<Step> {
+    use home::{HomeMode, HomeSort};
+    let saved = || preferences::load(&preferences::path()).home;
+    vec![
+        step(700, move |stage| {
+            assert_eq!(worker::results(&stage.app).total(), 7);
+            assert_eq!(saved(), home::HomeSearch::default());
+            offscreen::activate(OPTIONS, OPTIONS_SIZE);
+            stage.page(0);
+        }),
+        step(600, |stage| {
+            click(stage.options.window(), HOME_MODE.0, HOME_MODE.1);
+        }),
+        step(600, |stage| {
+            key(stage.options.window(), Key::DownArrow);
+            key(stage.options.window(), Key::Return);
+        }),
+        step(600, move |stage| {
+            assert_eq!(saved().mode, HomeMode::HideResults);
+            stage.save("options-general-home-hidden-dark");
+            // The open window follows at once.
+            offscreen::activate(MAIN, OPTIONS_SIZE);
+            assert!(stage.app.get_home_hidden() && !stage.app.get_busy());
+            assert_eq!(worker::results(&stage.app).total(), 0);
+        }),
+        step(900, |stage| {
+            offscreen::activate(MAIN, MAIN_SIZE);
+            stage.save("main-home-hidden-dark");
+            preferences::apply_theme(&stage.app, preferences::Theme::Light);
+            stage.save("main-home-hidden-light");
+            preferences::apply_theme(&stage.app, preferences::Theme::Dark);
+            offscreen::activate(MAIN, NARROW_SIZE);
+            stage.save("main-home-hidden-narrow-dark");
+            offscreen::activate(MAIN, OPTIONS_SIZE);
+            type_text(stage.app.window(), "slint");
+        }),
+        step(900, |stage| {
+            assert!(!stage.app.get_home_hidden());
+            assert_eq!(worker::results(&stage.app).total(), 2);
+            // Clear the search while the next one is still on its way.
+            type_text(stage.app.window(), "x");
+            key(stage.app.window(), Key::Escape);
+            assert_eq!(stage.app.get_query_text(), "");
+            assert!(stage.app.get_home_hidden());
+        }),
+        step(900, |stage| {
+            assert!(stage.app.get_home_hidden());
+            assert_eq!(worker::results(&stage.app).total(), 0);
+            assert_eq!(stage.app.get_status(), "Type to search");
+            offscreen::activate(OPTIONS, OPTIONS_SIZE);
+            click(stage.options.window(), HOME_MODE.0, HOME_MODE.1);
+        }),
+        step(600, |stage| {
+            key(stage.options.window(), Key::DownArrow);
+            key(stage.options.window(), Key::Return);
+        }),
+        step(600, move |stage| {
+            assert_eq!(saved().mode, HomeMode::CustomQuery);
+            // Half a filter is refused, and nothing is saved.
+            stage.options.set_home_query("size:>".into());
+            stage.options.invoke_home_query_applied("size:>".into());
+            assert_ne!(stage.options.get_home_query_error(), "");
+            assert_eq!(saved().query, "");
+            stage.save("options-general-home-problem-dark");
+            stage.options.invoke_home_filter_picked(0);
+            stage
+                .options
+                .invoke_home_sort_changed(HomeSort::SizeDesc.index());
+            stage.options.set_home_sort(HomeSort::SizeDesc.index());
+            assert_eq!(saved().query, "ui:");
+        }),
+        step(600, |stage| {
+            stage.save("options-general-home-dark");
+            offscreen::activate(MAIN, OPTIONS_SIZE);
+            assert_eq!(worker::results(&stage.app).total(), 2);
+            assert_eq!(stage.app.get_home_query(), "ui:");
+            assert_eq!(stage.app.get_sort_column(), 2);
+            stage.save("main-home-query-dark");
+            // The home search would lose its filter.
+            stage.options.invoke_delete_filter("Interface code".into());
+            assert_ne!(stage.options.get_error_message(), "");
+            assert_eq!(filters::current().filters.len(), 2);
+            stage.options.set_error_message("".into());
+        }),
+        step(900, move |stage| {
+            stage.options.invoke_home_mode_changed(0);
+            stage.options.invoke_home_sort_changed(0);
+            stage.options.set_home_mode(0);
+            stage.options.set_home_sort(0);
+            assert_eq!(saved().mode, HomeMode::ShowAll);
+        }),
+        step(700, |stage| {
+            assert_eq!(worker::results(&stage.app).total(), 7);
+            assert_eq!(stage.app.get_sort_column(), -1);
+            offscreen::activate(OPTIONS, OPTIONS_SIZE);
+        }),
+    ]
+}
+
+/// More filters than fit, one of them of plain words, written by another program
+/// while the windows are open. Then the editor, which guards its draft.
+fn many_filters() -> Vec<Step> {
+    use std::fmt::Write as _;
+    let backup = || toge_core::filters::path().with_extension("bak");
+    let pills = |stage: &Stage| -> Vec<String> {
+        let pills = stage.app.get_filter_pills();
+        pills.iter().map(|pill| pill.value.to_string()).collect()
+    };
+    let mut steps = vec![step(300, move |stage| {
+        let path = toge_core::filters::path();
+        std::fs::copy(&path, backup()).unwrap();
+        let mut text = std::fs::read_to_string(&path).unwrap();
+        for number in 1..=17 {
+            let _ = writeln!(
+                text,
+                "[[filter]]\nname = \"Project {number}\"\nquery = \"path:p{number}\""
+            );
+        }
+        text += "[[filter]]\nname = \"Quarterly\"\nquery = \"quarterly report\"\n";
+        std::fs::write(&path, text).unwrap();
+        offscreen::activate(MAIN, OPTIONS_SIZE);
+        type_text(stage.app.window(), "documents");
+        click(stage.app.window(), FILTERS.0, FILTERS.1);
+        assert_eq!(stage.app.get_custom_filters().row_count(), 20);
+    })];
+    // The list follows the highlighted choice to its end.
+    let to_the_end = |stage: &Stage| {
+        for _ in 0..29 {
+            key(stage.app.window(), Key::DownArrow);
+        }
+    };
+    steps.extend((0..29).map(|_| step(90, |stage| key(stage.app.window(), Key::DownArrow))));
+    steps.extend([
+        step(500, |stage| {
+            stage.save("main-filter-menu-end-dark");
+            preferences::apply_theme(&stage.app, preferences::Theme::Light);
+            stage.save("main-filter-menu-end-light");
+            preferences::apply_theme(&stage.app, preferences::Theme::Dark);
+            key(stage.app.window(), Key::Return);
+            assert_eq!(stage.app.get_query_text(), "documents quarterly report");
+        }),
+        step(900, move |stage| {
+            assert_eq!(pills(stage), ["Quarterly"]);
+            stage.save("main-filter-plain-pill-dark");
+            click(stage.app.window(), FILTERS.0, FILTERS.1);
+        }),
+        step(300, to_the_end),
+        step(700, move |stage| {
+            stage.save("main-filter-menu-active-dark");
+            key(stage.app.window(), Key::Return);
+            assert_eq!(stage.app.get_query_text(), "documents");
+            assert!(pills(stage).is_empty());
+        }),
+        step(700, |stage| {
+            stage.app.invoke_clear_search();
+            type_text(stage.app.window(), "ui:theme");
+        }),
+        step(700, move |stage| {
+            stage.app.invoke_search_option("regex".into(), true);
+            assert_eq!(stage.app.get_query_text(), "ui: regex: theme");
+            assert_eq!(pills(stage), ["Interface code"]);
+        }),
+        step(900, |stage| {
+            assert_eq!(worker::results(&stage.app).total(), 1);
+            stage.save("main-filter-regex-dark");
+            stage.app.invoke_clear_search();
+        }),
+        step(500, move |stage| {
+            std::fs::rename(backup(), toge_core::filters::path()).unwrap();
+            windows::refresh_filters();
+            stage.options.invoke_show_filters();
+            // This window was made for the test, so it reads the file by itself.
+            options_search::show_filters(&stage.options);
+            offscreen::activate(OPTIONS, OPTIONS_SIZE);
+        }),
+        step(700, |stage| {
+            click(stage.options.window(), EDIT_FIRST.0, EDIT_FIRST.1);
+            assert_eq!(stage.options.get_filter_replaces(), "Interface code");
+        }),
+        step(900, |stage| {
+            stage.save("options-filters-editing-dark");
+            // Neither another draft nor deleting the filter it belongs to.
+            let window = stage.options.window();
+            click(window, DELETE_WHILE_EDITING.0, DELETE_WHILE_EDITING.1);
+            click(window, EDIT_WHILE_EDITING.0, EDIT_WHILE_EDITING.1);
+            assert_eq!(stage.options.get_filter_replaces(), "Interface code");
+            assert_eq!(filters::current().filters.len(), 2);
+            stage.options.invoke_new_filter("ext:md".into());
+            assert_eq!(stage.options.get_filter_name(), "Interface code");
+            assert_ne!(stage.options.get_error_message(), "");
+        }),
+        step(900, |stage| {
+            stage.save("options-filters-draft-kept-dark");
+            stage.options.set_editing_filter(false);
+            stage.options.set_error_message("".into());
+        }),
+        step(300, |stage| stage.page(0)),
+    ]);
+    steps
+}
+
 /// The syntax help, and the filters it explains, in the main window.
 fn activity_search(theme: &'static str) -> Vec<Step> {
     let search = |raw: &'static str| {
@@ -623,6 +971,8 @@ fn activity_search(theme: &'static str) -> Vec<Step> {
         step(400, move |stage| {
             assert!(stage.app.get_help_open());
             stage.save(&format!("help-{theme}"));
+            scroll_at(stage.app.window(), (250.0, 400.0), -5000.0);
+            stage.save(&format!("help-end-{theme}"));
             key(stage.app.window(), Key::Escape);
             assert!(!stage.app.get_help_open());
         }),
@@ -648,6 +998,10 @@ fn steps() -> Vec<Step> {
     use preferences::Theme::{Dark, Light};
     let mut steps = status_bar();
     steps.extend(run_history());
+    steps.extend(new_filters());
+    steps.extend(use_filters());
+    steps.extend(home_search());
+    steps.extend(many_filters());
     steps.extend(activity_search("dark"));
     steps.extend(pages("dark"));
     steps.extend([
@@ -673,7 +1027,7 @@ fn steps() -> Vec<Step> {
         offscreen::record(false);
         // The narrowest window has room for every page.
         offscreen::activate(OPTIONS, (640, 400));
-        for page in 0..4 {
+        for page in 0..PAGES.len() {
             stage.page(page);
             stage.save(&format!("options-small-{page}"));
         }

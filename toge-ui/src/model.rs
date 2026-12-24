@@ -191,6 +191,17 @@ impl Results {
         self.session.borrow_mut().take();
     }
 
+    /// Show no rows and forget the session.
+    pub fn clear(&self) {
+        self.detach();
+        self.take_preview_selection();
+        self.reset(SessionState {
+            generation: 0,
+            total_count: 0,
+            total_size: 0,
+        });
+    }
+
     pub fn send(&self, command: Command) -> bool {
         self.session
             .borrow()
@@ -366,6 +377,21 @@ mod tests {
             .unwrap()
             .text
             .to_string()
+    }
+
+    #[test]
+    fn clearing_leaves_no_rows_and_no_session() {
+        let (model, rx) = attached(10);
+        model.fill(1, 0, rows(0, 10));
+        model.clear();
+        assert_eq!((model.row_count(), model.total()), (0, 0));
+        assert!(!model.send(Command::Fetch(0)));
+        assert!(rx.try_recv().is_err());
+        // The next session starts as in a new window.
+        let (tx, _rx) = channel();
+        model.attach(tx, state(1, 3));
+        model.fill(1, 0, rows(0, 3));
+        assert_eq!(text(&model, 2, 0), "2.txt");
     }
 
     #[test]

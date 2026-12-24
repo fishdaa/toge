@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{self, Command};
 use std::thread;
 use std::time::Duration;
+use toge_core::filters::{self, FilterFile};
 use toge_core::highlight::render_ansi;
 use toge_core::ipc::{
     DaemonStatus, MAX_IPC_MESSAGE_SIZE, OutputFormat as IpcFormat, QueryRequest, Request, Response,
@@ -33,6 +34,7 @@ fn usage() {
     println!("  -p, -match-path       Match full path");
     println!("  -o, -offset <n>       Start from result n");
     println!("  -n, -max-results <n>  Max results");
+    println!("  -filter <name>        Search within a custom filter (repeatable)");
     println!("  --stream             Stream results in index order (--sort enables sorting)");
     println!();
     println!("Search text may contain filters, for example:");
@@ -43,6 +45,8 @@ fn usage() {
     println!("  runcount:>0           Opened from toge-ui before; sort with --sort run-count");
     println!("  dupe:                 Matches that share their name with another match");
     println!("  sizedupe:             Files that share their size with another match");
+    println!("  rust:parser           Your own filter with the macro rust, and a term");
+    println!("                        (edit in toge-ui or ~/.config/toge/filters.toml)");
     println!();
     println!("Output:");
     println!("  --json                JSON Lines output (one object per result or status)");
@@ -418,6 +422,19 @@ fn send_simple(sock: &Path, req: &Request) -> io::Result<Response> {
     read_response(&mut stream)
 }
 
+/// `search` with the custom filters `names` applied and its macros expanded. The
+/// file at `path` is only read when the search may need it.
+fn apply_filters(search: &str, names: &[String], path: &Path) -> Result<String, String> {
+    if names.is_empty() && !filters::may_use_macros(search) {
+        return Ok(search.to_string());
+    }
+    let file = FilterFile::load(path);
+    if let Some(problem) = file.problem() {
+        eprintln!("toge: ignoring part of {problem}");
+    }
+    filters::apply(search, names, &file.filters).map_err(|error| error.to_string())
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     if let Some(json) = doctor::requested(args.get(1..).unwrap_or_default()) {
@@ -426,7 +443,7 @@ fn main() {
     if let Some(json) = update::requested(args.get(1..).unwrap_or_default()) {
         process::exit(update::run(json));
     }
-    let opts = match NdlOptions::parse(args) {
+    let mut opts = match NdlOptions::parse(args) {
         Ok(o) => o,
         Err(e) => {
             eprintln!("toge: {e}");
@@ -441,6 +458,15 @@ fn main() {
     if opts.version {
         version();
         return;
+    }
+    if !opts.status && !opts.save_db && !opts.reindex {
+        match apply_filters(&opts.search, &opts.filters, &filters::path()) {
+            Ok(search) => opts.search = search,
+            Err(error) => {
+                eprintln!("toge: {error}");
+                process::exit(2);
+            }
+        }
     }
 
     let sock = socket_path();

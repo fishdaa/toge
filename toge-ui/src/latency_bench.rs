@@ -124,7 +124,7 @@ impl Ui {
         // What the window's own edit handler does.
         self.window.set_busy(true);
         let started = Instant::now();
-        mailbox.submit(text.into(), immediate);
+        mailbox.submit(text.into(), None, immediate);
         let (mut wakeups, mut first_rows) = (0, None);
         while self.window.get_busy() {
             self.events.recv_timeout(Duration::from_mins(1)).unwrap()();
@@ -337,7 +337,7 @@ fn ui_daemon_latency() {
 
     let ui = Ui::new();
     let mailbox = Arc::new(Mailbox::default());
-    start(mailbox.clone(), ui.window.as_weak());
+    start(mailbox.clone(), ui.window.as_weak(), false);
 
     for (_, text) in QUERIES.repeat(5) {
         ui.search(&mailbox, text, true);

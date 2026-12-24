@@ -7,6 +7,10 @@
 local -a sort_keys
 sort_keys=({name,path,size,modified,ext,recent-change,run-count}-{asc,desc})
 
+# Custom filters by their macros, which need no quoting.
+local -a filters
+filters=(${(f)"$(sed -n 's/^macro_name = "\([a-z0-9_-]*\)"$/\1/p' ${XDG_CONFIG_HOME:-$HOME/.config}/toge/filters.toml 2>/dev/null)"})
+
 _arguments \
   '*'{-r,-regex,--regex}'[regex search]:regular expression:' \
   '(-i -case --case)'{-i,-case,--case}'[match case]' \
@@ -16,6 +20,7 @@ _arguments \
   '(-o -offset --offset)'{-o,-offset,--offset}'[start from result n]:offset:' \
   '(-n -max-results --max-results)'{-n,-max-results,--max-results}'[maximum number of results]:count:' \
   '*'{-path,--path}'[restrict results to a path]:path:_files -/' \
+  '*'{-filter,--filter}'[search within a custom filter]:custom filter:($filters)' \
   '(-s -sort --sort)-s[sort by path]' \
   '(-s -sort --sort)'{-sort,--sort}'[sort by key]:sort key:($sort_keys)' \
   '(-sort-descending --sort-descending)'{-sort-ascending,--sort-ascending}'[sort in ascending order]' \

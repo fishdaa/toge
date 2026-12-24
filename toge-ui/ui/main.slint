@@ -1,6 +1,6 @@
 import { LineEdit, Button, ScrollView, ListView, Spinner } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { PreviewLine, PreviewEntry, DiagnosticRow, ContextMenuHints, BatchRenameEntry, MatchSpan, BookmarkEntry, CompletionEntry, FilterPreset, FilterPill, StatusHints, IndexHealth } from "types.slint";
+import { PreviewLine, PreviewEntry, DiagnosticRow, ContextMenuHints, BatchRenameEntry, MatchSpan, BookmarkEntry, CompletionEntry, FilterPreset, FilterPill, StatusHints, IndexHealth, CustomFilterEntry } from "types.slint";
 import { IconButton, TextButton, FileIcon, RailButton, RailPopover, BookmarkRow, SyntaxHelpRow, ContextMenuItem, KeyHint } from "components.slint";
 import { SearchField, FilterPills } from "search.slint";
 import { ResultsTable } from "results.slint";
@@ -30,6 +30,18 @@ export component AppWindow inherits Window {
     in property <[FilterPill]> filter-pills;
     callback filter-removed(int);
     in-out property <bool> filter-open: false;
+    in property <[CustomFilterEntry]> custom-filters;
+    // Put a filter in the query, or take it out.
+    callback custom-filter-toggled(int);
+    // The custom filters are about to be shown.
+    callback filters-requested();
+    callback manage-filters();
+    callback save-as-filter(string);
+    // The search is empty, and an empty search lists nothing.
+    in property <bool> home-hidden: false;
+    // What the window lists instead while the search is empty, if set.
+    in property <string> home-query;
+    out property <string> searched-text: root.home-query == "" ? root.query-text : root.home-query;
     background: Theme.canvas;
     in property <[[StandardListViewItem]]> rows;
     in property <string> status: "Connecting to index…";
@@ -42,7 +54,7 @@ export component AppWindow inherits Window {
     callback export-results(string);
     in property <string> index-status: "Index unavailable";
     in property <IndexHealth> index-health: IndexHealth.unavailable;
-    in property <StatusHints> status-hints: { open: "Enter", properties: "Alt+Enter", options: "Ctrl+," };
+    in property <StatusHints> status-hints: { open: "Enter", properties: "Alt+Enter", options: "Ctrl+,", history: "Alt+Up" };
     in property <bool> busy: true;
     in property <bool> has-error: false;
     in property <bool> has-query-error: false;
@@ -78,7 +90,7 @@ export component AppWindow inherits Window {
     // First line of the text that the query's content: filter matches; 0 for none.
     in property <int> preview-match-line: 0;
     callback preview-query-changed();
-    changed query-text => { root.preview-query-changed(); }
+    changed searched-text => { root.preview-query-changed(); }
     out property <float> preview-text-scroll-y: text-scroll.viewport-y / 1px;
     out property <float> preview-text-top: text-scroll.absolute-position.y / 1px;
     out property <float> preview-text-height: text-scroll.visible-height / 1px;
@@ -199,8 +211,8 @@ export component AppWindow inherits Window {
         }
     }
     // The search finished and its text or filters leave nothing to list.
-    out property <bool> no-matches: root.rows.length == 0 && !root.busy && !root.has-error
-        && (root.query-text != "" || root.filter-preset != 0);
+    out property <bool> no-matches: root.rows.length == 0 && !root.busy && !root.has-error && !root.home-hidden
+        && (root.searched-text != "" || root.filter-preset != 0);
     in-out property <int> selected: -1;
     // Where a Shift+arrow range started; -1 when only the current row is highlighted.
     in-out property <int> selection-anchor: -1;
@@ -625,13 +637,14 @@ export component AppWindow inherits Window {
                 }
                 filter-button := RailButton {
                     tooltip: !root.popover-open;
-                    active: root.filter-open || root.filter-preset != 0;
+                    active: root.filter-open || root.filter-pills.length > 0;
                     enabled: !root.rename-working;
-                    accessible-name: "File type filter";
+                    accessible-name: "Filters";
                     icon: @image-url("icons/filter.svg");
                     clicked => {
                         let open = !root.filter-open;
                         root.close-overlays();
+                        if (open) { root.filters-requested(); }
                         root.filter-open = open;
                         if (open) { window-keys.focus(); } else { search.focus(); }
                     }
@@ -665,6 +678,7 @@ export component AppWindow inherits Window {
                     clicked => {
                         let open = !root.help-open;
                         root.close-overlays();
+                        if (open) { root.filters-requested(); }
                         root.help-open = open;
                         if (open) { window-keys.focus(); } else { search.focus(); }
                     }
@@ -684,7 +698,8 @@ export component AppWindow inherits Window {
                 search := SearchField {
                     x: 10px; y: 8px;
                     width: parent.width - 20px;
-                    placeholder-text: "Search files and folders…";
+                    placeholder-text: root.home-query == "" ? "Search files and folders…"
+                        : "Search files and folders… (showing " + root.home-query + ")";
                     enabled: !root.rename-working;
                     match-case: root.match-case;
                     match-whole-word: root.match-whole-word;
@@ -793,7 +808,7 @@ export component AppWindow inherits Window {
                     keyboard-enabled: !root.popover-open && !root.modal-open && root.rename-row < 0;
                     width: 100%; height: 100%;
                     rows: root.rows;
-                    query: root.query-text;
+                    query: root.searched-text;
                     enabled: !root.rename-working;
                     current-row <=> root.selected;
                     range-start: root.has-range ? root.range-start : -1;
@@ -876,7 +891,7 @@ export component AppWindow inherits Window {
                                 color: Theme.text;
                             }
                         }
-                        if root.no-matches: Image {
+                        if root.no-matches || root.home-hidden: Image {
                             x: (parent.width - self.width) / 2;
                             width: 40px; height: 40px;
                             source: @image-url("icons/search.svg");
@@ -885,6 +900,7 @@ export component AppWindow inherits Window {
                         }
                         if root.has-error || !root.busy: Text {
                             text: root.has-error ? "Couldn’t load results"
+                                : root.home-hidden ? "Type to search"
                                 : root.no-matches ? "No matching files" : "No files to show";
                             font-size: 18px; font-weight: 600;
                             horizontal-alignment: center;
@@ -895,6 +911,10 @@ export component AppWindow inherits Window {
                                 ? "Check the status below and try again."
                                 : root.busy
                                     ? (root.status != "" ? root.status : "Results will appear when the index is ready.")
+                                    : root.home-hidden
+                                        ? "Results appear as you type. Add a filter to narrow them:"
+                                    : root.no-matches && root.home-query != ""
+                                        ? "Your home search finds nothing. Change it in Options → General."
                                     : root.no-matches
                                         ? "Check the spelling, or remove a filter to search more files."
                                         : "Add the folders to search in Options → Folders.";
@@ -902,7 +922,21 @@ export component AppWindow inherits Window {
                             color: Theme.text-secondary;
                             wrap: word-wrap;
                         }
-                        if root.no-matches: HorizontalLayout {
+                        if root.home-hidden && !root.has-error: HorizontalLayout {
+                            alignment: center;
+                            padding-top: 4px; spacing: 14px;
+                            KeyHint { keys: "ext:pdf"; label: "PDF files"; }
+                            // As many as fit.
+                            if table.visible-width >= 320px: KeyHint { keys: "dm:today"; label: "Changed today"; }
+                            if table.visible-width >= 420px: KeyHint { keys: "size:>10mb"; label: "Large files"; }
+                        }
+                        if root.home-hidden && !root.has-error: HorizontalLayout {
+                            alignment: center;
+                            spacing: 14px;
+                            if root.status-hints.history != "": KeyHint { keys: root.status-hints.history; label: "Recent searches"; }
+                            if root.status-hints.options != "" && table.visible-width >= 320px: KeyHint { keys: root.status-hints.options; label: "Options"; }
+                        }
+                        if root.no-matches && root.home-query == "": HorizontalLayout {
                             alignment: center;
                             padding-top: 6px;
                             Button {
@@ -1593,31 +1627,51 @@ export component AppWindow inherits Window {
                         deleted => { root.bookmark-delete(bookmark.name); }
                     }
         }
-        if root.filter-open: RailPopover {
-            title: "File type";
-            widest: 220px;
+        if root.filter-open: filter-popover := RailPopover {
+            title: "Filters";
+            widest: 260px;
             anchor-y: filter-button.absolute-position.y;
             window-width: root.width; window-height: root.height;
             filter-list := FocusScope {
                 // Place of the highlighted choice in the list, not its preset.
                 property <int> cursor: 0;
-                height: root.filter-presets.length * 28px;
+                // The custom filters follow the presets, below their heading.
+                property <int> choices: root.filter-presets.length + root.custom-filters.length;
+                property <length> custom-top: root.filter-presets.length * 28px + 32px;
+                height: root.custom-filters.length == 0 ? root.filter-presets.length * 28px
+                    : self.custom-top + root.custom-filters.length * 28px;
                 accessible-role: list;
-                accessible-label: "File types";
+                accessible-label: "Filters";
                 init => { self.focus(); }
+                changed cursor => {
+                    // The first choice brings the title back too.
+                    let row = self.cursor == 0 ? -48px
+                        : self.cursor < root.filter-presets.length ? self.cursor * 28px
+                        : self.custom-top + (self.cursor - root.filter-presets.length) * 28px;
+                    filter-popover.reveal(self.absolute-position.y + row, 28px);
+                }
                 function choose(index: int) {
                     root.filter-open = false;
                     root.preset-selected(index);
                     search.focus();
                 }
+                function choose-custom(index: int) {
+                    root.filter-open = false;
+                    root.custom-filter-toggled(index);
+                    search.focus();
+                }
                 key-pressed(event) => {
                     if (event.text == Key.DownArrow) {
-                        self.cursor = min(root.filter-presets.length - 1, self.cursor + 1);
+                        self.cursor = min(self.choices - 1, self.cursor + 1);
                         return accept;
                     }
                     if (event.text == Key.UpArrow) { self.cursor = max(0, self.cursor - 1); return accept; }
                     if (event.text == Key.Return || event.text == " ") {
-                        self.choose(root.filter-presets[self.cursor].index);
+                        if (self.cursor < root.filter-presets.length) {
+                            self.choose(root.filter-presets[self.cursor].index);
+                        } else {
+                            self.choose-custom(self.cursor - root.filter-presets.length);
+                        }
                         return accept;
                     }
                     return reject;
@@ -1629,7 +1683,7 @@ export component AppWindow inherits Window {
                     border-radius: Theme.radius-sm;
                     background: self.chosen ? Theme.accent-soft : preset-touch.has-hover ? Theme.hover : transparent;
                     border-width: filter-list.has-focus && index == filter-list.cursor ? 1px : 0px;
-                    border-color: Theme.selected-border;
+                    border-color: Theme.accent;
                     accessible-role: list-item;
                     accessible-label: preset.label;
                     accessible-item-selected: self.chosen;
@@ -1654,12 +1708,70 @@ export component AppWindow inherits Window {
                         clicked => { filter-list.choose(preset.index); }
                     }
                 }
+                if root.custom-filters.length > 0: Rectangle {
+                    y: root.filter-presets.length * 28px + 5px; height: 1px;
+                    background: Theme.divider;
+                }
+                if root.custom-filters.length > 0: Text {
+                    x: 8px; y: root.filter-presets.length * 28px + 10px; height: 20px;
+                    text: "Your filters";
+                    font-size: 12px; font-weight: 600;
+                    vertical-alignment: center;
+                    color: Theme.text-secondary;
+                }
+                for filter[index] in root.custom-filters: custom-choice := Rectangle {
+                    y: filter-list.custom-top + index * 28px; height: 28px;
+                    border-radius: Theme.radius-sm;
+                    background: filter.active ? Theme.accent-soft : custom-touch.has-hover ? Theme.hover : transparent;
+                    border-width: filter-list.has-focus && index + root.filter-presets.length == filter-list.cursor ? 1px : 0px;
+                    border-color: Theme.accent;
+                    accessible-role: list-item;
+                    accessible-label: filter.name;
+                    accessible-description: filter.query;
+                    accessible-item-selected: filter.active;
+                    accessible-action-default => { filter-list.choose-custom(index); }
+                    HorizontalLayout {
+                        padding-left: 8px; padding-right: 8px; spacing: 10px;
+                        Text {
+                            text: filter.name;
+                            horizontal-stretch: 1;
+                            overflow: elide;
+                            font-weight: filter.active ? 600 : 400;
+                            vertical-alignment: center;
+                            color: filter.active ? Theme.accent : Theme.text;
+                        }
+                        if filter.macro-name != "": Text {
+                            max-width: 110px;
+                            text: filter.macro-name + ":";
+                            overflow: elide;
+                            font-size: 12px;
+                            vertical-alignment: center;
+                            color: Theme.text-secondary;
+                        }
+                    }
+                    custom-touch := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { filter-list.choose-custom(index); }
+                    }
+                }
             }
             // The query's own type filters match none of the choices.
             if root.filter-preset >= root.filter-presets.length: Text {
                 text: "Now using the filters typed in the search. Choosing a type replaces them.";
                 wrap: word-wrap;
                 font-size: 12px; color: Theme.text-secondary;
+            }
+            Rectangle { height: 1px; background: Theme.divider; }
+            HorizontalLayout {
+                spacing: 6px; alignment: start;
+                if root.query-text != "": TextButton {
+                    text: "Save search…"; accessible-name: "Save this search as a filter";
+                    clicked => { root.close-popovers(); root.save-as-filter(root.query-text); }
+                }
+                TextButton {
+                    text: "Manage…"; accessible-name: "Manage filters";
+                    clicked => { root.close-popovers(); root.manage-filters(); }
+                }
             }
         }
         if root.help-open: RailPopover {
@@ -1682,6 +1794,22 @@ export component AppWindow inherits Window {
                     SyntaxHelpRow { syntax: "ww:"; description: "Match whole words only"; }
                     SyntaxHelpRow { syntax: "case:"; description: "Case-sensitive search"; }
                     SyntaxHelpRow { syntax: "regex:"; description: "Regular expression search"; }
+                    Rectangle { height: 1px; background: Theme.divider; }
+                    Text {
+                        text: "Your filters";
+                        font-size: 13px; font-weight: 700; color: Theme.text;
+                    }
+                    Text {
+                        text: "A filter’s macro stands for its search, and a word after it narrows it: rust:parser. Make your own in Options → Filters.";
+                        wrap: word-wrap;
+                        font-size: 12px; color: Theme.text-secondary;
+                    }
+                    for filter in root.custom-filters: VerticalLayout {
+                        if filter.macro-name != "": SyntaxHelpRow {
+                            syntax: filter.macro-name + ":";
+                            description: filter.name + " — " + filter.query;
+                        }
+                    }
                     Rectangle { height: 1px; background: Theme.divider; }
                     HorizontalLayout {
                         alignment: end;

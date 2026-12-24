@@ -29,6 +29,16 @@ struct State {
     closed: bool,
     active: Option<(u64, std::os::unix::net::UnixStream)>,
     sort: Option<(i32, bool)>,
+    /// Replaces the table's order for the latest query only.
+    order: Option<(SortKey, bool)>,
+}
+impl State {
+    fn supersede(&mut self) {
+        self.generation += 1;
+        if let Some((_, socket)) = self.active.take() {
+            let _ = socket.shutdown(std::net::Shutdown::Both);
+        }
+    }
 }
 #[derive(Default)]
 pub struct Mailbox {
@@ -37,12 +47,11 @@ pub struct Mailbox {
     status_dirty: std::sync::atomic::AtomicBool,
 }
 impl Mailbox {
-    pub fn submit(&self, text: String, immediate: bool) {
+    /// Search for `text` in the order chosen in the table, or in `order`.
+    pub fn submit(&self, text: String, order: Option<(SortKey, bool)>, immediate: bool) {
         let mut s = self.state.lock().unwrap();
-        s.generation += 1;
-        if let Some((_, socket)) = s.active.take() {
-            let _ = socket.shutdown(std::net::Shutdown::Both);
-        }
+        s.supersede();
+        s.order = order;
         s.pending = Some(Query {
             id: s.generation,
             text,
@@ -55,6 +64,14 @@ impl Mailbox {
         });
         self.wake.notify_one();
     }
+    /// Drop the current search without starting another. Nothing it still
+    /// delivers is shown.
+    pub fn cancel(&self) {
+        let mut s = self.state.lock().unwrap();
+        s.supersede();
+        s.pending = None;
+        s.order = None;
+    }
     fn mark_status_dirty(&self) {
         self.status_dirty
             .store(true, std::sync::atomic::Ordering::Release);
@@ -65,13 +82,25 @@ impl Mailbox {
     }
     /// Table sort used when the next session opens.
     pub fn set_sort(&self, sort: Option<(i32, bool)>) {
-        self.state.lock().unwrap().sort = sort;
+        let mut s = self.state.lock().unwrap();
+        s.sort = sort;
+        s.order = None;
     }
     pub fn sort(&self) -> Option<(i32, bool)> {
         self.state.lock().unwrap().sort
     }
+    /// The order the current query's session should have.
+    fn order(&self) -> Option<(SortKey, bool)> {
+        let s = self.state.lock().unwrap();
+        s.order.or_else(|| sort_key(s.sort))
+    }
     pub fn closed(&self) -> bool {
         self.state.lock().unwrap().closed
+    }
+    /// Identifies the current search until another one, even for the same text,
+    /// replaces it. See [`Self::current`].
+    pub fn generation(&self) -> u64 {
+        self.state.lock().unwrap().generation
     }
     pub fn current(&self, id: u64) -> bool {
         let s = self.state.lock().unwrap();
@@ -131,13 +160,25 @@ pub fn sort_key(sort: Option<(i32, bool)>) -> Option<(SortKey, bool)> {
     Some((key, ascending))
 }
 
-pub fn start(mailbox: Arc<Mailbox>, ui: slint::Weak<crate::AppWindow>) {
+/// Serve the window's searches. The first one starts the daemon; without one,
+/// `wake_daemon` starts it already.
+pub fn start(mailbox: Arc<Mailbox>, ui: slint::Weak<crate::AppWindow>, wake_daemon: bool) {
     // Serializes only the daemon-launch check, not query handling: each dispatched
     // query runs on its own thread so a slow/stale query (e.g. a broad substring
     // scan that takes ~1s server-side) can't stall a fresher one that supersedes
     // it mid-flight, the way a single shared worker thread would.
     let daemon_start = Arc::new(Mutex::new(()));
     let size_indexed = Arc::new(SizeIndexed::new(config_path()));
+    if wake_daemon {
+        let daemon_start = daemon_start.clone();
+        std::thread::spawn(move || {
+            let _guard = daemon_start.lock().unwrap();
+            if let Err(error) = crate::client::ensure_daemon_running(&crate::client::socket_path())
+            {
+                eprintln!("Could not start toged: {error}");
+            }
+        });
+    }
     {
         let (ui, socket, mailbox) = (ui.clone(), crate::client::socket_path(), mailbox.clone());
         std::thread::spawn(move || poll_index_status(&ui, &socket, &mailbox));
@@ -296,7 +337,15 @@ fn run_session(
     daemon_start: &Arc<Mutex<()>>,
     size_indexed: bool,
 ) {
-    let query_error = toge_core::query::Query::parse(&q.text).err();
+    let expanded = toge_core::filters::expand(&q.text, &crate::filters::current().filters)
+        .map(std::borrow::Cow::into_owned);
+    let (raw, query_error) = match expanded {
+        Ok(raw) => {
+            let error = toge_core::query::Query::parse(&raw).err();
+            (raw, error)
+        }
+        Err(error) => (String::new(), Some(error)),
+    };
     let outcome = (|| {
         if let Some(error) = &query_error {
             return Err(std::io::Error::new(
@@ -305,12 +354,12 @@ fn run_session(
             ));
         }
         let open = || {
-            let sort = mailbox.sort();
+            let sort = mailbox.order();
             crate::client::open_session(
                 socket,
                 &SessionOpen {
-                    raw: q.text.clone(),
-                    sort: sort_key(sort),
+                    raw: raw.clone(),
+                    sort,
                 },
                 PAGE,
                 |socket| mailbox.register(q.id, socket),
@@ -761,7 +810,7 @@ fn opened(
     commands: std::sync::mpsc::Sender<Command>,
     state: SessionState,
     rows: Vec<toge_core::ipc::session::SessionRow>,
-    sort: Option<(i32, bool)>,
+    sort: Option<(SortKey, bool)>,
     size_indexed: bool,
 ) {
     let results = results(ui);
@@ -772,7 +821,7 @@ fn opened(
     results.attach(commands, state);
     results.fill(state.generation, 0, rows);
     // A header click while the session was opening was sent to the old session.
-    if mailbox.sort() != sort {
+    if mailbox.order() != sort {
         results.send(Command::Resort(mailbox.sort()));
     }
     ui.set_has_error(false);
@@ -789,6 +838,17 @@ fn opened(
         None => ui.invoke_select_row(if state.total_count > 0 { 0 } else { -1 }),
     }
     follow_rename(ui, &results);
+}
+
+/// List nothing, after the search was cancelled.
+pub fn show_nothing(ui: &crate::AppWindow) {
+    results(ui).clear();
+    ui.invoke_select_row(-1);
+    ui.set_busy(false);
+    ui.set_has_error(false);
+    ui.set_has_query_error(false);
+    ui.set_result_summary("".into());
+    ui.set_status("Type to search".into());
 }
 
 /// Re-attach an open inline rename editor to its path's new position.
@@ -858,13 +918,10 @@ fn config_path() -> std::path::PathBuf {
         .join("toge/config.toml")
 }
 
-/// Identifies one version of a file; `None` if it does not exist.
-type FileStamp = Option<(std::time::SystemTime, u64, u64)>;
-
 /// The `index_size` setting, parsed again only after `config.toml` changed.
 struct SizeIndexed {
     path: std::path::PathBuf,
-    cached: Mutex<Option<(FileStamp, bool)>>,
+    cached: Mutex<Option<(crate::filters::FileStamp, bool)>>,
 }
 impl SizeIndexed {
     fn new(path: std::path::PathBuf) -> Self {
@@ -874,17 +931,10 @@ impl SizeIndexed {
         }
     }
 
-    fn stamp(&self) -> FileStamp {
-        use std::os::unix::fs::MetadataExt;
-        let metadata = std::fs::metadata(&self.path).ok()?;
-        // The inode catches a file replaced within the timestamp's granularity.
-        Some((metadata.modified().ok()?, metadata.len(), metadata.ino()))
-    }
-
     fn get(&self) -> bool {
         let mut cached = self.cached.lock().unwrap();
         // Taken before reading, so a write in between is picked up next time.
-        let stamp = self.stamp();
+        let stamp = crate::filters::file_stamp(&self.path);
         if let Some((seen, value)) = *cached
             && seen == stamp
         {
@@ -1110,11 +1160,11 @@ mod tests {
     fn typing_is_debounced_briefly_and_submitting_is_not() {
         let m = Mailbox::default();
         let before = Instant::now();
-        m.submit("typed".into(), false);
+        m.submit("typed".into(), None, false);
         m.next().unwrap();
         assert!(before.elapsed() >= TYPING_DEBOUNCE);
         let before = Instant::now();
-        m.submit("submitted".into(), true);
+        m.submit("submitted".into(), None, true);
         assert!(m.next().unwrap().due <= Instant::now());
         assert!(before.elapsed() < TYPING_DEBOUNCE);
     }
@@ -1122,11 +1172,11 @@ mod tests {
     #[test]
     fn latest_edit_invalidates_active_query_before_debounce() {
         let m = Mailbox::default();
-        m.submit("old".into(), true);
+        m.submit("old".into(), None, true);
         let old = m.next().unwrap();
-        m.submit("new".into(), false);
+        m.submit("new".into(), None, false);
         assert!(!m.current(old.id));
-        m.submit("newest".into(), true);
+        m.submit("newest".into(), None, true);
         assert_eq!(m.next().unwrap().text, "newest");
         m.close();
         assert!(m.next().is_none());
@@ -1172,6 +1222,37 @@ mod tests {
         assert_eq!(m.sort(), None);
         m.set_sort(Some((2, false)));
         assert_eq!(m.sort(), Some((2, false)));
+    }
+
+    #[test]
+    fn a_query_can_replace_the_table_order_until_a_header_is_clicked() {
+        let m = Mailbox::default();
+        m.set_sort(Some((2, false)));
+        let table = Some((SortKey::Size, false));
+        assert_eq!(m.order(), table);
+        let opened = Some((SortKey::RunCount, false));
+        m.submit(String::new(), opened, true);
+        assert_eq!((m.order(), m.sort()), (opened, Some((2, false))));
+        m.submit("typed".into(), None, true);
+        assert_eq!(m.order(), table);
+        m.submit(String::new(), opened, true);
+        m.set_sort(Some((0, true)));
+        assert_eq!(m.order(), Some((SortKey::Name, true)));
+    }
+
+    #[test]
+    fn cancelling_drops_the_running_and_the_waiting_query() {
+        let m = Mailbox::default();
+        m.submit("running".into(), None, true);
+        let running = m.next().unwrap();
+        m.submit("waiting".into(), None, false);
+        m.cancel();
+        assert!(!m.current(running.id));
+        assert!(m.state.lock().unwrap().pending.is_none());
+        // The next search works as before.
+        m.submit("next".into(), None, true);
+        let next = m.next().unwrap();
+        assert!(m.current(next.id) && next.text == "next");
     }
 
     #[test]
@@ -1246,7 +1327,7 @@ mod tests {
         // Query A enters wait_until_ready during a brief restart and publishes Working,
         // then Query B supersedes it and opens directly after recovery.
         mailbox.mark_status_dirty();
-        mailbox.submit("new".into(), false);
+        mailbox.submit("new".into(), None, false);
 
         // Even with the exact same Ready snapshot, the next poll must publish to restore Ready.
         assert!(poll_main_should_publish(
@@ -1308,12 +1389,12 @@ mod cancellation_tests {
     #[test]
     fn editing_or_closing_shuts_down_active_socket_without_waiting_for_a_batch() {
         let mailbox = Mailbox::default();
-        mailbox.submit("old".into(), true);
+        mailbox.submit("old".into(), None, true);
         let old = mailbox.next().unwrap();
         let (socket, mut peer) = UnixStream::pair().unwrap();
         peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
         mailbox.register(old.id, &socket).unwrap();
-        mailbox.submit("new".into(), true);
+        mailbox.submit("new".into(), None, true);
         assert_eq!(peer.read(&mut [0; 1]).unwrap(), 0);
         assert!(mailbox.register(old.id, &socket).is_err());
         let new = mailbox.next().unwrap();

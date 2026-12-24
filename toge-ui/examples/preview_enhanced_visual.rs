@@ -5,6 +5,9 @@
 //! temporary directory and are encoded to the path given as the first argument
 //! (default `visual-test-artifacts/preview-enhanced-visual.webm`).
 slint::include_modules!();
+#[allow(dead_code)]
+#[path = "../src/filters.rs"]
+mod filters;
 #[path = "../src/preview.rs"]
 mod preview;
 

@@ -10,6 +10,8 @@ The format is based on Keep a Changelog and the project follows Semantic Version
 
 - **Recent changes (`rc:`):** `rc:`, `rc:today`, `rc:last10mins`, `rc:>2026-01-31` and similar find files and folders that the running daemon saw being created, modified, or renamed, without scanning the disk. `sort:recent-change-desc` (or `toge --sort recent-change`) lists the latest first.
 - **Run history (`runcount:`):** Files and folders opened from `toge-ui` are counted in `run-history.tsv` in the state directory. `runcount:>0`, `runcount:>=3` and `sort:run-count-desc` (or `toge --sort run-count`) use the counts in both clients. Options → General can turn counting off and clear the history.
+- **Custom filters and macros:** Name a search in Options → Filters and use it again from the Filters button, or by typing its macro in any search: with the macro `rust` for `ext:rs;toml`, `rust:parser` finds Rust files named after a parser. Filters may use other filters, show up as removable pills, in suggestions and in the syntax help, and are kept in `toge/filters.toml`. `toge` reads the same file: `toge rust:parser` or `toge -filter "Rust code" parser`.
+- **Home search:** Options → General chooses what the window lists while the search is empty: everything (as before), nothing until you type, or a search of your own, each in its own sort order if you like.
 
 ## [0.4.2] - 2026-12-24
 

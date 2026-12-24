@@ -7,6 +7,8 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
+use std::sync::Arc;
+use toge_core::filters::FilterFile;
 use toge_core::highlight::Highlighter;
 use toge_core::query::Query;
 
@@ -46,6 +48,8 @@ type Spans = ModelRc<crate::MatchSpan>;
 /// scrolling only computes rows that come into view.
 struct CellCache {
     raw: String,
+    /// The filters its macros were read with.
+    filters: Arc<FilterFile>,
     highlighter: Highlighter,
     cells: HashMap<(SharedString, SharedString, bool), Spans>,
 }
@@ -54,6 +58,7 @@ impl Default for CellCache {
     fn default() -> Self {
         Self {
             raw: String::new(),
+            filters: Arc::default(),
             highlighter: Highlighter::new(&Query::default()),
             cells: HashMap::new(),
         }
@@ -62,13 +67,15 @@ impl Default for CellCache {
 
 impl CellCache {
     fn spans(&mut self, raw: &str, name: SharedString, parent: SharedString, path: bool) -> Spans {
-        if self.raw != raw {
+        let filters = crate::filters::current();
+        if self.raw != raw || !Arc::ptr_eq(&self.filters, &filters) {
             self.raw = raw.to_string();
             // Keep the last valid query's highlights while a quote is still open.
-            if let Ok(query) = Query::parse(raw) {
+            if let Ok(query) = toge_core::filters::parse(raw, &filters.filters) {
                 self.highlighter = Highlighter::new(&query);
                 self.cells.clear();
             }
+            self.filters = filters;
         }
         if self.cells.len() >= CACHE_LIMIT {
             self.cells.clear();

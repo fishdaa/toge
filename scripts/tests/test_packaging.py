@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 try:
     import yaml
@@ -92,6 +93,18 @@ class CompletionsTest(unittest.TestCase):
         self.assertEqual(bash_completions("toge", "-n", "-"), [])
         self.assertEqual(bash_completions("toge", "doc"), ["doctor"])
         self.assertEqual(bash_completions("toge", "report", "doc"), [])
+
+    def test_bash_completes_custom_filters_by_macro(self):
+        with tempfile.TemporaryDirectory() as config:
+            file = pathlib.Path(config) / "toge" / "filters.toml"
+            file.parent.mkdir()
+            file.write_text(
+                '[[filter]]\nname = "Rust code"\nmacro_name = "rust"\nquery = "ext:rs"\n\n'
+                '[[filter]]\nname = "Large files"\nquery = "size:>1gb"\n'
+            )
+            with mock.patch.dict(os.environ, XDG_CONFIG_HOME=config):
+                self.assertEqual(bash_completions("toge", "-filter", ""), ["rust"])
+                self.assertEqual(bash_completions("toge", "--filter", "x"), [])
 
     def test_zsh_and_fish_cover_every_flag(self):
         zsh = (COMPLETIONS / "_toge").read_text()

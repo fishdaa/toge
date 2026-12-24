@@ -18,6 +18,7 @@ This guide describes the current checkout. JSON Lines output, `--no-wait`, and
 - status, save, and reindex commands
 - search inside files with `content:`
 - a check for newer releases (`toge update --check`)
+- custom filters and their macros, shared with `toge-ui`
 - streamed results for large result sets (`--stream`)
 
 ## CLI
@@ -34,6 +35,7 @@ Search options:
   -p, -match-path       Match full path
   -o, -offset <n>       Start from result n
   -n, -max-results <n>  Max results
+  -filter <name>        Search within a custom filter (repeatable)
   --stream             Stream results in index order (--sort enables sorting)
 
 Search text may contain filters, for example:
@@ -44,6 +46,8 @@ Search text may contain filters, for example:
   runcount:>0           Opened from toge-ui before; sort with --sort run-count
   dupe:                 Matches that share their name with another match
   sizedupe:             Files that share their size with another match
+  rust:parser           Your own filter with the macro rust, and a term
+                        (edit in toge-ui or ~/.config/toge/filters.toml)
 
 Output:
   --json                JSON Lines output (one object per result or status)

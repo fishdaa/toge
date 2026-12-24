@@ -161,3 +161,25 @@ fn render_status_json_includes_watcher_backend_and_limit() {
         "{\"status\":\"ready\",\"ready\":true,\"message\":\"Indexed 500 entries\",\"indexed_count\":500,\"watcher_healthy\":true,\"watcher_backend\":\"fanotify\",\"watched_dir_count\":2,\"watch_limit\":null,\"build_duration_ms\":42}"
     );
 }
+
+#[test]
+fn custom_filters_apply_only_where_they_are_used() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("filters.toml");
+    let apply = |search: &str, names: &[&str]| {
+        let names: Vec<_> = names.iter().map(|&name| name.to_string()).collect();
+        super::apply_filters(search, &names, &path)
+    };
+    // Without a file, a:b is plain text, but a named filter must exist.
+    assert_eq!(apply("rust:main", &[]).unwrap(), "rust:main");
+    assert!(apply("main", &["rust"]).unwrap_err().contains("“rust”"));
+    std::fs::write(
+        &path,
+        "[[filter]]\nname = \"Rust code\"\nmacro_name = \"rust\"\nquery = \"ext:rs\"\nbroken\n\
+         [[filter]]\nname = \"Loop\"\nmacro_name = \"loop\"\nquery = \"loop:\"\n",
+    )
+    .unwrap();
+    assert_eq!(apply("rust:main", &[]).unwrap(), "ext:rs main");
+    assert_eq!(apply("a", &["rust code"]).unwrap(), "ext:rs a");
+    assert!(apply("loop:", &[]).unwrap_err().contains("uses itself"));
+}

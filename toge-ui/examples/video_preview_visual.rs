@@ -2,6 +2,9 @@
 //! and an invalid broken.mp4. Record the window before the first click.
 //! Add an output directory as the second argument for offscreen Slint recording.
 slint::include_modules!();
+#[allow(dead_code)]
+#[path = "../src/filters.rs"]
+mod filters;
 #[path = "../src/preview.rs"]
 mod preview;
 

@@ -5,14 +5,17 @@ mod client;
 mod completion;
 mod diagnostics;
 mod export;
+mod filters;
 mod format;
 mod global_shortcuts;
 mod highlight;
 mod history;
+mod home;
 mod instance;
 #[cfg(test)]
 mod latency_bench;
 mod model;
+mod options_search;
 mod portal;
 mod preferences;
 mod preview;

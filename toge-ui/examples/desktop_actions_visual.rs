@@ -32,6 +32,8 @@ mod completion;
 mod diagnostics;
 #[path = "../src/export.rs"]
 mod export;
+#[path = "../src/filters.rs"]
+mod filters;
 #[path = "../src/format.rs"]
 mod format;
 #[path = "../src/global_shortcuts.rs"]
@@ -40,10 +42,14 @@ mod global_shortcuts;
 mod highlight;
 #[path = "../src/history.rs"]
 mod history;
+#[path = "../src/home.rs"]
+mod home;
 #[path = "../src/instance.rs"]
 mod instance;
 #[path = "../src/model.rs"]
 mod model;
+#[path = "../src/options_search.rs"]
+mod options_search;
 #[path = "../src/portal.rs"]
 mod portal;
 #[path = "../src/preferences.rs"]
@@ -426,8 +432,8 @@ impl Scene {
             15 => {
                 self.set_theme(preferences::Theme::Light);
                 // The Diagnostics tab.
-                click(options.window(), 80.0, 143.0);
-                assert_eq!(options.get_active_tab(), 3);
+                click(options.window(), 80.0, 181.0);
+                assert_eq!(options.get_active_tab(), 4);
             }
             16 => {
                 assert_eq!(options.get_diagnostics().row_count(), 4);
