@@ -11,7 +11,7 @@
 %global debug_package %{nil}
 
 Name:           toge
-Version:        0.4.2
+Version:        0.4.3
 Release:        1%{?dist}
 Summary:        Fast local file search with a daemon, CLI, and desktop client
 License:        Apache-2.0

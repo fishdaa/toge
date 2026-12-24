@@ -6,6 +6,17 @@ The format is based on Keep a Changelog and the project follows Semantic Version
 
 ## [Unreleased]
 
+## [0.4.3] - 2026-12-24
+
+### Fixed
+
+- feat(ui): show results as a grid of thumbnails (#90)
+- feat(ui): add an advanced search dialog (#89)
+- feat: search by image, video and audio metadata (#88)
+- feat: add custom filters, query macros, and home search (#87)
+- feat: search recent changes (rc:) and run history (runcount:) (#86)
+
+
 ### Added
 
 - **Recent changes (`rc:`):** `rc:`, `rc:today`, `rc:last10mins`, `rc:>2026-01-31` and similar find files and folders that the running daemon saw being created, modified, or renamed, without scanning the disk. `sort:recent-change-desc` (or `toge --sort recent-change`) lists the latest first.
@@ -307,7 +318,8 @@ This version was released without a Git tag.
 - Initial public workspace structure for `needle-core`, `needled`, and `ndl`
 - Initial open source project scaffolding
 
-[Unreleased]: https://github.com/fishdaa/toge/compare/v0.4.2...HEAD
+[Unreleased]: https://github.com/fishdaa/toge/compare/v0.4.3...HEAD
+[0.4.3]: https://github.com/fishdaa/toge/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/fishdaa/toge/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/fishdaa/toge/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/fishdaa/toge/compare/v0.3.1...v0.4.0
