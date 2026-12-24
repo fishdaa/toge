@@ -1543,6 +1543,20 @@ fn renames_the_kernel_merged_leave_the_index_as_the_disk() {
     folder.apply(vec![event]);
     folder.assert_times(&[]);
 
+    // Moved to a hidden destination that is gone before the read, while a
+    // recreated visible source already took the old name.
+    let folder = ChangedFolder::new();
+    fs::create_dir(folder.path(".cache")).unwrap();
+    let event = folder.rename("dir/quiet", ".cache/tmp");
+    fs::remove_file(folder.path(".cache/tmp")).unwrap();
+    fs::write(folder.path("dir/quiet"), b"2").unwrap();
+    folder.apply(vec![event]);
+    folder.assert_times(&[
+        ("dir", None),
+        ("dir/edited", Some(77)),
+        ("dir/quiet", Some(0)),
+    ]);
+
     // A renamed link to a folder is still not a folder.
     let folder = ChangedFolder::new();
     std::os::unix::fs::symlink(folder.path("dir"), folder.path("link")).unwrap();

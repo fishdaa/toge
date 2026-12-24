@@ -2080,7 +2080,7 @@ fn resolve_events(
                 // kernel merged into an event before this one.
                 let from_is_dir = is_dir_on_disk(&from);
                 let from_reused = from_is_dir.filter(|&is_dir| scope.covers(&from, is_dir));
-                let reused = if is_dir.is_some() {
+                let reused = if is_dir.is_some() || !to_covered {
                     from_reused.map(|is_dir| created(from.clone(), is_dir, false))
                 } else {
                     None
