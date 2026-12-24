@@ -145,6 +145,11 @@ impl Default for Query {
 
 impl Query {
     pub fn parse(input: &str) -> Result<Self, ParseError> {
+        Self::parse_at(input, unix_now())
+    }
+
+    /// [`Query::parse`] with periods such as `today` as of `now`, in Unix seconds.
+    pub fn parse_at(input: &str, now: i64) -> Result<Self, ParseError> {
         let mut query = Query {
             raw: input.to_string(),
             ..Self::default()
@@ -154,7 +159,7 @@ impl Query {
         for token in tokens {
             match token {
                 Token::Modifier(name, value) => apply_modifier(&mut query, &name, &value)?,
-                Token::Function(name, value) => apply_function(&mut query, &name, &value)?,
+                Token::Function(name, value) => apply_function(&mut query, &name, &value, now)?,
                 Token::Macro(name) => apply_macro(&mut query, &name),
                 Token::Text(text) => add_text_term(&mut query, &text)?,
                 Token::Literal(text) => add_term_parts(&mut query, &text)?,
@@ -361,7 +366,7 @@ fn apply_modifier(query: &mut Query, name: &str, value: &str) -> Result<(), Pars
     Ok(())
 }
 
-fn apply_function(query: &mut Query, name: &str, value: &str) -> Result<(), ParseError> {
+fn apply_function(query: &mut Query, name: &str, value: &str, now: i64) -> Result<(), ParseError> {
     match name {
         "ext" => {
             let exts: Vec<String> = value
@@ -382,10 +387,10 @@ fn apply_function(query: &mut Query, name: &str, value: &str) -> Result<(), Pars
         }
         "depth" | "parents" => query.depth = Some(parse_count("depth", value)?),
         "size" => query.size = Some(parse_size(value)?),
-        "dm" => query.date_modified = Some(parse_date(value)?),
-        "dc" => query.date_created = Some(parse_date(value)?),
-        "da" => query.date_accessed = Some(parse_date(value)?),
-        "rc" => query.recent_change = Some(parse_recent_change(value, unix_now())?),
+        "dm" => query.date_modified = Some(parse_date(value, now)?),
+        "dc" => query.date_created = Some(parse_date(value, now)?),
+        "da" => query.date_accessed = Some(parse_date(value, now)?),
+        "rc" => query.recent_change = Some(parse_recent_change(value, now)?),
         "runcount" => {
             query.run_count = Some(if value.trim().is_empty() {
                 RangeFilter {
@@ -612,8 +617,8 @@ fn unix_now() -> i64 {
         .cast_signed()
 }
 
-fn parse_date(value: &str) -> Result<RangeFilter<i64>, ParseError> {
-    let (start, end) = parse_period(value.trim(), unix_now())?;
+fn parse_date(value: &str, now: i64) -> Result<RangeFilter<i64>, ParseError> {
+    let (start, end) = parse_period(value.trim(), now)?;
     Ok(RangeFilter {
         min: Some(start),
         max: Some(end),

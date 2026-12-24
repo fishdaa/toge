@@ -5,6 +5,8 @@ use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 use toge_core::ipc::session::{
@@ -274,8 +276,63 @@ pub fn reindex(sock: &Path) -> io::Result<()> {
     request_ok(sock, REINDEX_TIMEOUT, &Request::Reindex)
 }
 
+/// Decides which opened files are still to be counted. Opening can take as long as
+/// the user looks at the app chooser, and by then counting may have been turned
+/// off or the counts cleared.
+pub struct RunRecorder {
+    /// Bumped when what was begun before is no longer to be counted.
+    generation: AtomicU64,
+    /// Held while the daemon is told, so that an older open cannot arrive after
+    /// the request to clear the counts.
+    sending: Mutex<()>,
+}
+
+pub static RUN_RECORDER: RunRecorder = RunRecorder::new();
+
+impl RunRecorder {
+    const fn new() -> Self {
+        Self {
+            generation: AtomicU64::new(0),
+            sending: Mutex::new(()),
+        }
+    }
+
+    /// Note that something is being opened. The result is for
+    /// [`RunRecorder::record`], once it is open.
+    pub fn begin(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    /// Do not count what is being opened now: counting was turned off. Does not wait
+    /// for the daemon, so the window can call this.
+    pub fn forget_begun(&self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Count one opening of each of `paths`, unless counting was turned off or the
+    /// counts were cleared since `begun`.
+    pub fn record(&self, begun: u64, sock: &Path, paths: &[PathBuf]) -> io::Result<()> {
+        let _sending = self.lock();
+        if self.generation.load(Ordering::Acquire) != begun {
+            return Ok(());
+        }
+        record_run(sock, paths)
+    }
+
+    /// Forget which files were opened, including those being opened now.
+    pub fn clear(&self, sock: &Path) -> io::Result<()> {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        let _sending = self.lock();
+        clear_run_history(sock)
+    }
+
+    fn lock(&self) -> MutexGuard<'_, ()> {
+        self.sending.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 /// Count one opening of each of `paths`.
-pub fn record_run(sock: &Path, paths: &[PathBuf]) -> io::Result<()> {
+fn record_run(sock: &Path, paths: &[PathBuf]) -> io::Result<()> {
     for paths in paths.chunks(MAX_RECORDED_RUNS) {
         let paths = paths
             .iter()
@@ -287,7 +344,7 @@ pub fn record_run(sock: &Path, paths: &[PathBuf]) -> io::Result<()> {
 }
 
 /// Forget which files were opened.
-pub fn clear_run_history(sock: &Path) -> io::Result<()> {
+fn clear_run_history(sock: &Path) -> io::Result<()> {
     run_history_request(sock, &Request::ClearRunHistory)
 }
 
@@ -379,6 +436,7 @@ pub fn fetch_page<S: Read + Write>(
 mod tests {
     use super::*;
     use std::os::unix::net::UnixListener;
+    use std::sync::mpsc;
     use toge_core::ipc::session::{SessionState, read_frame, write_frame};
 
     #[test]
@@ -452,6 +510,73 @@ mod tests {
             })
             .collect();
         assert_eq!(counts, [MAX_RECORDED_RUNS, 1, 0]);
+    }
+
+    #[test]
+    fn a_slow_open_is_not_counted_after_opting_out_or_clearing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let answer = |stream: &mut UnixStream| {
+            let bytes = read_frame(stream, MAX_IPC_MESSAGE_SIZE).unwrap().unwrap();
+            write_frame(stream, &Response::Ok.encode()).unwrap();
+            Request::decode(&bytes).unwrap()
+        };
+        let recorder = &RunRecorder::new();
+        let sock = path.as_path();
+        let opened = [PathBuf::from("/tmp/a")];
+        // An open that takes until told to finish.
+        let slow_open = |finish: mpsc::Receiver<()>| {
+            let begun = recorder.begin();
+            let opened = &opened;
+            move || {
+                finish.recv().unwrap();
+                recorder.record(begun, sock, opened).unwrap();
+            }
+        };
+        thread::scope(|scope| {
+            // Turned off, and on again, while opening.
+            let (finish, finished) = mpsc::channel();
+            let open = scope.spawn(slow_open(finished));
+            recorder.forget_begun();
+            finish.send(()).unwrap();
+            open.join().unwrap();
+
+            // Cleared while opening: only the request to clear arrives.
+            let (finish, finished) = mpsc::channel();
+            let open = scope.spawn(slow_open(finished));
+            let clear = scope.spawn(|| recorder.clear(sock).unwrap());
+            let request = answer(&mut listener.accept().unwrap().0);
+            assert!(matches!(request, Request::ClearRunHistory), "{request:?}");
+            finish.send(()).unwrap();
+            clear.join().unwrap();
+            open.join().unwrap();
+
+            // Cleared while an open is being counted: the clearing comes second.
+            let (finish, finished) = mpsc::channel();
+            let open = scope.spawn(slow_open(finished));
+            finish.send(()).unwrap();
+            let (mut recording, _) = listener.accept().unwrap();
+            let begun = recorder.begin();
+            let clear = scope.spawn(|| recorder.clear(sock).unwrap());
+            while recorder.begin() == begun {
+                thread::yield_now();
+            }
+            listener.set_nonblocking(true).unwrap();
+            thread::sleep(Duration::from_millis(50));
+            let early = listener.accept().map(drop).unwrap_err();
+            assert_eq!(early.kind(), io::ErrorKind::WouldBlock);
+            listener.set_nonblocking(false).unwrap();
+            let request = answer(&mut recording);
+            assert!(matches!(request, Request::RecordRun { .. }), "{request:?}");
+            let request = answer(&mut listener.accept().unwrap().0);
+            assert!(matches!(request, Request::ClearRunHistory), "{request:?}");
+            open.join().unwrap();
+            clear.join().unwrap();
+        });
+        // Nothing else was sent.
+        listener.set_nonblocking(true).unwrap();
+        assert!(listener.accept().is_err());
     }
 
     #[test]

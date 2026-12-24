@@ -1,5 +1,6 @@
 use std::cell::RefCell;
 use std::io::{self, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -253,9 +254,11 @@ impl UiState {
             std::process::id(),
             NEXT_FILE.fetch_add(1, Ordering::Relaxed)
         ));
+        // It tells what its owner prefers, and nobody else.
         let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
+            .mode(0o600)
             .open(&temp)?;
         let result = (|| {
             file.write_all(text.as_bytes())?;
@@ -657,6 +660,19 @@ mod tests {
         let loaded = UiState::load(&path).unwrap();
         assert!(!loaded.hide_on_open);
         assert_eq!(loaded.theme, Theme::Dark);
+    }
+
+    #[test]
+    fn saved_settings_are_readable_only_by_their_owner() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("slint-ui.toml");
+        // Also when they replace a file from before.
+        std::fs::write(&path, "hide_on_open = true\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        UiState::default().save(&path).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 
     #[test]

@@ -645,6 +645,9 @@ pub fn create_options_window() -> Result<OptionsWindow, slint::PlatformError> {
         let previous = std::mem::replace(&mut state.run_history_enabled, enabled);
         match state.save(&preferences::path()) {
             Ok(()) => {
+                if !enabled {
+                    crate::client::RUN_RECORDER.forget_begun();
+                }
                 ui.set_error_message("".into());
                 ui.set_general_message(
                     if enabled {
@@ -672,7 +675,7 @@ pub fn create_options_window() -> Result<OptionsWindow, slint::PlatformError> {
         let weak = ui.as_weak();
         let socket = crate::client::socket_path();
         std::thread::spawn(move || {
-            let outcome = crate::client::clear_run_history(&socket);
+            let outcome = crate::client::RUN_RECORDER.clear(&socket);
             let _ = weak.upgrade_in_event_loop(move |ui| {
                 ui.set_clearing_run_history(false);
                 let (message, error) = match outcome {

@@ -220,4 +220,5 @@ On Linux, `toge_core::sys` provides two `FsWatcher` implementations:
   watcher using one kernel mark per filesystem (with btrfs subvolume root
   translation) and a bounded `DirHandleCache` to avoid repeated
   `open_by_handle_at` syscalls during bursts of events in the same directory.
+  Renames are one `WatchEvent::Move` (`FAN_RENAME`, or paired halves before Linux 5.17).
   Requires `CAP_SYS_ADMIN` and `CAP_DAC_READ_SEARCH`.

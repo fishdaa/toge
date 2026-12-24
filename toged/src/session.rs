@@ -3,10 +3,10 @@
 
 use crate::content::{ContentMatches, match_contents};
 use crate::{
-    Daemon, IndexLock, IndexState, NeedsMetadata, apply_metadata, discover_roots,
-    index_created_path, index_excludes, is_ignored_path, is_within_roots, missing_query_dates,
-    missing_sort_date, parse_query, prepare_query_ids, refresh_copy, refresh_metadata,
-    remove_deleted_path, restore_changes, sort_params,
+    Daemon, IndexLock, IndexState, NeedsMetadata, apply_metadata, current_unix_time,
+    discover_roots, index_created_path, index_excludes, is_ignored_path, is_within_roots,
+    missing_query_dates, missing_sort_date, parse_query, prepare_query_ids, refresh_copy,
+    refresh_metadata, remove_deleted_path, restore_changes, sort_params,
 };
 use std::io;
 use std::os::unix::net::UnixStream;
@@ -74,6 +74,8 @@ pub(crate) struct Session {
     build_cost: Duration,
     /// The connection to watch while reading files, for `content:` queries.
     client: Option<UnixStream>,
+    /// Tells the time `rc:` periods are relative to.
+    clock: fn() -> i64,
 }
 
 fn query_sort(key: SortKey, ascending: bool) -> Sort {
@@ -139,6 +141,7 @@ impl Session {
             built_at: Instant::now(),
             build_cost: Duration::ZERO,
             client,
+            clock: current_unix_time,
         }
     }
 
@@ -289,6 +292,7 @@ impl Session {
             built_at: Instant::now(),
             build_cost: started.elapsed(),
             client: None,
+            clock: current_unix_time,
         };
         session.recount(&state.index);
         Ok(session)
@@ -447,20 +451,31 @@ impl Session {
         self.query.filters_activity() || matches!(key, SortKey::RecentChange | SortKey::RunCount)
     }
 
-    /// `rc:last5mins` and the like are relative to now, which moves on while the
-    /// session is open.
+    /// `rc:last5mins`, `rc:yesterday` and the like are relative to now, which moves
+    /// on while the session is open.
     fn move_change_window(&mut self) {
         if self.query.recent_change.is_some()
-            && let Ok(query) = Query::parse(&self.query.raw)
+            && let Ok(query) = Query::parse_at(&self.query.raw, (self.clock)())
         {
             self.query.recent_change = query.recent_change;
         }
     }
 
-    /// Whether time alone has moved a result out of the `rc:` period.
-    fn has_expired_changes(&mut self, index: &Index) -> bool {
+    /// Whether time alone has moved an entry into or out of the `rc:` period
+    /// since the query last ran.
+    fn has_outdated_changes(&mut self, index: &Index) -> bool {
+        let previous = self.query.recent_change.clone();
         self.move_change_window();
-        let Some(min) = (self.query.recent_change.as_ref()).and_then(|range| range.min) else {
+        let (Some(previous), Some(current)) = (previous, &self.query.recent_change) else {
+            return false;
+        };
+        // Changes come in when the end moves, as `rc:yesterday` does at midnight,
+        // or when the clock was set back.
+        if current.max != previous.max || current.min < previous.min {
+            return true;
+        }
+        // A later start, as `rc:last5mins` always has, only drops results.
+        let Some(min) = current.min else {
             return false;
         };
         self.ids
@@ -606,7 +621,7 @@ impl Session {
                     || (metadata_changed && self.depends_on_metadata())
                     || (self.activity_revision != index.activity_revision()
                         && self.depends_on_activity())
-                    || (valid && due && self.has_expired_changes(index));
+                    || (valid && due && self.has_outdated_changes(index));
                 if !valid || (stale && due) {
                     drop(state);
                     self.build(index_lock, index_size);

@@ -831,6 +831,67 @@ fn open_sessions_follow_changes_and_runs_and_drop_expired_ones() {
 }
 
 #[test]
+fn open_sessions_follow_calendar_periods_past_midnight() {
+    thread_local! {
+        static NOW: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+    }
+    const MIDNIGHT: i64 = 20_000 * 86_400;
+    let config = Config::default_config();
+    let dir = Path::new("/nonexistent");
+    let env = SessionEnv::new(&config, dir, dir);
+    let st = daemon(&[("/r/before", 1), ("/r/evening", 2), ("/r/never", 3)]);
+    {
+        let index = &mut st.index.write().index;
+        index.record_change(0, MIDNIGHT - 86_400 - 60);
+        index.record_change(1, MIDNIGHT - 60);
+    }
+    let sync = |session: &mut Session, now: i64| {
+        NOW.set(now);
+        session.built_at = Instant::now().checked_sub(Duration::from_mins(1)).unwrap();
+        let state = session.handle(&st, SessionRequest::Sync, &env).state();
+        (
+            state.unwrap().generation,
+            fetch_paths(session, &st, &env, 0, 9),
+        )
+    };
+    let (before, evening) = (String::from("/r/before"), String::from("/r/evening"));
+    // Results just before and just after midnight, without any new event.
+    for (raw, late, early) in [
+        ("rc:yesterday", vec![before.clone()], vec![evening.clone()]),
+        (
+            "rc:<today",
+            vec![before.clone()],
+            vec![before.clone(), evening.clone()],
+        ),
+        (
+            "rc:<=yesterday",
+            vec![before.clone()],
+            vec![before.clone(), evening.clone()],
+        ),
+        ("rc:today", vec![evening.clone()], vec![]),
+        ("rc:>yesterday", vec![evening.clone()], vec![]),
+        ("rc:last5mins", vec![evening.clone()], vec![evening.clone()]),
+        (
+            "rc:",
+            vec![before.clone(), evening.clone()],
+            vec![before.clone(), evening.clone()],
+        ),
+    ] {
+        let mut session = open(&st, raw, None);
+        session.clock = || NOW.get();
+        NOW.set(MIDNIGHT - 30);
+        session.build(&st.index, false);
+        let built = session.state().generation;
+        assert_eq!(sync(&mut session, MIDNIGHT - 1), (built, late.clone()));
+        // The query runs again only if that can change the results.
+        let rebuilt = built + u64::from(late != early);
+        let expected = (rebuilt, early);
+        assert_eq!(sync(&mut session, MIDNIGHT), expected, "{raw}");
+        assert_eq!(sync(&mut session, MIDNIGHT + 60), expected, "{raw}");
+    }
+}
+
+#[test]
 fn reconciling_a_path_keeps_its_recent_change() {
     let root = tempfile::Builder::new()
         .prefix("toged-test-")

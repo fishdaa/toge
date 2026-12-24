@@ -100,16 +100,20 @@ impl Daemon {
     }
 
     /// Change the run history, save it in `state_dir`, and let searches see it.
+    /// If it cannot be saved, nothing changes.
     fn update_runs(
         &self,
         state_dir: &Path,
         change: impl FnOnce(&mut RunHistory),
     ) -> io::Result<()> {
         let mut runs = self.runs.lock().unwrap();
-        change(&mut runs);
-        self.index.write().index.set_run_counts(runs.counts());
+        let mut changed = runs.clone();
+        change(&mut changed);
         ensure_private_dir(state_dir)?;
-        runs.save(&state_dir.join(run_history::FILE_NAME))
+        changed.save(&state_dir.join(run_history::FILE_NAME))?;
+        self.index.write().index.set_run_counts(changed.counts());
+        *runs = changed;
+        Ok(())
     }
 
     fn status(&self) -> MutexGuard<'_, StatusState> {
@@ -810,6 +814,13 @@ impl FsWatcher for ActiveWatcher {
         match self {
             Self::Fanotify(watcher) => watcher.poll_events(),
             Self::Inotify(watcher) => watcher.poll_events(),
+        }
+    }
+
+    fn reports_new_folder_contents(&self) -> bool {
+        match self {
+            Self::Fanotify(watcher) => watcher.reports_new_folder_contents(),
+            Self::Inotify(watcher) => watcher.reports_new_folder_contents(),
         }
     }
 }
@@ -1981,6 +1992,9 @@ enum IndexChange {
         path: String,
         is_dir: bool,
         metadata: (u64, i64, i64, i64),
+        /// Whether what a folder already holds is new as well, rather than
+        /// unchanged or reported by events of its own.
+        with_contents: bool,
     },
     Delete {
         path: String,
@@ -1992,8 +2006,16 @@ enum IndexChange {
     Move {
         from: String,
         to: String,
+        /// Whether `to` is a folder, or nothing if it is gone again.
+        is_dir: Option<bool>,
     },
     Overflow,
+}
+
+/// Whether the item at `path` is a folder, or nothing if there is none. A link to
+/// a folder is not one.
+fn is_dir_on_disk(path: &str) -> Option<bool> {
+    fs::symlink_metadata(path).ok().map(|found| found.is_dir())
 }
 
 /// Resolve raw events without holding the index lock. Events outside the
@@ -2001,19 +2023,26 @@ enum IndexChange {
 fn resolve_events(
     events: Vec<WatchEvent>,
     scope: &WatchScope,
-    _watcher: &mut impl FsWatcher,
+    watcher: &impl FsWatcher,
 ) -> Vec<IndexChange> {
+    let created = |path: String, is_dir, with_contents| IndexChange::Create {
+        metadata: metadata_snapshot(&path),
+        path,
+        is_dir,
+        with_contents,
+    };
     let mut changes = Vec::new();
     for event in events {
         match event {
             WatchEvent::Create { path, is_dir } => {
                 if scope.covers(&path, is_dir) {
-                    let metadata = metadata_snapshot(&path);
-                    changes.push(IndexChange::Create {
-                        path,
-                        is_dir,
-                        metadata,
-                    });
+                    let with_contents = !watcher.reports_new_folder_contents();
+                    changes.push(created(path, is_dir, with_contents));
+                }
+            }
+            WatchEvent::MovedIn { path, is_dir } => {
+                if scope.covers(&path, is_dir) {
+                    changes.push(created(path, is_dir, false));
                 }
             }
             WatchEvent::Delete { path } => {
@@ -2028,23 +2057,34 @@ fn resolve_events(
                 }
             }
             WatchEvent::Move { from, to } => {
-                let from_covered = scope.covers(&from, false);
-                let to_is_dir = Path::new(&to).is_dir();
-                let to_covered = scope.covers(&to, to_is_dir);
+                // Covers most renames elsewhere without looking at the disk.
+                if !scope.covers(&from, false) && !scope.covers(&to, false) {
+                    continue;
+                }
+                let is_dir = is_dir_on_disk(&to);
+                let to_covered = scope.covers(&to, is_dir.unwrap_or(false));
+                // The old name can be in use again, by an item whose creation the
+                // kernel merged into an event before this one.
+                let from_is_dir = is_dir_on_disk(&from);
+                let from_reused = from_is_dir.filter(|&is_dir| scope.covers(&from, is_dir));
+                if is_dir.is_none() && from_reused.is_some() {
+                    // Moved back or replaced already: only look at it again.
+                    changes.push(IndexChange::Move {
+                        to: from.clone(),
+                        from,
+                        is_dir: from_reused,
+                    });
+                    continue;
+                }
+                let reused = from_reused.map(|is_dir| created(from.clone(), is_dir, false));
 
-                match (from_covered, to_covered) {
+                match (scope.covers(&from, false), to_covered) {
                     (false, false) => {}
                     (true, false) => changes.push(IndexChange::Delete { path: from }),
-                    (false, true) => {
-                        let metadata = metadata_snapshot(&to);
-                        changes.push(IndexChange::Create {
-                            path: to,
-                            is_dir: to_is_dir,
-                            metadata,
-                        });
-                    }
-                    (true, true) => changes.push(IndexChange::Move { from, to }),
+                    (false, true) => changes.push(created(to, is_dir.unwrap_or(false), false)),
+                    (true, true) => changes.push(IndexChange::Move { from, to, is_dir }),
                 }
+                changes.extend(reused);
             }
             WatchEvent::Overflow { .. } => changes.push(IndexChange::Overflow),
         }
@@ -2052,22 +2092,34 @@ fn resolve_events(
     changes
 }
 
-/// Apply one resolved change to the index, adding its watcher log lines to
-/// `log`. Returns true when events were lost and the index must be
-/// reconciled with the disk.
+/// What applying a batch of changes leaves for later ones.
+#[derive(Default)]
+struct Applied {
+    /// Watcher log lines.
+    log: Vec<String>,
+    /// Modified files that are not indexed.
+    unindexed: Vec<String>,
+    /// Where items were moved to and are no longer.
+    moved_on: Vec<String>,
+}
+
+/// Apply one resolved change to the index. Returns true when events were lost and
+/// the index must be reconciled with the disk.
 fn apply_change(
     index: &mut Index,
     change: &IndexChange,
     config: &Config,
     roots: &[PathBuf],
-    log: &mut Vec<String>,
+    applied: &mut Applied,
 ) -> bool {
+    let log = &mut applied.log;
     let now = current_unix_time();
     match change {
         IndexChange::Create {
             path,
             is_dir,
             metadata,
+            with_contents,
         } => {
             log.push(format!(
                 "create {}{}",
@@ -2077,9 +2129,10 @@ fn apply_change(
             let known = index.count();
             index_created_path_with(index, path, *is_dir, *metadata, config);
             record_change(index, path, now);
-            // What a new folder already holds has no events of its own.
-            for id in known..index.count() {
-                index.record_change(entry_id(id), now);
+            if *with_contents {
+                for id in known..index.count() {
+                    index.record_change(entry_id(id), now);
+                }
             }
         }
         IndexChange::Delete { path } => {
@@ -2094,15 +2147,35 @@ fn apply_change(
                 let (size, modified, created, accessed) = *metadata;
                 index.insert_with_metadata(path, is_dir, size, modified, created, accessed);
                 index.record_change(id, now);
+            } else {
+                applied.unindexed.push(path.clone());
             }
         }
-        IndexChange::Move { from, to } => {
+        IndexChange::Move { from, to, is_dir } => {
             log.push(format!("move {from} -> {to}"));
             // Only the moved item itself changed; what it holds keeps its times.
             let changes = index.changes_under(from);
+            let was_dir = (index.id_by_path(from)).is_some_and(|id| index.entry(id).is_dir);
             remove_deleted_path(index, from, roots);
-            index_created_path(index, to, Path::new(to).is_dir(), config);
+            if let Some(is_dir) = *is_dir {
+                index_created_path(index, to, is_dir, config);
+            } else {
+                // Moved on or deleted, as a later event tells. Until then, keep the
+                // entries whose times that event may have to move on.
+                applied.moved_on.push(to.clone());
+                index.insert(to, was_dir);
+                for (rest, _) in changes.iter().filter(|(rest, _)| !rest.is_empty()) {
+                    index.insert(&format!("{to}{rest}"), false);
+                }
+            }
             restore_changes(index, to, &changes);
+            // Fanotify names a folder as it is called now, so a file modified just
+            // before this move was looked for in its new place.
+            for path in &applied.unindexed {
+                if Path::new(path).starts_with(to) {
+                    record_change(index, path, now);
+                }
+            }
             record_change(index, to, now);
         }
         IndexChange::Overflow => {
@@ -2127,25 +2200,36 @@ fn apply_changes(
     roots: &[PathBuf],
 ) -> bool {
     let mut overflowed = false;
+    let mut applied = Applied::default();
     for chunk in changes.chunks(WATCH_APPLY_BATCH) {
-        let mut log = Vec::new();
         let mut overflows = 0;
         {
             let mut state = daemon.index.write();
             for change in chunk {
-                if apply_change(&mut state.index, change, config, roots, &mut log) {
+                let index = &mut state.index;
+                if apply_change(index, change, config, roots, &mut applied) {
                     overflows += 1;
                 }
             }
         }
         let mut st = daemon.status();
-        for line in log {
+        for line in applied.log.drain(..) {
             append_watcher_log(&mut st, line);
         }
         if overflows > 0 {
             st.watcher.watch_overflow_count += overflows;
             st.watcher.is_healthy = false;
             overflowed = true;
+        }
+    }
+    // The event telling where an item went can be merged into an earlier one.
+    applied
+        .moved_on
+        .retain(|path| is_dir_on_disk(path).is_none());
+    if !applied.moved_on.is_empty() {
+        let mut state = daemon.index.write();
+        for path in &applied.moved_on {
+            remove_deleted_path(&mut state.index, path, roots);
         }
     }
     overflowed
@@ -2265,7 +2349,7 @@ fn start_watcher(
                 let had_overflow = events
                     .iter()
                     .any(|event| matches!(event, WatchEvent::Overflow { .. }));
-                let changes = resolve_events(events, &scope, &mut watcher);
+                let changes = resolve_events(events, &scope, &watcher);
                 if had_overflow {
                     for root in &scope.roots {
                         if let Err(err) = watcher.watch(root) {

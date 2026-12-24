@@ -395,7 +395,7 @@ fn fanotify_watcher_observes_directory_create() {
 
 #[test]
 #[cfg(target_os = "linux")]
-fn fanotify_watcher_rename_produces_delete_and_create() {
+fn fanotify_watcher_rename_produces_one_move() {
     let dir = tempfile::tempdir().unwrap();
     let old_path = dir.path().join("old.mkv");
     let new_path = dir.path().join("new.mkv");
@@ -416,30 +416,16 @@ fn fanotify_watcher_rename_produces_delete_and_create() {
     let old_str = old_path.to_string_lossy().to_string();
     let new_str = new_path.to_string_lossy().to_string();
     let deadline = Instant::now() + Duration::from_secs(2);
-    let mut saw_delete = false;
-    let mut saw_create = false;
-    while Instant::now() < deadline {
-        let events = watcher.poll_events().unwrap();
-        for event in &events {
-            match event {
-                WatchEvent::Delete { path } if path == &old_str => saw_delete = true,
-                WatchEvent::Create {
-                    path,
-                    is_dir: false,
-                } if path == &new_str => saw_create = true,
-                _ => {}
-            }
-        }
-        if saw_delete && saw_create {
-            break;
-        }
+    let expected = WatchEvent::Move {
+        from: old_str,
+        to: new_str,
+    };
+    let mut events = Vec::new();
+    while Instant::now() < deadline && !events.contains(&expected) {
+        events.extend(watcher.poll_events().unwrap());
         std::thread::sleep(Duration::from_millis(25));
     }
-    assert!(
-        saw_delete,
-        "expected delete event for renamed-from {old_str}"
-    );
-    assert!(saw_create, "expected create event for renamed-to {new_str}");
+    assert!(events.contains(&expected), "{events:?}");
 }
 
 #[test]

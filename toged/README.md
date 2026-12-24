@@ -118,8 +118,8 @@ pauses of 20 times the last scan's duration; removed files leave its results at 
 
 Entries the watcher sees being created, modified, or renamed get a time, which `rc:` and
 `sort:recent-change-desc` search and sort by. The times are kept in memory only: they
-cost nothing until something changes, and are gone when the daemon stops. A renamed
-folder counts as changed, the items in it do not. Changes found by a scan, such as those
+cost nothing until something changes, and are gone when the daemon stops. A folder that
+was renamed or moved in counts as changed, the items in it do not. Changes found by a scan, such as those
 made while the daemon was not running, have no time.
 
 `Request::RecordRun` counts one opening of each path it names (up to 1,024), and

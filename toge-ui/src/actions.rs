@@ -1,3 +1,4 @@
+use crate::client::RUN_RECORDER;
 use crate::portal::SaveOutcome;
 use clipboard_rs::{Clipboard, ClipboardContent, ClipboardContext};
 use slint::ComponentHandle;
@@ -676,7 +677,7 @@ fn perform_action(
         return;
     }
     let weak = ui.as_weak();
-    let remember = crate::windows::run_history_enabled();
+    let begun = crate::windows::run_history_enabled().then(|| RUN_RECORDER.begin());
     std::thread::spawn(move || {
         let mut runs = Vec::new();
         let result = file_action(action.as_str(), &paths, &mut runs);
@@ -697,9 +698,9 @@ fn perform_action(
             }
         });
         // Afterwards, so that a slow daemon does not delay anything.
-        if remember
+        if let Some(begun) = begun
             && !runs.is_empty()
-            && let Err(error) = crate::client::record_run(&crate::client::socket_path(), &runs)
+            && let Err(error) = RUN_RECORDER.record(begun, &crate::client::socket_path(), &runs)
         {
             eprintln!("Could not update the run history: {error}");
         }

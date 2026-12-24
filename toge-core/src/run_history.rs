@@ -4,6 +4,7 @@
 //! and line breaks in paths are escaped with a backslash. Lines that make no
 //! sense are skipped, so a damaged file loses only those.
 
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Write};
@@ -37,16 +38,19 @@ impl RunHistory {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(error) => return Err(error),
         };
-        let mut history = Self::default();
+        let mut entries = HashMap::new();
         for line in bytes.split(|&byte| byte == b'\n') {
             if let Some((path, entry)) = std::str::from_utf8(line).ok().and_then(parse_line) {
-                history.entries.insert(path, entry);
+                entries.insert(path, entry);
             }
         }
-        while history.entries.len() > MAX_ENTRIES {
-            history.evict(None);
+        if entries.len() > MAX_ENTRIES {
+            let mut ranked: Vec<_> = entries.into_iter().collect();
+            ranked.sort_unstable_by_key(|(_, entry)| Reverse((entry.count, entry.last_run_unix)));
+            ranked.truncate(MAX_ENTRIES);
+            entries = ranked.into_iter().collect();
         }
-        Ok(history)
+        Ok(Self { entries })
     }
 
     /// Replace the file at `path`, readable only by its owner. The old file stays
@@ -98,16 +102,16 @@ impl RunHistory {
         self.entries.insert(path.to_owned(), entry);
         if self.entries.len() > MAX_ENTRIES {
             // A new path would otherwise never get past well-used ones.
-            self.evict(Some(path));
+            self.evict(path);
         }
     }
 
     /// Forget the least used entry, the oldest of several, but not `keep`.
-    fn evict(&mut self, keep: Option<&str>) {
+    fn evict(&mut self, keep: &str) {
         let least = self
             .entries
             .iter()
-            .filter(|(path, _)| Some(path.as_str()) != keep)
+            .filter(|(path, _)| path.as_str() != keep)
             .min_by_key(|(_, entry)| (entry.count, entry.last_run_unix))
             .map(|(path, _)| path.clone());
         if let Some(path) = least {
@@ -261,7 +265,7 @@ mod tests {
         let path = dir.path().join(FILE_NAME);
         history.save(&path).unwrap();
         let mut text = fs::read_to_string(&path).unwrap();
-        text.push_str("1\t0\t/extra\n");
+        text.extend((0..MAX_ENTRIES).map(|number| format!("1\t0\t/extra{number}\n")));
         fs::write(&path, text).unwrap();
         assert_eq!(RunHistory::load(&path).unwrap(), history);
     }

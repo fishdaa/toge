@@ -73,11 +73,29 @@ pub fn peer_pid(stream: &std::os::unix::net::UnixStream) -> Option<u32> {
 /// A filesystem event produced by a watcher.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WatchEvent {
-    Create { path: String, is_dir: bool },
-    Delete { path: String },
-    Modify { path: String },
-    Move { from: String, to: String },
-    Overflow { path: String },
+    Create {
+        path: String,
+        is_dir: bool,
+    },
+    /// Came from somewhere that is not watched. What a folder holds came along
+    /// unchanged.
+    MovedIn {
+        path: String,
+        is_dir: bool,
+    },
+    Delete {
+        path: String,
+    },
+    Modify {
+        path: String,
+    },
+    Move {
+        from: String,
+        to: String,
+    },
+    Overflow {
+        path: String,
+    },
 }
 
 /// Abstract filesystem watcher.
@@ -85,6 +103,12 @@ pub trait FsWatcher: Send {
     fn watch(&mut self, path: &Path) -> io::Result<()>;
     fn unwatch(&mut self, path: &Path) -> io::Result<()>;
     fn poll_events(&mut self) -> io::Result<Vec<WatchEvent>>;
+
+    /// Whether items appearing in a folder just created always have events of
+    /// their own. Otherwise some may have appeared before it was watched.
+    fn reports_new_folder_contents(&self) -> bool {
+        false
+    }
 }
 
 #[cfg(target_os = "linux")]
